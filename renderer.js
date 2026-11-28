@@ -10,11 +10,12 @@ let bookmarkedUrls = new Set();   // for the will-navigate scroll save (sync che
 
 /* ---------- extensions: tab plumbing for electron-chrome-extensions ---------- */
 
-window.addEventListener('DOMContentLoaded', () => {
-  window.darkblood?.onExtCreateTab?.((url) => {
-    const t = createTab(url || undefined);
-    t.pendingExtReply = true;
-  });
+// OS / extension tab requests. Registered right away (not on DOMContentLoaded)
+// so a URL handed over while the UI is still starting can't slip past.
+window.darkblood?.onExtCreateTab?.((url, handoff) => {
+  const t = createTab(url || undefined);
+  // only extension-initiated tabs owe the extension API a reply
+  if (!handoff) t.pendingExtReply = true;
 });
 
 /* ---------- tab lifecycle ---------- */
@@ -1110,6 +1111,11 @@ window.addEventListener('beforeunload', scheduleSave);
     createTab();
   }
   renderBookmarkBar();
+  // default-browser handoff: anything the OS sent while we were starting is
+  // pulled now that the initial tabs exist, so it becomes an extra tab
+  try {
+    for (const u of (await window.darkblood?.extPendingUrls?.()) || []) createTab(u);
+  } catch {}
 })();
 
 // ---------- downloads bar (built-in downloads; AB DM handoff shows a toast) ----------

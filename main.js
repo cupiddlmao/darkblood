@@ -42,13 +42,43 @@ let win;
 const argvUrls = (argv) => (argv || []).filter((a) => /^https?:\/\//.test(a));
 let coldUrlsSent = false;
 
+// URLs the OS handed us. Until the renderer says it has finished its startup
+// tabs ('ext:pending-urls') they wait in this queue; after that they're pushed
+// straight at it. A URL leaves through exactly one path, never both.
+let pendingUrls = [];
+let rendererReady = false;
+
+function deliverUrls(urls) {
+  for (const u of argvUrls(urls)) {
+    if (rendererReady && win && !win.isDestroyed()) win.webContents.send('ext-create-tab', u, true);
+    else if (!pendingUrls.includes(u)) pendingUrls.push(u);
+  }
+}
+
+ipcMain.handle('ext:pending-urls', () => {
+  rendererReady = true;
+  const out = pendingUrls;
+  pendingUrls = [];
+  return out;
+});
+
 if (!app.requestSingleInstanceLock()) {
+  // second launch: argv is already on its way to the primary's
+  // 'second-instance' handler — this process only has to leave, not start a UI
   app.quit();
 } else {
+  // second launch (xdg-open while running): never a second window — bring the
+  // existing one up and turn the URL into a new tab in it
   app.on('second-instance', (_e, argv) => {
-    console.log('[selftest] second-instance argv:', JSON.stringify(argv));
-    createWindow();
-    for (const u of argvUrls(argv)) win?.webContents.send('ext-create-tab', u);
+    if (win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+      deliverUrls(argv);
+    } else {
+      deliverUrls(argv);   // queued for the window this creates
+      app.whenReady().then(() => { if (!win || win.isDestroyed()) createWindow(); });
+    }
   });
 }
 
@@ -70,21 +100,8 @@ function createWindow() {
   });
   win.loadURL('dbapp://browser/index.html');
   win.once('ready-to-show', () => win.show());
-  if (process.env.DB_SELFTEST) {
-    const probe = async (when) => console.log('[selftest] example-tab@' + when, await win.webContents.executeJavaScript(`JSON.stringify(tabs.map((t) => t.url).filter((u) => /example/.test(u)))`, true));
-    setTimeout(() => probe('baseline'), 3000);
-    setTimeout(() => probe('after-xdg'), 16000);
-  }
-  // cold start with a URL (OS handed one at launch): become a tab once the
-  // renderer's startup IIFE has made its initial tabs; only ever sent once
-  if (!coldUrlsSent && argvUrls(process.argv).length) {
-    coldUrlsSent = true;
-    setTimeout(() => {
-      for (const u of argvUrls(process.argv)) win?.webContents.send('ext-create-tab', u);
-    }, 800);
-  }
-
-
+  rendererReady = false;   // fresh renderer: queue handoffs until it asks
+  win.on('closed', () => { win = null; rendererReady = false; });
 
   // surface renderer errors on our stdout so failures aren't silent
   win.webContents.on('console-message', (e) => {
@@ -683,6 +700,7 @@ app.on('web-contents-created', (_e, contents) => {
 });
 
 app.whenReady().then(() => {
+  if (!app.hasSingleInstanceLock()) return;   // losing second launch: quit pending
   // present as plain Chrome — sites (notably YouTube) serve broken/experimental
   // layouts to unknown Electron user-agents
   app.userAgentFallback = app.userAgentFallback
@@ -747,6 +765,12 @@ app.whenReady().then(() => {
   });
 
   createWindow();
+  // cold start with a URL (OS handed one at launch): queued now, pulled by the
+  // renderer once its startup tabs exist, so it lands as an extra tab
+  if (!coldUrlsSent) {
+    coldUrlsSent = true;
+    deliverUrls(process.argv);
+  }
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
