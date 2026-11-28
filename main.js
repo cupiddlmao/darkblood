@@ -259,6 +259,20 @@ ipcMain.on('history:add', (_e, url, title) => {
   writeJsonSoon('history.json', history);
 });
 
+// history page: newest last in the file, the page sorts for display
+ipcMain.handle('history:list', () => history);
+ipcMain.handle('history:delete', (_e, entry) => {
+  const i = history.findIndex((h) => h.url === entry?.url && h.ts === entry?.ts);
+  if (i >= 0) history.splice(i, 1);
+  writeJsonSoon('history.json', history);
+  return history;
+});
+ipcMain.handle('history:clear', () => {
+  history = [];
+  writeJsonSoon('history.json', history);
+  return history;
+});
+
 // omni-box suggestions: bookmarks first, then history by recency, then web search
 ipcMain.handle('omni:suggest', (_e, q) => {
   q = q.trim().toLowerCase();

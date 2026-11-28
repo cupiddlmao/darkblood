@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>History</title>
+<style>
+  :root {
+    --bg: #171321; --surface: #262032; --surface-2: #2f2842;
+    --fg: #e8def5; --muted: #70627e; --red: #eb6f92; --purple: #c4a7e7;
+    --teal: #9ccfd8; --green: #a6d5a8; --yellow: #f6c177; --border: #3a3350;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 34px 40px 60px;
+    background: var(--bg); color: var(--fg);
+    font: 14px/1.5 "Inter", "Segoe UI", system-ui, sans-serif;
+    user-select: none;
+  }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 500; letter-spacing: .5px; flex-shrink: 0; }
+  h1 span { color: var(--red); }
+  #q {
+    flex: 1; max-width: 340px; margin-left: auto;
+    background: var(--surface); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 18px;
+    padding: 8px 16px; font: inherit; outline: none; user-select: text;
+  }
+  #q:focus { border-color: var(--red); background: var(--surface-2); }
+  #q::placeholder { color: var(--muted); }
+  .wrap { max-width: 860px; }
+
+  .bar {
+    display: flex; align-items: center; gap: 14px;
+    padding-bottom: 14px; margin-bottom: 20px;
+    border-bottom: 1px solid var(--border);
+  }
+  .bar .count { color: var(--muted); font-size: 12px; }
+  .bar .spacer { flex: 1; }
+  button {
+    background: var(--surface-2); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 7px 15px; font: inherit; font-size: 13px; cursor: pointer;
+  }
+  button:hover { border-color: var(--red); color: var(--red); }
+  #clear-all:hover { border-color: var(--red); background: #3a2a3c; }
+
+  .day {
+    margin: 22px 0 8px;
+    color: var(--purple); font-size: 12px; font-weight: 500;
+    letter-spacing: .6px; text-transform: uppercase;
+  }
+  .row {
+    display: flex; align-items: center; gap: 16px;
+    padding: 9px 14px; margin-bottom: 4px;
+    background: var(--surface); border: 1px solid transparent;
+    border-radius: 9px; cursor: pointer;
+  }
+  .row:hover { background: var(--surface-2); border-color: var(--border); }
+  .time { width: 44px; flex-shrink: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .main { flex: 1; min-width: 0; }
+  .ttl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .host { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .del {
+    width: 26px; height: 26px; flex-shrink: 0; padding: 0;
+    background: none; border: none; border-radius: 7px;
+    color: var(--muted); font-size: 13px;
+  }
+  .del:hover { background: #3a2a3c; color: var(--red); }
+  .empty { color: var(--muted); font-size: 13px; margin: 30px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1><span>◷</span> history</h1>
+    <input id="q" type="text" placeholder="Search history" spellcheck="false" autofocus />
+  </header>
+
+  <div class="bar">
+    <span class="count" id="count"></span>
+    <span class="spacer"></span>
+    <button id="clear-all">Clear all</button>
+  </div>
+
+  <div id="list"></div>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  // The host injects window.dbPage at dom-ready; poll to cover the race.
+  function relayReady() {
+    return new Promise((resolve) => {
+      if (window.dbPage) return resolve(window.dbPage);
+      const t = setInterval(() => {
+        if (window.dbPage) { clearInterval(t); resolve(window.dbPage); }
+      }, 50);
+    });
+  }
+
+  let api = null;
+  let all = [];
+
+  const hostOf = (u) => {
+    try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return u; }
+  };
+  const timeOf = (ts) =>
+    new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  function dayLabel(ts) {
+    const d = new Date(ts), now = new Date();
+    const same = (a, b) => a.toDateString() === b.toDateString();
+    if (same(d, now)) return 'Today';
+    const y = new Date(now); y.setDate(now.getDate() - 1);
+    if (same(d, y)) return 'Yesterday';
+    return d.toLocaleDateString(undefined, {
+      weekday: 'short', month: 'short', day: 'numeric',
+      year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric'
+    });
+  }
+
+  function render() {
+    const q = $('q').value.trim().toLowerCase();
+    const shown = all
+      .filter((e) => !q || (e.title + ' ' + e.url).toLowerCase().includes(q))
+      .sort((a, b) => b.ts - a.ts);
+    $('count').textContent = all.length
+      ? shown.length === all.length ? all.length + ' entries' : shown.length + ' of ' + all.length
+      : '';
+    const box = $('list');
+    if (!shown.length) {
+      box.replaceChildren(Object.assign(document.createElement('p'), {
+        className: 'empty',
+        textContent: all.length ? 'Nothing matches that search.' : 'No history yet.'
+      }));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    let day = '';
+    for (const e of shown) {
+      const d = dayLabel(e.ts);
+      if (d !== day) {
+        day = d;
+        const h = document.createElement('div');
+        h.className = 'day';
+        h.textContent = d;
+        frag.append(h);
+      }
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.innerHTML = '<span class="time"></span><div class="main">' +
+        '<div class="ttl"></div><div class="host"></div></div>' +
+        '<button class="del" title="Delete">✕</button>';
+      row.querySelector('.time').textContent = timeOf(e.ts);
+      row.querySelector('.ttl').textContent = e.title || e.url;
+      row.querySelector('.host').textContent = hostOf(e.url);
+      row.title = e.url;
+      row.addEventListener('click', () => api.call('open', e.url));
+      row.querySelector('.del').addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        all = (await api.call('remove', { url: e.url, ts: e.ts })) || [];
+        render();
+      });
+      frag.append(row);
+    }
+    box.replaceChildren(frag);
+  }
+
+  let qT = null;
+  $('q').addEventListener('input', () => {
+    clearTimeout(qT);
+    qT = setTimeout(render, 80);
+  });
+
+  $('clear-all').addEventListener('click', async () => {
+    if (!all.length) return;
+    if (!confirm('Clear all browsing history? This cannot be undone.')) return;
+    all = (await api.call('clear')) || [];
+    render();
+  });
+
+  (async () => {
+    api = await relayReady();
+    try { all = (await api.call('list')) || []; }
+    catch (e) { $('count').textContent = 'Load failed: ' + e.message; }
+    render();
+  })();
+</script>
+</body>
+</html>
