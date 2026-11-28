@@ -231,6 +231,70 @@ ipcMain.handle('omni:suggest', (_e, q) => {
   return out;
 });
 
+// ---------- userscripts (built-in manager — no Tampermonkey needed) ----------
+// A script is { id, name, enabled, matches: [pattern], code }. Patterns are
+// @match-style globs ("*://*.example.com/*") or @include-style globs.
+const MATCH_CACHE = new Map();
+function matchRegExp(pattern) {
+  const p = String(pattern || '').trim();
+  if (!p) return null;
+  if (MATCH_CACHE.has(p)) return MATCH_CACHE.get(p);
+  const withScheme = /^[a-z*]+:\/\//i.test(p);
+  let out = '';
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === '*') {
+      if (p.startsWith('*://', i)) { out += '(?:https?|file|ftp)://'; i += 3; }
+      // "*.example.com" right after the scheme also matches the bare domain
+      else if (p[i - 1] === '/' && p.startsWith('*.', i)) { out += '(?:[^/]*\\.)?'; i += 1; }
+      else out += '.*';
+    } else if ('.+?$^{}()|[]\\'.includes(c)) {
+      out += '\\' + c;
+    } else {
+      out += c;
+    }
+  }
+  let re = null;
+  // no scheme = @include-style simple glob: match anywhere in the URL
+  try { re = withScheme ? new RegExp('^' + out + '$', 'i') : new RegExp(out, 'i'); } catch { re = null; }
+  MATCH_CACHE.set(p, re);
+  return re;
+}
+
+const usScripts = () => readJson('userscripts.json', []);
+const urlMatches = (pattern, url) => {
+  const re = matchRegExp(pattern);
+  return !!re && re.test(url);
+};
+
+ipcMain.handle('us:get', () => usScripts());
+ipcMain.handle('us:save', (_e, scripts) => {
+  if (!Array.isArray(scripts)) return false;
+  try { fs.writeFileSync(DATA('userscripts.json'), JSON.stringify(scripts, null, 2)); }
+  catch { return false; }
+  return true;
+});
+ipcMain.handle('us:for-url', (_e, url) => {
+  if (!/^https?:\/\//i.test(url || '')) return [];
+  const gm = readJson('gmstore.json', {});
+  return usScripts()
+    .filter((s) => s && s.enabled && Array.isArray(s.matches) &&
+      s.matches.some((p) => urlMatches(p, url)))
+    .map((s) => ({ id: s.id, name: s.name, code: s.code, values: gm[s.id] || {} }));
+});
+
+// GM_* values live per script id; a null value deletes the key
+ipcMain.handle('us:gm-get', (_e, key, def, scriptId) => {
+  const bag = readJson('gmstore.json', {})[scriptId] || {};
+  return key in bag ? bag[key] : def;
+});
+ipcMain.on('us:gm-set', (_e, key, val, scriptId) => {
+  const all = readJson('gmstore.json', {});
+  const bag = all[scriptId] = all[scriptId] || {};
+  if (val === null) delete bag[key]; else bag[key] = val;
+  try { fs.writeFileSync(DATA('gmstore.json'), JSON.stringify(all)); } catch {}
+});
+
 // ---------- extensions (Chrome Web Store compatible) ----------
 const EXT_DIR = () => path.join(app.getPath('userData'), 'extensions');
 const extensions = new Map();   // id -> Extension

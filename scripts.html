@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Userscripts</title>
+<style>
+  :root {
+    --bg: #171321; --surface: #262032; --surface-2: #2f2842;
+    --fg: #e8def5; --muted: #70627e; --red: #eb6f92; --purple: #c4a7e7;
+    --teal: #9ccfd8; --green: #a6d5a8; --yellow: #f6c177; --border: #3a3350;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 34px 40px 60px;
+    background: var(--bg); color: var(--fg);
+    font: 14px/1.5 "Inter", "Segoe UI", system-ui, sans-serif;
+    user-select: none;
+  }
+  header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 22px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 500; letter-spacing: .5px; }
+  h1 span { color: var(--red); }
+  header .hint { color: var(--muted); font-size: 12px; }
+  .wrap { max-width: 860px; }
+
+  /* ---------- script list ---------- */
+  #list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 34px; }
+  .row {
+    display: flex; align-items: center; gap: 14px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px 14px;
+  }
+  .row.off { opacity: .5; }
+  .row .chk { display: flex; align-items: center; gap: 10px; cursor: pointer; flex-shrink: 0; }
+  .row .chk input { accent-color: var(--red); cursor: pointer; }
+  .row .nm { font-weight: 500; }
+  .row .mt {
+    flex: 1; min-width: 0; color: var(--muted); font-size: 12px;
+    font-family: ui-monospace, "JetBrains Mono", monospace;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .row .del {
+    width: 26px; height: 26px; border-radius: 7px; flex-shrink: 0;
+    background: none; border: none; color: var(--muted); cursor: pointer;
+    font: inherit; font-size: 13px;
+  }
+  .row .del:hover { background: var(--surface-2); color: var(--red); }
+  .empty { color: var(--muted); font-size: 13px; margin: 0 0 34px; }
+
+  /* ---------- add form ---------- */
+  form {
+    display: flex; flex-direction: column; gap: 10px;
+    border-top: 1px solid var(--border); padding-top: 26px;
+  }
+  form h2 { margin: 0 0 4px; font-size: 13px; font-weight: 500; color: var(--purple); }
+  input, textarea {
+    width: 100%; background: var(--surface); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 10px 13px; font: inherit; outline: none; user-select: text;
+  }
+  input:focus, textarea:focus { border-color: var(--red); background: var(--surface-2); }
+  input::placeholder, textarea::placeholder { color: var(--muted); }
+  textarea {
+    resize: vertical; min-height: 62px;
+    font-family: ui-monospace, "JetBrains Mono", monospace; font-size: 12px;
+  }
+  #f-code { min-height: 190px; }
+  .rowline { display: flex; align-items: center; gap: 14px; }
+  button.primary {
+    background: var(--surface-2); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 9px 20px; font: inherit; cursor: pointer;
+  }
+  button.primary:hover { border-color: var(--red); color: var(--red); }
+  #msg { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1><span>ƒx</span> userscripts</h1>
+    <span class="hint">Glob patterns, one per line — e.g. *://*.example.com/*</span>
+  </header>
+
+  <div id="list"></div>
+
+  <form id="add">
+    <h2>Add script</h2>
+    <input id="f-name" type="text" placeholder="Name" spellcheck="false" />
+    <textarea id="f-matches" placeholder="*://*.example.com/*" spellcheck="false"></textarea>
+    <textarea id="f-code" placeholder="// ==UserScript== style javascript; GM_addStyle / GM_getValue available" spellcheck="false"></textarea>
+    <div class="rowline">
+      <button class="primary" type="submit">Add script</button>
+      <span id="msg"></span>
+    </div>
+  </form>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  // The host injects window.dbScripts at dom-ready; a poll covers the race with
+  // our own inline script running first.
+  function relayReady() {
+    return new Promise((resolve) => {
+      if (window.dbScripts) return resolve(window.dbScripts);
+      const t = setInterval(() => {
+        if (window.dbScripts) { clearInterval(t); resolve(window.dbScripts); }
+      }, 50);
+      window.addEventListener('db-us-ready', () => {
+        if (window.dbScripts) { clearInterval(t); resolve(window.dbScripts); }
+      });
+    });
+  }
+
+  let scripts = [];
+
+  function render() {
+    const box = $('list');
+    if (!scripts.length) {
+      box.innerHTML = '<p class="empty">No userscripts yet — add one below.</p>';
+      return;
+    }
+    box.replaceChildren(...scripts.map((s) => {
+      const row = document.createElement('div');
+      row.className = 'row' + (s.enabled ? '' : ' off');
+      row.innerHTML =
+        '<label class="chk"><input type="checkbox" /><span class="nm"></span></label>' +
+        '<span class="mt"></span>' +
+        '<button class="del" title="Delete">✕</button>';
+      const cb = row.querySelector('input');
+      cb.checked = !!s.enabled;
+      cb.addEventListener('change', () => {
+        s.enabled = cb.checked;
+        row.classList.toggle('off', !s.enabled);
+        persist();
+      });
+      row.querySelector('.nm').textContent = s.name || '(unnamed)';
+      row.querySelector('.mt').textContent = (s.matches || []).join('  ');
+      row.querySelector('.del').addEventListener('click', () => {
+        scripts = scripts.filter((x) => x.id !== s.id);
+        render();
+        persist();
+      });
+      return row;
+    }));
+  }
+
+  async function persist() {
+    const api = await relayReady();
+    try { await api.save(scripts); }
+    catch (e) { $('msg').textContent = 'Save failed: ' + e.message; }
+  }
+
+  async function load() {
+    const api = await relayReady();
+    try { scripts = (await api.list()) || []; }
+    catch (e) { scripts = []; $('msg').textContent = 'Load failed: ' + e.message; }
+    render();
+  }
+
+  $('add').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = $('f-name').value.trim();
+    const matches = $('f-matches').value.split('\n').map((l) => l.trim()).filter(Boolean);
+    const code = $('f-code').value;
+    if (!name || !matches.length || !code.trim()) {
+      $('msg').textContent = 'Name, at least one pattern and code are required.';
+      return;
+    }
+    scripts.push({
+      id: 'us_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+      name, enabled: true, matches, code
+    });
+    $('f-name').value = '';
+    $('f-matches').value = '';
+    $('f-code').value = '';
+    $('msg').textContent = 'Added ' + name + ' — reload a matching page to run it.';
+    render();
+    await persist();
+  });
+
+  load();
+</script>
+</body>
+</html>

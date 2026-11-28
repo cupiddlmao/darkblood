@@ -239,6 +239,13 @@ button:hover { color: var(--fg); }
 #ext-id:focus { border-color: var(--red); }
 #ext-add:hover { background: var(--surface-2); color: var(--red); }
 
+#btn-scripts {
+  width: 28px; height: 28px; flex-shrink: 0; border-radius: 8px;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted); font-size: 13px; line-height: 1;
+}
+#btn-scripts:hover { background: var(--surface-2); color: var(--purple); }
+
 /* ---------- sleeping tab placeholder ---------- */
 .sleeping {
   position: absolute; inset: 0;

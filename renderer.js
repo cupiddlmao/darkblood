@@ -74,6 +74,17 @@ function attachWebview(tab, url) {
   webview.addEventListener('did-navigate', () => {
     webview.executeJavaScript(SB_HOOK, true).catch(() => {});
   });
+  // userscripts ride alongside SponsorBlock — separate listeners, same events
+  webview.addEventListener('dom-ready', () => {
+    try {
+      if (webview.getURL().endsWith('scripts.html')) attachScriptsRelay(webview);
+    } catch {}
+    injectUserScripts(webview);
+  });
+  webview.addEventListener('did-navigate', () => injectUserScripts(webview));
+  webview.addEventListener('did-navigate-in-page', (e) => {
+    if (e.isMainFrame) injectUserScripts(webview);   // SPA route change
+  });
   webview.addEventListener('found-in-page', (e) => {
     if (tab.id === active) {
       const r = e.result;
@@ -234,6 +245,7 @@ function navigate(input) {
 /* ---------- wiring ---------- */
 
 $('btn-new-tab').addEventListener('click', () => createTab());
+$('btn-scripts').addEventListener('click', () => createTab(SCRIPTS_URL));
 $('btn-back').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.navigationHistory?.goBack());
 $('btn-forward').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.navigationHistory?.goForward());
 $('btn-reload').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.reload());
@@ -342,6 +354,134 @@ const SB_HOOK = `(() => {
     }
   }, 300);
 })();`;
+
+/* ---------- userscripts ---------- */
+
+const SCRIPTS_URL = new URL('scripts.html', window.location.href).href;
+
+// GM values are preloaded as a JSON blob so GM_getValue can stay synchronous;
+// writes queue in the page and the host flushes them to main (see startGmFlush).
+// The globals are re-bound before each script's code runs, so a script that only
+// touches GM_* while it loads sees its own namespace.
+function gmShim(script) {
+  return `(() => {
+  const sid = ${JSON.stringify(script.id)};
+  const store = ${JSON.stringify(script.values || {})};
+  window.__dbGmOutbox = window.__dbGmOutbox || [];
+  window.unsafeWindow = window.unsafeWindow || window;
+  window.GM_addStyle = (css) => {
+    const s = document.createElement('style');
+    s.textContent = css;
+    (document.head || document.documentElement).appendChild(s);
+    return s;
+  };
+  window.GM_getValue = (k, d) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : d);
+  window.GM_setValue = (k, v) => { store[k] = v; window.__dbGmOutbox.push({ s: sid, k, v }); };
+  window.GM_deleteValue = (k) => { delete store[k]; window.__dbGmOutbox.push({ s: sid, k, v: null }); };
+  window.GM_listValues = () => Object.keys(store);
+})();`;
+}
+
+async function injectUserScripts(webview) {
+  if (!window.darkblood?.usForUrl) return;
+  let url = '';
+  try { url = webview.getURL(); } catch { return; }
+  if (!/^https?:\/\//i.test(url)) return;
+  let scripts = [];
+  try { scripts = (await window.darkblood.usForUrl(url)) || []; } catch { return; }
+  if (!scripts.length) return;
+  startGmFlush(webview);
+  for (const s of scripts) {
+    // one run per script per URL, even across SPA navigations to the same URL
+    let fresh = false;
+    try {
+      fresh = await webview.executeJavaScript(
+        '(() => { const k = ' + JSON.stringify(url + '#' + s.id) + ';' +
+        ' window.__dbScriptsInjected = window.__dbScriptsInjected || {};' +
+        ' if (window.__dbScriptsInjected[k]) return false;' +
+        ' window.__dbScriptsInjected[k] = 1; return true; })()', false);
+    } catch { continue; }
+    if (!fresh) continue;
+    try { await webview.executeJavaScript(gmShim(s), false); } catch {}
+    try { await webview.executeJavaScript(s.code, false); }
+    catch (e) { console.log('[userscript]', s.name, e.message); }
+  }
+}
+
+// GM_setValue can fire at any time from the page, so poll each guest's outbox
+const gmTimers = new WeakMap();
+function startGmFlush(webview) {
+  if (gmTimers.has(webview)) return;
+  const t = setInterval(() => {
+    if (!webview.isConnected) { clearInterval(t); gmTimers.delete(webview); return; }
+    webview.executeJavaScript('(() => { const o = window.__dbGmOutbox || []; window.__dbGmOutbox = []; return o; })()', false)
+      .then((out) => {
+        for (const w of out || []) window.darkblood?.usGmSet?.(w.k, w.v, w.s);
+      })
+      .catch(() => { clearInterval(t); gmTimers.delete(webview); });
+  }, 3000);
+  gmTimers.set(webview, t);
+}
+
+// scripts.html lives in a <webview>: no preload, no IPC. The host injects this
+// relay, which turns DOM events into requests; the host pumps the queue through
+// the real IPC and resolves the page's promise with window.__dbResponse.
+//   page: window.dbScripts.list() -> CustomEvent('db-us-get') -> __dbUsQueue
+//   host: reads queue -> us:get/us:save -> __dbResponse(id, ok, data)
+const RELAY = `(() => {
+  if (window.dbScripts) return;
+  const pending = new Map();
+  let seq = 0;
+  window.__dbUsQueue = [];
+  window.__dbResponse = (id, ok, data) => {
+    const p = pending.get(id);
+    if (!p) return;
+    pending.delete(id);
+    if (ok) p.resolve(data); else p.reject(new Error(String(data)));
+  };
+  function call(op, payload) {
+    const id = ++seq;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      window.dispatchEvent(new CustomEvent('db-us-get', { detail: { id, op, payload } }));
+    });
+  }
+  window.addEventListener('db-us-get', (e) => { window.__dbUsQueue.push(e.detail); });
+  window.dbScripts = {
+    list: () => call('get'),
+    save: (scripts) => call('save', scripts)
+  };
+  window.dispatchEvent(new CustomEvent('db-us-ready'));
+})();`;
+
+const relayTimers = new WeakMap();
+function attachScriptsRelay(webview) {
+  if (relayTimers.has(webview)) return;
+  webview.executeJavaScript(RELAY, false).catch(() => {});
+  const t = setInterval(async () => {
+    if (!webview.isConnected) { clearInterval(t); relayTimers.delete(webview); return; }
+    let reqs = [];
+    try {
+      reqs = await webview.executeJavaScript(
+        'window.__dbUsQueue ? window.__dbUsQueue.splice(0) : []', false);
+    } catch { clearInterval(t); relayTimers.delete(webview); return; }
+    for (const r of reqs || []) await answerScriptsRequest(webview, r);
+  }, 120);
+  relayTimers.set(webview, t);
+}
+
+async function answerScriptsRequest(webview, req) {
+  const reply = (ok, data) => webview.executeJavaScript(
+    `window.__dbResponse(${JSON.stringify(req.id)}, ${ok}, ${JSON.stringify(data)})`, false)
+    .catch(() => {});
+  try {
+    if (req.op === 'get') return await reply(true, await window.darkblood.usGet());
+    if (req.op === 'save') return await reply(true, await window.darkblood.usSave(req.payload));
+    return await reply(false, 'unknown op');
+  } catch (e) {
+    return reply(false, e.message);
+  }
+}
 
 // shields badge
 if (window.darkblood?.onShields) window.darkblood.onShields((count) => {
@@ -486,7 +626,7 @@ function scheduleSave() {
   clearTimeout(saveT);
   saveT = setTimeout(() => {
     window.darkblood?.sessionSave?.(tabs
-      .filter((t) => t.url && !t.url.includes('newtab.html'))
+      .filter((t) => t.url && !t.url.includes('newtab.html') && !t.url.includes('scripts.html'))
       .map((t) => ({ url: t.url, title: t.title })));
   }, 300);
 }
@@ -497,7 +637,7 @@ window.addEventListener('beforeunload', scheduleSave);
 (async () => {
   let saved = [];
   try { saved = (await window.darkblood?.sessionGet?.()) || []; } catch {}
-  saved = saved.filter((t) => t.url && !t.url.includes('newtab.html')).slice(0, 20);
+  saved = saved.filter((t) => t.url && !t.url.includes('newtab.html') && !t.url.includes('scripts.html')).slice(0, 20);
   if (saved.length) {
     for (const t of saved) {
       const tab = createTab(t.url);
