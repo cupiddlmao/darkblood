@@ -87,8 +87,30 @@
     </div>
   </div>
 
+  <div class="field" style="margin-top: 22px">
+    <div class="lbl"><b>ƒx Userscripts</b><small id="us-count"></small></div>
+    <button id="us-edit" style="background: var(--surface-2); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 7px 13px; cursor: pointer; font: inherit">Open editor</button>
+  </div>
+  <div id="us-list"></div>
+
   <div id="msg"></div>
 </div>
+
+<style>
+  .us-row {
+    display: flex; align-items: center; gap: 12px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 9px 14px; margin-bottom: 8px;
+  }
+  .us-row b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+  .us-row small { color: var(--muted); }
+  .us-row.off b { color: var(--muted); }
+  .us-row button {
+    background: none; border: none; color: var(--muted); cursor: pointer;
+    font-size: 14px; padding: 2px 6px; border-radius: 6px;
+  }
+  .us-row button:hover { color: var(--red); background: var(--surface-2); }
+</style>
 
 <script>
   const $ = (id) => document.getElementById(id);
@@ -141,9 +163,42 @@
   $('f-abd').addEventListener('change', () => save({ downloadsUseAbd: $('f-abd').checked }));
   $('f-port').addEventListener('change', () => save({ downloadsPort: $('f-port').value }));
 
+  async function renderScripts() {
+    let scripts = [];
+    try { scripts = await api.call('us-list'); } catch { return; }
+    const box = $('us-list'); box.innerHTML = '';
+    $('us-count').textContent = scripts.length
+      ? scripts.filter((s) => s.enabled).length + ' of ' + scripts.length + ' enabled'
+      : 'None yet — paste your Tampermonkey scripts in';
+    for (const s of scripts) {
+      const row = document.createElement('div');
+      row.className = 'us-row' + (s.enabled ? '' : ' off');
+      const name = document.createElement('b'); name.textContent = s.name || s.id;
+      const meta = document.createElement('small'); meta.textContent = (s.matches || []).length + ' match' + ((s.matches || []).length === 1 ? '' : 'es');
+      const on = document.createElement('input'); on.type = 'checkbox'; on.checked = !!s.enabled; on.title = 'Enabled';
+      const del = document.createElement('button'); del.textContent = '\u2715'; del.title = 'Delete';
+      row.append(meta, on, del);
+      box.append(row);
+      on.addEventListener('change', async () => {
+        const next = scripts.map((x) => (x.id === s.id ? { ...x, enabled: on.checked } : x));
+        try { await api.call('us-save', next); say(on.checked ? 'Enabled ' + s.name : 'Disabled ' + s.name); renderScripts(); }
+        catch (e) { say('Save failed'); }
+      });
+      del.addEventListener('click', async () => {
+        const next = scripts.filter((x) => x.id !== s.id);
+        try { await api.call('us-save', next); say('Deleted ' + (s.name || s.id)); renderScripts(); }
+        catch (e) { say('Delete failed'); }
+      });
+    }
+  }
+
+  $('us-edit').addEventListener('click', async () => {
+    try { await api.call('open-scripts'); } catch (e) { say('Failed: ' + e.message); }
+  });
+
   (async () => {
     api = await relayReady();
-    try { apply(await api.call('get')); }
+    try { apply(await api.call('get')); renderScripts(); }
     catch (e) { $('msg').textContent = 'Load failed: ' + e.message; }
   })();
 </script>

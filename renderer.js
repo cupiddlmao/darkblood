@@ -593,6 +593,10 @@ async function answerPageRequest(webview, kind, req) {
         applyPrefs(view);
         return await reply(true, view);
       }
+      // userscript management lives here too (list / toggle / delete / editor)
+      if (req.op === 'us-list') return await reply(true, await window.darkblood.usGet());
+      if (req.op === 'us-save') return await reply(true, await window.darkblood.usSave(req.payload));
+      if (req.op === 'open-scripts') { createTab(SCRIPTS_URL); return await reply(true, true); }
     }
     if (kind === 'history') {
       if (req.op === 'list') return await reply(true, await window.darkblood.historyList());
