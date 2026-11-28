@@ -1096,8 +1096,10 @@ window.addEventListener('beforeunload', scheduleSave);
 (async () => {
   await loadPrefs();
   let saved = [];
-  try { saved = (await window.darkblood?.sessionGet?.()) || []; } catch {}
-  saved = saved.filter((t) => t.url && !isInternalUrl(t.url)).slice(0, 20);
+  if (prefs.startup !== 'fresh') {
+    try { saved = (await window.darkblood?.sessionGet?.()) || []; } catch {}
+    saved = saved.filter((t) => t.url && !isInternalUrl(t.url)).slice(0, 20);
+  }
   if (saved.length) {
     for (const t of saved) {
       const tab = createTab(t.url);

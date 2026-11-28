@@ -208,7 +208,8 @@ const SETTINGS_DEFAULTS = {
   sleepMinutes: 15,          // park background tabs after this long
   accent: '#eb6f92',         // UI accent color
   downloadsUseAbd: true,     // hand downloads to AB Download Manager
-  downloadsPort: 15151       // AB DM REST port
+  downloadsPort: 15151,      // AB DM REST port
+  startup: 'resume'          // 'resume' saved session | 'fresh' new tab
 };
 const SEARCH_ENGINES = {
   ddg:       { name: 'DuckDuckGo',   url: 'https://duckduckgo.com/?q=%s' },
@@ -295,8 +296,21 @@ ipcMain.handle('bookmark:get', (_e, url) => bookmarks.find((b) => b.url === url)
 ipcMain.handle('bookmark:state', (_e, url) => bookmarks.some((b) => b.url === url));
 ipcMain.handle('bookmark:list', () => bookmarks);
 
+// OAuth callbacks carry live one-time auth codes/tokens — keep the page but
+// drop the sensitive query params so they never land in history/suggestions
+const SENSITIVE_PARAMS = /\b(code|token|access_token|refresh_token|id_token|session_state)=[^&]*/gi;
+const scrubUrl = (u) => {
+  try {
+    const p = new URL(u);
+    if (!/[?&](code|token|access_token|refresh_token|id_token|session_state)=/.test(p.search)) return u;
+    p.search = p.search.replace(SENSITIVE_PARAMS, '').replace(/[?&]&/, '?').replace(/[?&]$/, '');
+    return p.toString();
+  } catch { return u; }
+};
+
 ipcMain.on('history:add', (_e, url, title) => {
   if (!/^https?:\/\//.test(url)) return;
+  url = scrubUrl(url);
   const last = history[history.length - 1];
   if (last && last.url === url) { last.ts = Date.now(); if (title) last.title = title; }
   else history.push({ url, title: title || url, ts: Date.now() });

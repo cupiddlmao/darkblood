@@ -93,6 +93,14 @@
   </div>
   <div id="us-list"></div>
 
+  <div class="field">
+    <div class="lbl"><b>Startup</b><small>What to show when the browser launches</small></div>
+    <select id="f-startup">
+      <option value="resume">Restore last session</option>
+      <option value="fresh">Start with a fresh tab</option>
+    </select>
+  </div>
+
   <div id="msg"></div>
 </div>
 
@@ -143,6 +151,7 @@
     $('f-abd').checked = v.downloadsUseAbd !== false;
     $('f-port').value = v.downloadsPort ?? 15151;
     $('f-port').disabled = !$('f-abd').checked;
+    $('f-startup').value = v.startup || 'resume';
     document.documentElement.style.setProperty('--red', v.accent || '#eb6f92');
   }
 
@@ -162,6 +171,7 @@
   $('f-accent').addEventListener('change', () => save({ accent: $('f-accent').value }));
   $('f-abd').addEventListener('change', () => save({ downloadsUseAbd: $('f-abd').checked }));
   $('f-port').addEventListener('change', () => save({ downloadsPort: $('f-port').value }));
+  $('f-startup').addEventListener('change', () => save({ startup: $('f-startup').value }));
 
   async function renderScripts() {
     let scripts = [];
