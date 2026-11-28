@@ -297,7 +297,6 @@ async function navigate(input) {
 /* ---------- wiring ---------- */
 
 $('btn-new-tab').addEventListener('click', () => createTab());
-$('btn-scripts').addEventListener('click', () => createTab(SCRIPTS_URL));
 $('btn-settings').addEventListener('click', () => createTab(SETTINGS_URL));
 $('btn-history')?.addEventListener('click', () => createTab(HISTORY_URL));
 $('btn-back').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.navigationHistory?.goBack());

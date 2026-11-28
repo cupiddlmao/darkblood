@@ -54,6 +54,7 @@ function createWindow() {
   win.loadURL('dbapp://browser/index.html');
   win.once('ready-to-show', () => win.show());
 
+
   // surface renderer errors on our stdout so failures aren't silent
   win.webContents.on('console-message', (e) => {
     console.log('[renderer]', e.message);
