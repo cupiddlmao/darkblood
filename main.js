@@ -66,6 +66,7 @@ function createWindow() {
   });
 }
 
+
 // ---------- session restore ----------
 const SESSION_FILE = () => path.join(app.getPath('userData'), 'session.json');
 let saveTimer = null;
@@ -395,7 +396,7 @@ app.whenReady().then(() => {
   });
   // lets <browser-action-list> render extension icons in our UI
   ElectronChromeExtensions.handleCRXProtocol(session.defaultSession);
-  protocol.handle('dbapp', (request) => {
+  const serveDbapp = (request) => {
     const u = new URL(request.url);
     const rel = decodeURIComponent(u.pathname).replace(/^\/+/, '') || 'index.html';
     const file = path.join(__dirname, rel);
@@ -407,7 +408,11 @@ app.whenReady().then(() => {
     } catch {
       return new Response('Not found', { status: 404 });
     }
-  });
+  };
+  protocol.handle('dbapp', serveDbapp);
+  // webviews run in persist:main, which keeps its own protocol registry —
+  // without this the internal pages (newtab, scripts) never load inside a tab
+  session.fromPartition('persist:main').protocol.handle('dbapp', serveDbapp);
   ipcMain.on('ext-add-tab', (_e, wcId) => {
     const wc = wcFromId(wcId);
     if (wc && chromeExtensions) chromeExtensions.addTab(wc, win);

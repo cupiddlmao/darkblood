@@ -50,6 +50,7 @@ function attachWebview(tab, url) {
   webview.addEventListener('page-title-updated', (e) => { tab.title = e.title; renderTabs(); });
   webview.addEventListener('page-favicon-updated', (e) => { tab.favicon = e.favUrl; renderTabs(); });
   webview.addEventListener('did-navigate', (e) => {
+    if (e.url.startsWith('dbapp://')) return;   // internal pages: newtab, scripts
     if (e.url.startsWith('file://') && e.url.endsWith('newtab.html')) return;
     tab.url = e.url;
     if (tab.id === active) { $('url').value = e.url; refreshShield(); refreshBookmark(); window.darkblood?.reportActive?.(e.url); }
