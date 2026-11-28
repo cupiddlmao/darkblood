@@ -55,7 +55,7 @@ function attachWebview(tab, url) {
     if (e.url.startsWith('dbapp://')) return;   // internal pages: newtab, scripts
     if (e.url.startsWith('file://') && e.url.endsWith('newtab.html')) return;
     tab.url = e.url;
-    if (tab.id === active) { $('url').value = e.url; refreshShield(); refreshBookmark(); window.darkblood?.reportActive?.(e.url); }
+    if (tab.id === active) { $('url').value = e.url; omniGen++; omniItems = []; hideOmni(); refreshShield(); refreshBookmark(); window.darkblood?.reportActive?.(e.url); }
     window.darkblood?.historyAdd?.(e.url, tab.title);
     loadSponsorBlock(tab);
     scheduleSave();
@@ -364,7 +364,7 @@ $('url').addEventListener('keydown', (e) => {
     if (e.key === 'ArrowUp') { e.preventDefault(); omniSel = (omniSel - 1 + omniItems.length) % omniItems.length; renderOmni(); return; }
     if (e.key === 'Enter' && omniSel >= 0) { e.preventDefault(); pick(omniItems[omniSel]); return; }
   }
-  if (e.key === 'Enter') { hideOmni(); navigate($('url').value); }
+  if (e.key === 'Enter') { omniGen++; clearTimeout(omniT); omniItems = []; hideOmni(); navigate($('url').value); }
   if (e.key === 'Escape') { hideOmni(); $('url').blur(); tabs.find((x) => x.id === active)?.webview.focus(); }
 });
 $('url').addEventListener('focus', () => $('url').select());
@@ -956,6 +956,9 @@ $('btn-star').addEventListener('click', toggleBookmark);
 const omni = $('omni');
 const normHost = (u) => u.replace(/^https?:\/\/(www\.)?/, '').slice(0, 40);
 let omniItems = [], omniSel = -1, omniT = null;
+// bumping this invalidates in-flight debounced suggestions so they can't
+// re-open the dropdown after Enter/blur/navigation already closed it
+let omniGen = 0;
 
 function hideOmni() {
   omni.classList.remove('open');
@@ -989,14 +992,18 @@ function renderOmni() {
 
 $('url').addEventListener('input', () => {
   clearTimeout(omniT);
+  const gen = ++omniGen;
   omniT = setTimeout(async () => {
     const q = $('url').value;
     if (!q.trim()) { omniItems = []; renderOmni(); return; }
     omniItems = await window.darkblood.omniSuggest(q);
     omniSel = -1;
+    if (gen !== omniGen) return;   // Enter/blur/nav happened while we were fetching
     renderOmni();
   }, 120);
 });
+// clicking into the page (webview steals focus) closes the dropdown
+$('url').addEventListener('blur', () => { omniGen++; hideOmni(); });
 
 // ---------- session save/restore ----------
 
