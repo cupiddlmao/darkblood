@@ -38,5 +38,8 @@ contextBridge.exposeInMainWorld('darkblood', {
   dlOpen: (p) => ipcRenderer.send('dl:open', p),
   dlCancel: (id) => ipcRenderer.send('dl:cancel', id),
   onDownload: (cb) => ipcRenderer.on('dl:update', (_e, d) => cb(d)),
-  ctxShow: (info) => ipcRenderer.send('ctx:show', info)
+  ctxShow: (info) => ipcRenderer.send('ctx:show', info),
+  zoomGet: (host) => ipcRenderer.invoke('zoom:get', host),
+  zoomSet: (host, factor) => ipcRenderer.invoke('zoom:set', host, factor),
+  onZoomReset: (cb) => ipcRenderer.on('zoom-reset', (_e, url) => cb(url))
 });

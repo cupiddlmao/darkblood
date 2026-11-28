@@ -102,6 +102,12 @@ function attachWebview(tab, url) {
       }
     } catch {}
     injectUserScripts(webview);
+    applySiteZoom(webview);
+  });
+  // ctrl+wheel inside the guest asks for a zoom change; we own the factor
+  webview.addEventListener('zoom-changed', (e) => {
+    const cur = webview.getZoomFactor();
+    setZoom(webview, e.zoomDirection === 'in' ? cur + 0.1 : cur - 0.1);
   });
   webview.addEventListener('did-navigate', () => injectUserScripts(webview));
   webview.addEventListener('did-navigate-in-page', (e) => {
@@ -297,6 +303,7 @@ window.addEventListener('keydown', (e) => {
   else if (mod && e.key === 'r') { e.preventDefault(); tabs.find((x) => x.id === active)?.webview.reload(); }
   else if (mod && e.key === 'd') { e.preventDefault(); toggleBookmark(); }
   else if (mod && e.key === 'f') { e.preventDefault(); openFind(); }
+  else if (mod && e.key === '0') { e.preventDefault(); resetZoom(); }
   else if (mod && e.shiftKey && e.key.toLowerCase() === 'b') {
     e.preventDefault();
     const v = localStorage.getItem('bmbar-hidden') === '1' ? '0' : '1';
@@ -314,6 +321,16 @@ window.darkblood?.shieldsState && refreshShield();
 window.darkblood?.onNavigateActive?.((url) => {
   const t = tabs.find((x) => x.id === active);
   if (t && t.webview) t.webview.loadURL(url);
+});
+
+// Ctrl+0 pressed inside a guest page: main already reset that webContents,
+// this just mirrors it in the tab and shows the toast
+window.darkblood?.onZoomReset?.((url) => {
+  const t = tabs.find((x) => {
+    if (!x.webview) return false;
+    try { return x.webview.getURL() === url; } catch { return false; }
+  });
+  if (t) { t.webview.setZoomFactor(1); zoomToast(t.webview, 1); }
 });
 
 // ---------- SponsorBlock: skip sponsored segments in videos ----------
@@ -446,6 +463,58 @@ function syncNewtabPages() {
         t.webview.executeJavaScript(newtabScript(), false).catch(() => {});
     } catch {}
   }
+}
+
+/* ---------- per-site zoom ---------- */
+
+const siteHost = (url) => {
+  try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; }
+};
+
+function zoomToast(webview, factor) {
+  const pct = Math.round(factor * 100) + '%';
+  webview.executeJavaScript(`(() => {
+  let el = document.getElementById('__db_zoom_toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = '__db_zoom_toast';
+    el.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;' +
+      'background:#171321;border:1px solid ${prefs.accent || '#eb6f92'};color:#e8def5;' +
+      'padding:6px 12px;border-radius:9px;font:12px system-ui,sans-serif;' +
+      'opacity:0;transition:opacity .2s;pointer-events:none';
+    document.body.appendChild(el);
+  }
+  el.textContent = ${JSON.stringify(pct)};
+  el.style.opacity = '1';
+  clearTimeout(window.__dbZoomT);
+  window.__dbZoomT = setTimeout(() => { el.style.opacity = '0'; }, 900);
+})();`, false).catch(() => {});
+}
+
+async function applySiteZoom(webview) {
+  let url = '';
+  try { url = webview.getURL(); } catch { return; }
+  if (!/^https?:/i.test(url)) return;
+  const host = siteHost(url);
+  if (!host) return;
+  let f = 1;
+  try { f = await window.darkblood.zoomGet(host); } catch {}
+  if (f !== webview.getZoomFactor()) webview.setZoomFactor(f);
+}
+
+function setZoom(webview, factor) {
+  const f = Math.min(5, Math.max(0.25, Math.round(factor * 10) / 10));
+  webview.setZoomFactor(f);
+  zoomToast(webview, f);
+  let url = '';
+  try { url = webview.getURL(); } catch {}
+  const host = siteHost(url);
+  if (host) window.darkblood?.zoomSet?.(host, f)?.catch?.(() => {});
+}
+
+function resetZoom() {
+  const t = tabs.find((x) => x.id === active);
+  if (t?.webview) setZoom(t.webview, 1);
 }
 
 // settings.html / history.html run in a webview (no IPC): same relay pattern as

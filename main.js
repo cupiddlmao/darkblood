@@ -233,6 +233,21 @@ ipcMain.handle('settings:set', (_e, patch) => {
   return settingsView();
 });
 
+// per-site zoom lives beside the other settings as settings.zooms = { host: 1.25 }
+ipcMain.handle('zoom:get', (_e, host) => {
+  const z = (settings.zooms || {})[host];
+  return typeof z === 'number' ? z : 1;
+});
+ipcMain.handle('zoom:set', (_e, host, factor) => {
+  if (!host) return 1;
+  const f = Math.min(5, Math.max(0.25, Math.round(Number(factor) * 10) / 10));
+  const zooms = { ...(settings.zooms || {}) };
+  if (f === 1) delete zooms[host]; else zooms[host] = f;
+  settings = { ...settings, zooms };
+  saveSettings();
+  return f;
+});
+
 // ---------- bookmarks + history ----------
 
 let bookmarks = readJson('bookmarks.json', []);   // [{url, title, ts}]
@@ -580,6 +595,25 @@ ipcMain.on('ctx:show', (e, info) => {
   if (!items.length) return;
   const host = BrowserWindow.fromWebContents(e.sender);
   Menu.buildFromTemplate(items).popup({ window: host });
+});
+
+// Ctrl+0 inside a guest page can't reach the host keydown handler, so reset
+// zoom from the guest's own input stream
+app.on('web-contents-created', (_e, contents) => {
+  if (contents.getType() !== 'webview') return;
+  contents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || !input.control || input.key !== '0') return;
+    event.preventDefault();
+    contents.setZoomFactor(1);
+    const host = hostOf(contents.getURL());
+    if (host) {
+      const zooms = { ...(settings.zooms || {}) };
+      delete zooms[host];
+      settings = { ...settings, zooms };
+      saveSettings();
+    }
+    win?.webContents.send('zoom-reset', contents.getURL());
+  });
 });
 
 app.whenReady().then(() => {
