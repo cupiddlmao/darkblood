@@ -723,16 +723,25 @@ app.whenReady().then(() => {
     'sec-ch-ua-mobile': '?0',
     'sec-ch-ua-platform': '"Linux"'
   };
+  const isGoogleUrl = (u) => {
+    try { return /(^|\.)google\.[a-z.]+(\/|$)|(^|\.)googleusercontent\.com(\/|$)|(^|\.)gstatic\.com(\/|$)/.test(new URL(u).hostname); }
+    catch { return false; }
+  };
   const chromeBrandHeaders = (sess) => {
-    sess.webRequest.onBeforeSendHeaders({ urls: ['*://*.google.com/*', '*://*.googleusercontent.com/*'] }, (details, cb) => {
-      const h = details.requestHeaders;
-      for (const k of Object.keys(h)) if (/^sec-ch-ua(-mobile|-platform)?$/i.test(k)) delete h[k];
-      Object.assign(h, CH_HEADERS);
-      cb({ requestHeaders: h });
+    // NOTE: scoped url patterns ('*://*.google.com/*') never fire in Electron 45
+    // (verified empirically) — use <all_urls> and gate inside the callback
+    sess.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (details, cb) => {
+      if (isGoogleUrl(details.url)) {
+        const h = details.requestHeaders;
+        for (const k of Object.keys(h)) if (/^sec-ch-ua(-mobile|-platform)?$/i.test(k)) delete h[k];
+        Object.assign(h, CH_HEADERS);
+      }
+      cb({ requestHeaders: details.requestHeaders });
     });
   };
   chromeBrandHeaders(session.defaultSession);
   chromeBrandHeaders(session.fromPartition('persist:main'));
+
 
   // full chrome.* API layer: tabs, cookies, runtime, popups, context menus.
   // Registered BEFORE createWindow so no tab registration races the handlers.
