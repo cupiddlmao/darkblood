@@ -5,6 +5,7 @@ const NEW_TAB = new URL('newtab.html', window.location.href).href;
 let nextId = 0;
 let tabs = [];          // { id, webview, title, url }
 let active = null;
+let bookmarkedUrls = new Set();   // for the will-navigate scroll save (sync check)
 
 /* ---------- extensions: tab plumbing for electron-chrome-extensions ---------- */
 
@@ -57,6 +58,7 @@ function attachWebview(tab, url) {
     window.darkblood?.historyAdd?.(e.url, tab.title);
     loadSponsorBlock(tab);
     scheduleSave();
+    restoreScroll(tab, e.url);
   });
   webview.addEventListener('did-navigate-in-page', (e) => {
     if (e.isMainFrame) {
@@ -68,6 +70,16 @@ function attachWebview(tab, url) {
   });
   webview.addEventListener('update-target-url', (e) => { $('statusbar').textContent = e.url; });
   // native menu for guest pages — only webviews get this event, never the host UI
+  // Leaving a bookmarked page: navigation resets scroll before we can read it,
+  // so use the position the refresh loop sampled moments ago.
+  webview.addEventListener('will-navigate', (e) => {
+    let cur = '';
+    try { cur = webview.getURL(); } catch {}
+    if (!bookmarkedUrls.has(cur)) return;
+    const t = tabs.find((x) => x.webview === webview);
+    if (t && Number.isFinite(t.lastScrollY))
+      window.darkblood?.bookmarkScroll?.(cur, t.lastScrollY)?.catch?.(() => {});
+  });
   webview.addEventListener('context-menu', (e) => {
     const p = e.params || {};
     try {
@@ -173,9 +185,11 @@ setInterval(async () => {
   }
 }, 60000);
 
-function closeTab(id) {
+async function closeTab(id) {
   const i = tabs.findIndex((t) => t.id === id);
   if (i === -1) return;
+  const tab = tabs[i];
+  if (tab.webview) await saveScroll(tab.webview);
   try { window.darkblood?.extRemoveTab?.(tabs[i].webview.getWebContentsId()); } catch {}
   tabs[i].webview.remove();
   tabs.splice(i, 1);
@@ -183,6 +197,14 @@ function closeTab(id) {
   if (tabs.length === 0) { window.darkblood.win('close'); return; }
   activate(tabs[Math.max(0, i - 1)].id);
 }
+
+// cheap sampler: remembers where the visible page is scrolled, so a click on a
+// link can still persist the reading position after Chromium resets scroll
+setInterval(() => {
+  const t = tabs.find((x) => x.id === active);
+  if (!t?.webview) return;
+  scrollYOf(t.webview).then((y) => { t.lastScrollY = y; }).catch(() => {});
+}, 400);
 
 function activate(id) {
   const t = tabs.find((x) => x.id === id);
@@ -261,12 +283,13 @@ function updateNav() {
 const isUrl = (s) =>
   /^https?:\/\//.test(s) || /^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(s) || s.startsWith('localhost');
 
-function navigate(input) {
+async function navigate(input) {
   const t = tabs.find((x) => x.id === active);
   if (!t) return;
   const q = input.trim();
   if (!q) return;
   const url = isUrl(q) ? (/^https?:\/\//.test(q) ? q : 'https://' + q) : searchUrlFor(q);
+  if (t.webview) await saveScroll(t.webview);   // remember reading position first
   t.webview.loadURL(url);
   t.webview.focus();
 }
@@ -720,6 +743,40 @@ if (window.darkblood?.onShields) window.darkblood.onShields((count) => {
 
 // ---------- bookmarks ----------
 
+const scrollYOf = async (webview) => {
+  try {
+    const y = await webview.executeJavaScript('window.scrollY', false);
+    return Number.isFinite(y) ? Math.round(y) : 0;
+  } catch { return 0; }
+};
+
+// remember the reading position when leaving a bookmarked page
+async function saveScroll(webview) {
+  let url = '';
+  try { url = webview.getURL(); } catch { return; }
+  if (!url || url.startsWith('file://') || url.startsWith('dbapp://')) return;
+  const y = await scrollYOf(webview);
+  window.darkblood?.bookmarkScroll?.(url, y)?.catch?.(() => {});
+}
+
+function restoreScroll(tab, url) {
+  clearTimeout(tab.scrollT);
+  tab.scrollT = setTimeout(async () => {
+    const wv = tab.webview;
+    if (!wv || tab.url !== url) return;
+    try {
+      const b = await window.darkblood.bookmarkGet(url);
+      if (!b || !b.scrollY) return;
+      // only jump on pages that can actually scroll
+      const tall = await wv.executeJavaScript(
+        '(() => { const h = (document.body && document.body.scrollHeight) || ' +
+        'document.documentElement.scrollHeight; return h > window.innerHeight; })()', false);
+      if (!tall) return;
+      await wv.executeJavaScript('window.scrollTo(0, ' + Number(b.scrollY) + ')', false);
+    } catch {}
+  }, 800);
+}
+
 async function refreshBookmark() {
   const t = tabs.find((x) => x.id === active);
   const url = t && (t.url || t.webview.src);
@@ -734,7 +791,8 @@ async function toggleBookmark() {
   const t = tabs.find((x) => x.id === active);
   const url = t && (t.url || t.webview.src);
   if (!url || url.startsWith('file://')) return;
-  const marked = await window.darkblood.bookmarkToggle(url, t.title);
+  const y = t.webview ? await scrollYOf(t.webview) : 0;
+  const marked = await window.darkblood.bookmarkToggle(url, t.title, y);
   $('btn-star').classList.toggle('marked', marked);
   renderBookmarkBar();
 }
@@ -744,6 +802,7 @@ async function toggleBookmark() {
 async function renderBookmarkBar() {
   const bar = $('bmbar');
   const list = await (window.darkblood?.bookmarksList?.() ?? []);
+  bookmarkedUrls = new Set(list.map((b) => b.url));
   bar.replaceChildren(...list.map((b) => {
     const d = document.createElement('div');
     d.className = 'bm';

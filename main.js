@@ -182,10 +182,15 @@ async function enableShields() {
 // ---------- settings ----------
 const DATA = (f) => path.join(app.getPath('userData'), f);
 const readJson = (f, fallback) => { try { return JSON.parse(fs.readFileSync(DATA(f), 'utf8')); } catch { return fallback; } };
-let saveT2 = null;
+// one debounce per file — a single shared timer let a history write cancel a
+// pending bookmarks write (losing saved scroll positions)
+const saveTimers = new Map();
 const writeJsonSoon = (f, data) => {
-  clearTimeout(saveT2);
-  saveT2 = setTimeout(() => { try { fs.writeFileSync(DATA(f), JSON.stringify(data)); } catch {} }, 500);
+  clearTimeout(saveTimers.get(f));
+  saveTimers.set(f, setTimeout(() => {
+    saveTimers.delete(f);
+    try { fs.writeFileSync(DATA(f), JSON.stringify(data)); } catch {}
+  }, 500));
 };
 
 const SETTINGS_DEFAULTS = {
@@ -250,18 +255,33 @@ ipcMain.handle('zoom:set', (_e, host, factor) => {
 
 // ---------- bookmarks + history ----------
 
-let bookmarks = readJson('bookmarks.json', []);   // [{url, title, ts}]
+let bookmarks = readJson('bookmarks.json', []);   // [{url, title, ts, scrollY}]
 let history  = readJson('history.json', []);      // [{url, title, ts}], newest last
 
 const normUrl = (u) => u.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '');
 
-ipcMain.handle('bookmark:toggle', (_e, url, title) => {
+ipcMain.handle('bookmark:toggle', (_e, url, title, scrollY) => {
   const i = bookmarks.findIndex((b) => b.url === url);
   if (i >= 0) bookmarks.splice(i, 1);
-  else bookmarks.push({ url, title: title || url, ts: Date.now() });
+  else bookmarks.push({
+    url, title: title || url, ts: Date.now(),
+    scrollY: Math.max(0, Math.round(Number(scrollY) || 0))
+  });
   writeJsonSoon('bookmarks.json', bookmarks);
   return i < 0;   // true = now bookmarked
 });
+// reading position updates: navigation away / tab close
+ipcMain.handle('bookmark:scroll', (_e, url, scrollY) => {
+  const b = bookmarks.find((x) => x.url === url);
+  if (!b) return false;
+  const y = Number(scrollY);
+  if (Number.isFinite(y) && y >= 0) {
+    b.scrollY = Math.round(y);
+    writeJsonSoon('bookmarks.json', bookmarks);
+  }
+  return true;
+});
+ipcMain.handle('bookmark:get', (_e, url) => bookmarks.find((b) => b.url === url) || null);
 ipcMain.handle('bookmark:state', (_e, url) => bookmarks.some((b) => b.url === url));
 ipcMain.handle('bookmark:list', () => bookmarks);
 
