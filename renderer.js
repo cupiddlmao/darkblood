@@ -781,11 +781,21 @@ const scrollYOf = async (webview) => {
 };
 
 // remember the reading position when leaving a bookmarked page
+// executeJavaScript on a webview whose navigation never commits (still
+// loading, crashed guest) never resolves — cap it so callers can't hang
+function withTimeout(p, ms) {
+  return Promise.race([
+    Promise.resolve(p).catch(() => null),
+    new Promise((r) => setTimeout(() => r(null), ms))
+  ]);
+}
+
 async function saveScroll(webview) {
   let url = '';
   try { url = webview.getURL(); } catch { return; }
   if (!url || url.startsWith('file://') || url.startsWith('dbapp://')) return;
-  const y = await scrollYOf(webview);
+  const y = await withTimeout(scrollYOf(webview), 300);
+  if (y === null) return;
   window.darkblood?.bookmarkScroll?.(url, y)?.catch?.(() => {});
 }
 
