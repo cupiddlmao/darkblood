@@ -438,5 +438,7 @@ webview.hidden { visibility: hidden; }
   cursor: grabbing;
 }
 body.tab-dragging { user-select: none; cursor: grabbing; }
+/* no window-drag zone while a tab is held, so gaps/edges can never hijack the gesture */
+body.tab-dragging #tabstrip { -webkit-app-region: no-drag; }
 body.tab-dragging .tab { pointer-events: none; }
 body.tab-dragging .tab.dragging { pointer-events: auto; }

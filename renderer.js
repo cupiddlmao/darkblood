@@ -305,12 +305,14 @@ window.addEventListener('mousemove', (e) => {
     document.body.classList.add('tab-dragging');
   }
   // find the rightmost tab whose center we have crossed → that slot + 1
+  // slot = how many OTHER tabs have their centre left of the cursor. Uses layout
+  // (offsetLeft), not rects, so neighbours' mid-flight FLIP transforms can't skew it.
   const idx = tabs.indexOf(dragT.tab);
+  const base = node.getBoundingClientRect().left - (node._dx || 0) - node.offsetLeft;
   let insert = 0;
-  for (let i = 0; i < tabs.length; i++) {
-    if (i === idx) continue;
-    const r = tabs[i].el.getBoundingClientRect();
-    if (e.clientX > r.left + r.width / 2) insert = Math.max(insert, tabs.indexOf(tabs[i]) + 1);
+  for (const t of tabs) {
+    if (t === dragT.tab) continue;
+    if (e.clientX > base + t.el.offsetLeft + t.el.offsetWidth / 2) insert++;
   }
   if (insert !== idx) {
     tabs.splice(idx, 1);
@@ -368,6 +370,13 @@ function renderTabs() {
       else { fav = new DOMParser().parseFromString(FAV_SVG, 'text/html').body.firstChild; }
       d.querySelector('.favicon').replaceWith(fav);
     }
+  }
+  // DOM order must follow the data model (nodes are persistent, so appendChild alone never reorders)
+  let ref = el.firstElementChild;
+  for (const t of tabs) {
+    while (ref && !live.has(ref)) ref = ref.nextElementSibling;   // skip closing leftovers
+    if (ref === t.el) ref = ref.nextElementSibling;
+    else el.insertBefore(t.el, ref);
   }
   for (const c of [...el.children]) if (!live.has(c)) retireTab(c);
   // FLIP: last, invert, play
