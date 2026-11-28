@@ -427,3 +427,16 @@ webview.hidden { visibility: hidden; }
 /* suggestion + find popups ease in */
 #omni.open, #findbar.open { animation: pop-in .14s var(--ease); }
 @keyframes pop-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+
+/* drag-reordering a tab: it owns its transform, no transitions allowed */
+.tab.dragging {
+  transition: none !important;
+  z-index: 10;
+  position: relative;
+  box-shadow: 0 2px 10px rgba(0,0,0,.45);
+  background: var(--surface-2);
+  cursor: grabbing;
+}
+body.tab-dragging { user-select: none; cursor: grabbing; }
+body.tab-dragging .tab { pointer-events: none; }
+body.tab-dragging .tab.dragging { pointer-events: auto; }

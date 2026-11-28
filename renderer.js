@@ -274,6 +274,66 @@ function buildTabEl(t) {
   return d;
 }
 
+// ---------- drag to reorder tabs ----------
+// custom mouse drag: the strip is a -webkit-app-region drag zone, where HTML5
+// DnD events die. Reorders the data model live so renderTabs' FLIP glides the
+// neighbours while the grabbed node follows the cursor via its own transform.
+let dragT = null;   // { tab, grabX, startX, moved }
+
+function dragLayoutLeft(node) {
+  // getBoundingClientRect includes our translate — strip it off
+  return node.getBoundingClientRect().left - (node._dx || 0);
+}
+
+$('tabs').addEventListener('mousedown', (e) => {
+  if (e.button !== 0 || e.target.closest('.close')) return;
+  const node = e.target.closest('.tab');
+  if (!node) return;
+  const tab = tabs.find((x) => x.el === node);
+  if (!tab) return;
+  dragT = { tab, grabX: e.clientX - node.getBoundingClientRect().left, startX: e.clientX, moved: false };
+});
+
+window.addEventListener('mousemove', (e) => {
+  if (!dragT) return;
+  const node = dragT.tab.el;
+  if (!dragT.moved) {
+    if (Math.abs(e.clientX - dragT.startX) < 6) return;   // leave clicks alone
+    dragT.moved = true;
+    if (tabs.length < 2) { dragT = null; return; }
+    node.classList.add('dragging');
+    document.body.classList.add('tab-dragging');
+  }
+  // find the rightmost tab whose center we have crossed → that slot + 1
+  const idx = tabs.indexOf(dragT.tab);
+  let insert = 0;
+  for (let i = 0; i < tabs.length; i++) {
+    if (i === idx) continue;
+    const r = tabs[i].el.getBoundingClientRect();
+    if (e.clientX > r.left + r.width / 2) insert = Math.max(insert, tabs.indexOf(tabs[i]) + 1);
+  }
+  if (insert !== idx) {
+    tabs.splice(idx, 1);
+    tabs.splice(insert, 0, dragT.tab);
+    renderTabs();   // FLIP glides the others; dragged node is skipped there
+  }
+  const dx = e.clientX - dragT.grabX - dragLayoutLeft(node);
+  node._dx = dx;
+  node.style.transform = `translateX(${dx}px)`;
+});
+
+window.addEventListener('mouseup', () => {
+  if (!dragT) return;
+  const node = dragT.tab.el;
+  node.style.transform = '';
+  node._dx = 0;
+  node.classList.remove('dragging');
+  document.body.classList.remove('tab-dragging');
+  const wasMoved = dragT.moved;
+  dragT = null;
+  if (wasMoved) scheduleSave();
+});
+
 // tab already left the data model: collapse + fade its node, then drop it
 function retireTab(d) {
   if (d.classList.contains('closing')) return;
@@ -311,8 +371,9 @@ function renderTabs() {
   }
   for (const c of [...el.children]) if (!live.has(c)) retireTab(c);
   // FLIP: last, invert, play
-  if (REDUCED.matches) return;
+  if (REDUCED.matches || dragT) return;   // the dragged node owns its own transform
   for (const [t, left] of first) {
+    if (t === dragT?.tab) continue;
     const dx = left - t.el.getBoundingClientRect().left;
     if (Math.abs(dx) > 0.5) {
       t.el.animate([{ transform: `translateX(${dx}px)` }, { transform: 'none' }],
