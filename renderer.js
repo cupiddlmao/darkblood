@@ -250,23 +250,64 @@ $('btn-shield').addEventListener('click', async () => {
 
 /* ---------- rendering ---------- */
 
+const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)');
+const FAV_SVG = '<svg class="favicon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
+
+// persistent per-tab node, created once and updated in place
+function buildTabEl(t) {
+  const d = document.createElement('div');
+  d.className = 'tab enter';
+  d.innerHTML = FAV_SVG + '<span class="title"></span><button class="close">\u2715</button>';
+  d.addEventListener('mousedown', (e) => { if (!e.target.closest('.close')) activate(t.id); });
+  d.querySelector('.close').addEventListener('click', () => closeTab(t.id));
+  return d;
+}
+
+// tab already left the data model: collapse + fade its node, then drop it
+function retireTab(d) {
+  if (d.classList.contains('closing')) return;
+  let done = false;
+  const fin = () => { if (!done) { done = true; d.remove(); } };
+  if (REDUCED.matches) { fin(); return; }
+  d.style.width = d.getBoundingClientRect().width + 'px';
+  void d.offsetWidth;   // commit the explicit width so the collapse has a start value
+  d.classList.add('closing');
+  d.addEventListener('transitionend', (e) => { if (e.target === d && e.propertyName === 'width') fin(); });
+  setTimeout(fin, 260);   // hard fallback
+}
+
 function renderTabs() {
   const el = $('tabs');
-  el.replaceChildren(
-    ...tabs.map((t) => {
-      const d = document.createElement('div');
-      d.className = 'tab' + (t.id === active ? ' active' : '');
-      d.innerHTML = `
-        ${t.favicon ? `<img class="favicon" src="${t.favicon}" />`
-                    : `<svg class="favicon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2"/></svg>`}
-        <span class="title"></span>
-        <button class="close">✕</button>`;
-      d.querySelector('.title').textContent = t.title;
-      d.addEventListener('mousedown', (e) => { if (!e.target.closest('.close')) activate(t.id); });
-      d.querySelector('.close').addEventListener('click', () => closeTab(t.id));
-      return d;
-    })
-  );
+  // FLIP: first
+  const first = new Map();
+  for (const t of tabs) if (t.el?.isConnected) first.set(t, t.el.getBoundingClientRect().left);
+  const live = new Set();
+  for (const t of tabs) {
+    let d = t.el;
+    if (!d) d = t.el = buildTabEl(t);
+    live.add(d);
+    if (!d.isConnected) el.appendChild(d);
+    d.classList.toggle('active', t.id === active);
+    const title = d.querySelector('.title');
+    if (title.textContent !== t.title) title.textContent = t.title;
+    if (d._fav !== (t.favicon || '')) {
+      d._fav = t.favicon || '';
+      let fav;
+      if (d._fav) { fav = document.createElement('img'); fav.className = 'favicon'; fav.src = d._fav; }
+      else { fav = new DOMParser().parseFromString(FAV_SVG, 'text/html').body.firstChild; }
+      d.querySelector('.favicon').replaceWith(fav);
+    }
+  }
+  for (const c of [...el.children]) if (!live.has(c)) retireTab(c);
+  // FLIP: last, invert, play
+  if (REDUCED.matches) return;
+  for (const [t, left] of first) {
+    const dx = left - t.el.getBoundingClientRect().left;
+    if (Math.abs(dx) > 0.5) {
+      t.el.animate([{ transform: `translateX(${dx}px)` }, { transform: 'none' }],
+        { duration: 160, easing: 'cubic-bezier(.2,.8,.2,1)' });
+    }
+  }
 }
 
 function updateNav() {
