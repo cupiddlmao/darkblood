@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, net, webContents, protocol, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard } = require('electron');
 
 // UI is served from a privileged scheme: file:// is an opaque origin that
 // cannot even request custom schemes like crx:// (extension icons)
@@ -504,6 +504,83 @@ let pendingCreateTab = null;
 const wcFromId = (id) => {
   try { return webContents.fromId(Number(id)); } catch { return null; }
 };
+
+// ---------- page context menu (guest webviews only) ----------
+// params come from the webview 'context-menu' event; everything is optional so
+// the same builder works for links, images, selections and editable fields
+function contextMenuTemplate(info) {
+  const p = info?.params || {};
+  const wc = wcFromId(info?.wcId);
+  const x = Math.round(p.x || 0), y = Math.round(p.y || 0);
+  const link = p.linkURL || '';
+  const src = p.srcURL || '';
+  const sel = (p.selectionText || '').trim();
+  const eng = SEARCH_ENGINES[settings.searchEngine] || SEARCH_ENGINES.ddg;
+  const openTab = (url) => win?.webContents.send('open-in-new-tab', url);
+  const items = [];
+  const sep = () => {
+    if (items.length && items[items.length - 1].type !== 'separator') items.push({ type: 'separator' });
+  };
+
+  if (wc) {
+    items.push(
+      { label: 'Back', enabled: wc.navigationHistory.canGoBack(), click: () => wc.navigationHistory.goBack() },
+      { label: 'Forward', enabled: wc.navigationHistory.canGoForward(), click: () => wc.navigationHistory.goForward() },
+      { label: 'Reload', click: () => wc.reload() }
+    );
+  }
+
+  if (link) {
+    sep();
+    items.push(
+      { label: 'Open link in new tab', click: () => openTab(link) },
+      { label: 'Copy link address', click: () => clipboard.writeText(link) }
+    );
+  }
+
+  if ((link && /^https?:/i.test(link)) || (src && /^https?:/i.test(src))) {
+    sep();
+    if (src && /^https?:/i.test(src)) {
+      items.push({ label: 'Save image as…', click: () => session.fromPartition('persist:main').downloadURL(src) });
+    }
+    if (link && /^https?:/i.test(link)) {
+      items.push({ label: 'Download link with AB Download Manager', click: () => abdAdd(link, {}, p.pageURL || '') });
+    }
+  }
+
+  if (sel || p.isEditable) {
+    sep();
+    if (sel) items.push({ label: 'Copy', click: () => clipboard.writeText(sel) });
+    if (p.isEditable && wc) {
+      items.push(
+        { label: 'Paste', click: () => wc.paste() },
+        { label: 'Select all', click: () => wc.selectAll() }
+      );
+    }
+  }
+
+  if (sel) {
+    sep();
+    const q = sel.length > 32 ? sel.slice(0, 32) + '…' : sel;
+    items.push({
+      label: 'Search ' + eng.name + ' for “' + q + '”',
+      click: () => openTab(eng.url.replace('%s', encodeURIComponent(sel)))
+    });
+  }
+
+  if (wc) {
+    sep();
+    items.push({ label: 'Inspect element', click: () => wc.inspectElement(x, y) });
+  }
+  return items;
+}
+
+ipcMain.on('ctx:show', (e, info) => {
+  const items = contextMenuTemplate(info);
+  if (!items.length) return;
+  const host = BrowserWindow.fromWebContents(e.sender);
+  Menu.buildFromTemplate(items).popup({ window: host });
+});
 
 app.whenReady().then(() => {
   // present as plain Chrome — sites (notably YouTube) serve broken/experimental

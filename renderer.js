@@ -67,6 +67,20 @@ function attachWebview(tab, url) {
     }
   });
   webview.addEventListener('update-target-url', (e) => { $('statusbar').textContent = e.url; });
+  // native menu for guest pages — only webviews get this event, never the host UI
+  webview.addEventListener('context-menu', (e) => {
+    const p = e.params || {};
+    try {
+      window.darkblood?.ctxShow?.({
+        wcId: webview.getWebContentsId(),
+        params: {
+          x: p.x, y: p.y, linkURL: p.linkURL, srcURL: p.srcURL,
+          selectionText: p.selectionText, isEditable: p.isEditable,
+          pageURL: p.pageURL, mediaType: p.mediaType
+        }
+      });
+    } catch {}
+  });
   webview.addEventListener('dom-ready', () => {
     webview.executeJavaScript(SB_HOOK, true).catch(() => {});
   });
