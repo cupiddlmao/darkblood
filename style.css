@@ -134,9 +134,12 @@ button:hover { color: var(--fg); }
   background: var(--surface);
   border: 1px solid transparent;
   border-radius: 17px;
-  transition: border-color .15s;
+  transition: border-color .15s var(--ease), box-shadow .18s var(--ease), background-color .15s var(--ease);
 }
-#url-pill:focus-within { border-color: var(--red); background: var(--surface-2); }
+#url-pill:focus-within {
+  border-color: var(--red); background: var(--surface-2);
+  box-shadow: 0 0 0 3px rgba(235, 111, 146, .14);
+}
 #lock { width: 13px; height: 13px; color: var(--green); flex-shrink: 0; }
 #url {
   flex: 1;
@@ -391,3 +394,21 @@ webview.hidden { visibility: hidden; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* ---------- shared button micro-interactions ---------- */
+.nav, #btn-new-tab, .win-controls button, #btn-star, #btn-shield, #ext-add,
+#btn-scripts, #btn-settings, #btn-history, .tab .close, #find-close, .dl-btn,
+#ext-actions::part(action) {
+  transition: background-color .12s var(--ease), color .12s var(--ease),
+              border-color .12s var(--ease), transform .12s var(--ease);
+}
+.nav:active:not(:disabled), #btn-new-tab:active, #btn-star:active, #btn-shield:active,
+#ext-add:active, #btn-scripts:active, #btn-settings:active, #btn-history:active,
+.tab .close:active, #find-close:active, .dl-btn:active, #ext-actions::part(action):active {
+  transform: scale(.94);
+}
+.win-controls button:active { background: var(--surface-2); }
+#ext-id { transition: border-color .15s var(--ease); }
+/* suggestion + find popups ease in */
+#omni.open, #findbar.open { animation: pop-in .14s var(--ease); }
+@keyframes pop-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
