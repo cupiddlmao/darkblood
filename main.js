@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, net, webContents, protocol } = require('electron');
+const { app, BrowserWindow, ipcMain, session, net, webContents, protocol, shell } = require('electron');
 
 // UI is served from a privileged scheme: file:// is an opaque origin that
 // cannot even request custom schemes like crx:// (extension icons)
@@ -363,6 +363,67 @@ ipcMain.handle('sb:segments', async (_e, videoId) => {
   } catch { return []; }
 });
 
+// ---------- downloads (AB Download Manager bridge, built-in fallback) ----------
+// AB DM ships a local REST server (REST-API.yml): POST /add with a JSON array of
+// { link, headers, downloadPage }. Port 15151 is its default; configurable in app settings.
+const ABD_PORT = 15151;
+const dlItems = new Map(); // id -> DownloadItem (for cancel / open)
+let dlId = 0;
+
+const sendDlAll = (payload) => {
+  for (const b of BrowserWindow.getAllWindows()) b.webContents.send('dl:update', payload);
+};
+
+function abdAdd(link, headers, downloadPage) {
+  return new Promise((resolve) => {
+    const body = JSON.stringify([{ link, headers, downloadPage }]);
+    const req = http.request({
+      host: '127.0.0.1', port: ABD_PORT, path: '/add', method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+      timeout: 1500
+    }, (res) => { res.resume(); resolve(res.statusCode >= 200 && res.statusCode < 300); });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.end(body);
+  });
+}
+
+function wireDownloads(sess) {
+  sess.on('will-download', async (event, item, wc) => {
+    const url = item.getURL();
+    if (!/^https?:/.test(url)) return;
+    item.pause(); // hold while we ask AB DM
+    const sent = await abdAdd(url, item.getRequestHeaders(), wc ? wc.getURL() : '');
+    if (sent) {
+      const partial = item.getSavePath();
+      item.cancel();
+      if (partial) { try { fs.unlinkSync(partial); } catch {} }
+      sendDlAll({ kind: 'toast', text: '\u21E3 Sent to AB Download Manager: ' + item.getFilename() });
+      return;
+    }
+    // AB DM not running / refused — built-in download with progress bar
+    item.resume();
+    const id = ++dlId;
+    dlItems.set(id, item);
+    const send = (state) => sendDlAll({
+      kind: 'dl', id, name: item.getFilename(), state,
+      received: item.getReceivedBytes(), total: item.getTotalBytes(), path: item.getSavePath()
+    });
+    send('progress');
+    item.on('updated', (_e, state) => send(state === 'interrupted' ? 'interrupted' : 'progress'));
+    item.on('done', (_e, state) => {
+      send(state === 'completed' ? 'done' : 'cancelled');
+      if (state !== 'completed') dlItems.delete(id);
+    });
+  });
+}
+
+ipcMain.on('dl:open', (_e, p) => p && shell.showItemInFolder(p));
+ipcMain.on('dl:cancel', (_e, id) => {
+  const item = dlItems.get(Number(id));
+  if (item) { item.cancel(); dlItems.delete(Number(id)); }
+});
+
 let chromeExtensions = null;
 let pendingCreateTab = null;
 
@@ -380,6 +441,8 @@ app.whenReady().then(() => {
 
   enableShields();
   loadAllExtensions();
+  wireDownloads(session.defaultSession);
+  wireDownloads(session.fromPartition('persist:main'));
 
   // full chrome.* API layer: tabs, cookies, runtime, popups, context menus.
   // Registered BEFORE createWindow so no tab registration races the handlers.

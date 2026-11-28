@@ -651,6 +651,72 @@ window.addEventListener('beforeunload', scheduleSave);
   renderBookmarkBar();
 })();
 
+// ---------- downloads bar (built-in downloads; AB DM handoff shows a toast) ----------
+function hostToast(text) {
+  const t = document.createElement('div');
+  t.className = 'host-toast'; t.textContent = text;
+  document.body.append(t);
+  requestAnimationFrame(() => t.classList.add('show'));
+  setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 350); }, 2600);
+}
+
+const dlRows = new Map(); // id -> { row, fill, meta, btn }
+let dlHideT = null;
+const dlFmt = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB');
+
+function dlSweep() {
+  for (const [id, r] of dlRows) {
+    const dead = r.dataset.state === 'done' || r.dataset.state === 'cancelled' || r.dataset.state === 'interrupted';
+    if (dead && Date.now() - Number(r.dataset.at) > (r.dataset.state === 'done' ? 5000 : 3000)) {
+      r.row.remove(); dlRows.delete(id);
+    }
+  }
+  if (!dlRows.size) {
+    clearTimeout(dlHideT);
+    dlHideT = setTimeout(() => $('dlbar').classList.remove('show'), 350);
+  }
+}
+setInterval(dlSweep, 700);
+
+window.darkblood.onDownload((d) => {
+  if (d.kind === 'toast') return hostToast(d.text);
+  let r = dlRows.get(d.id);
+  if (!r) {
+    const row = document.createElement('div'); row.className = 'dl-row';
+    const name = document.createElement('span'); name.className = 'dl-name'; name.textContent = d.name;
+    const track = document.createElement('div'); track.className = 'dl-track';
+    const fill = document.createElement('div'); fill.className = 'dl-fill'; track.append(fill);
+    const meta = document.createElement('span'); meta.className = 'dl-meta';
+    const btn = document.createElement('button'); btn.className = 'dl-btn';
+    row.append(name, track, meta, btn);
+    $('dlbar').append(row); $('dlbar').classList.add('show');
+    r = { row, fill, meta, btn }; dlRows.set(d.id, r);
+    btn.addEventListener('click', () => {
+      if (r.dataset.state === 'done' && r.dataset.path) window.darkblood.dlOpen(r.dataset.path);
+      else if (r.dataset.state === 'progress') window.darkblood.dlCancel(d.id);
+    });
+  }
+  const state = d.state;
+  r.dataset.state = state; r.dataset.at = String(Date.now()); r.dataset.path = d.path || '';
+  if (state === 'progress') {
+    const pct = d.total ? Math.round((d.received / d.total) * 100) : 0;
+    r.fill.style.width = (d.total ? pct : 8) + '%';
+    r.fill.classList.toggle('indet', !d.total);
+    r.meta.textContent = d.total ? `${dlFmt(d.received)} / ${dlFmt(d.total)} · ${pct}%` : dlFmt(d.received) + '…';
+    r.btn.textContent = '\u2715'; r.btn.title = 'Cancel';
+    r.row.classList.remove('done');
+  } else if (state === 'done') {
+    r.fill.style.width = '100%'; r.fill.classList.remove('indet');
+    r.meta.textContent = 'Done';
+    r.btn.textContent = 'Show'; r.btn.title = 'Show in folder';
+    r.row.classList.add('done');
+  } else {
+    r.fill.classList.remove('indet');
+    r.meta.textContent = state === 'interrupted' ? 'Interrupted' : 'Cancelled';
+    r.btn.textContent = '\u2715'; r.btn.title = 'Dismiss';
+  }
+});
+
 // "+" turns into a tiny inline id field (prompt() is unsupported in Electron)
 $('ext-add').addEventListener('click', () => {
   if ($('ext-id')) return;

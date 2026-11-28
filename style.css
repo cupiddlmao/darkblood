@@ -315,3 +315,38 @@ webview.hidden { visibility: hidden; }
   z-index: 10;
 }
 #statusbar:empty { display: none; }
+
+/* ---------- downloads bar ---------- */
+#dlbar {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 500;
+  background: #171321; border-top: 1px solid #262032;
+  padding: 4px 8px; display: none; flex-direction: column; gap: 3px;
+}
+#dlbar.show { display: flex; }
+.dl-row {
+  display: flex; align-items: center; gap: 10px;
+  height: 30px; padding: 0 6px; border-radius: 8px; font-size: 12px; color: #e8def5;
+}
+.dl-row:hover { background: #262032; }
+.dl-row.done .dl-name, .dl-row.done .dl-meta { color: #9ccfd8; }
+.dl-name { max-width: 34%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dl-track { flex: 1; height: 5px; border-radius: 3px; background: #262032; overflow: hidden; }
+.dl-fill { height: 100%; width: 0; background: #eb6f92; border-radius: 3px; transition: width .3s; }
+.dl-fill.indet { width: 8% !important; animation: dl-indet 1.2s linear infinite; }
+@keyframes dl-indet { 0% { transform: translateX(0); } 100% { transform: translateX(900%); } }
+.dl-meta { min-width: 130px; text-align: right; color: #70627e; font-variant-numeric: tabular-nums; }
+.dl-btn {
+  min-width: 46px; height: 22px; border: 1px solid #262032; border-radius: 6px;
+  background: transparent; color: #e8def5; font-size: 11px; cursor: pointer;
+}
+.dl-btn:hover { border-color: #eb6f92; color: #eb6f92; }
+
+/* host toast (AB DM handoff, etc.) */
+.host-toast {
+  position: fixed; left: 16px; bottom: 16px; z-index: 99999;
+  background: #171321; border: 1px solid #eb6f92; color: #e8def5;
+  padding: 8px 14px; border-radius: 10px; font-size: 12px;
+  opacity: 0; transition: opacity .25s; pointer-events: none;
+  max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.host-toast.show { opacity: 1; }
