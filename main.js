@@ -46,6 +46,7 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', (_e, argv) => {
+    console.log('[selftest] second-instance argv:', JSON.stringify(argv));
     createWindow();
     for (const u of argvUrls(argv)) win?.webContents.send('ext-create-tab', u);
   });
@@ -69,6 +70,11 @@ function createWindow() {
   });
   win.loadURL('dbapp://browser/index.html');
   win.once('ready-to-show', () => win.show());
+  if (process.env.DB_SELFTEST) {
+    const probe = async (when) => console.log('[selftest] example-tab@' + when, await win.webContents.executeJavaScript(`JSON.stringify(tabs.map((t) => t.url).filter((u) => /example/.test(u)))`, true));
+    setTimeout(() => probe('baseline'), 3000);
+    setTimeout(() => probe('after-xdg'), 16000);
+  }
   // cold start with a URL (OS handed one at launch): become a tab once the
   // renderer's startup IIFE has made its initial tabs; only ever sent once
   if (!coldUrlsSent && argvUrls(process.argv).length) {
