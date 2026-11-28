@@ -392,6 +392,15 @@ function wireDownloads(sess) {
   sess.on('will-download', async (event, item, wc) => {
     const url = item.getURL();
     if (!/^https?:/.test(url)) return;
+    // set the save path SYNCHRONOUSLY first: yielding without one makes
+    // Electron pop its native save dialog (which races the AB DM handoff)
+    const downloads = app.getPath('downloads');
+    let base = item.getFilename(), save = path.join(downloads, base);
+    for (let i = 1; fs.existsSync(save); i++) {
+      const ext = path.extname(base), stem = base.slice(0, base.length - ext.length);
+      save = path.join(downloads, `${stem} (${i})${ext}`);
+    }
+    item.setSavePath(save);
     item.pause(); // hold while we ask AB DM
     const sent = await abdAdd(url, {}, wc ? wc.getURL() : '');
     if (sent) {
@@ -402,14 +411,6 @@ function wireDownloads(sess) {
       return;
     }
     // AB DM not running / refused — built-in download with progress bar
-    // paused items don't get Electron's implicit default path, so set one
-    const downloads = app.getPath('downloads');
-    let base = item.getFilename(), save = path.join(downloads, base);
-    for (let i = 1; fs.existsSync(save); i++) {
-      const ext = path.extname(base), stem = base.slice(0, base.length - ext.length);
-      save = path.join(downloads, `${stem} (${i})${ext}`);
-    }
-    item.setSavePath(save);
     item.resume();
     const id = ++dlId;
     dlItems.set(id, item);
