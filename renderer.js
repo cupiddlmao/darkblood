@@ -378,6 +378,14 @@ async function loadSponsorBlock(tab) {
 const SB_HOOK = `(() => {
   if (window.__sbInstalled) return;
   window.__sbInstalled = true;
+  // youtube feed/masthead ads are cosmetic-only (served like normal content):
+  // hide the known ad containers outright, :has() also unwraps grid slots
+  if (/(^|\\.)youtube([.-])?com?$/.test(location.hostname) || location.hostname === 'youtube.com') {
+    const st = document.createElement('style');
+    st.id = 'db-ad-style';
+    st.textContent = '#masthead-ad,#player-ads,ytd-display-ad-renderer,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-statement-banner-renderer,ytd-promoted-sparkles-text-search-renderer,ytd-promoted-sparkles-web-renderer,ytd-video-masthead-ad-v3-renderer,ytd-mealbar-promo-renderer,ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer),ytd-rich-item-renderer:has(> ytd-ad-slot-renderer) { display: none !important; }';
+    document.documentElement.appendChild(st);
+  }
   const catLabel = { sponsor: 'sponsor', selfpromo: 'self-promo', interaction: 'subscribe nag',
     intro: 'intro', outro: 'outro', preview: 'recap' };
   let toastT = null;
