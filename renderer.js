@@ -666,8 +666,8 @@ const dlFmt = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max
 
 function dlSweep() {
   for (const [id, r] of dlRows) {
-    const dead = r.dataset.state === 'done' || r.dataset.state === 'cancelled' || r.dataset.state === 'interrupted';
-    if (dead && Date.now() - Number(r.dataset.at) > (r.dataset.state === 'done' ? 5000 : 3000)) {
+    const dead = r.state === 'done' || r.state === 'cancelled' || r.state === 'interrupted';
+    if (dead && Date.now() - r.at > (r.state === 'done' ? 5000 : 3000)) {
       r.row.remove(); dlRows.delete(id);
     }
   }
@@ -692,12 +692,12 @@ window.darkblood.onDownload((d) => {
     $('dlbar').append(row); $('dlbar').classList.add('show');
     r = { row, fill, meta, btn }; dlRows.set(d.id, r);
     btn.addEventListener('click', () => {
-      if (r.dataset.state === 'done' && r.dataset.path) window.darkblood.dlOpen(r.dataset.path);
-      else if (r.dataset.state === 'progress') window.darkblood.dlCancel(d.id);
+      if (r.state === 'done' && r.path) window.darkblood.dlOpen(r.path);
+      else if (r.state === 'progress') window.darkblood.dlCancel(d.id);
     });
   }
   const state = d.state;
-  r.dataset.state = state; r.dataset.at = String(Date.now()); r.dataset.path = d.path || '';
+  r.state = state; r.at = Date.now(); r.path = d.path || '';
   if (state === 'progress') {
     const pct = d.total ? Math.round((d.received / d.total) * 100) : 0;
     r.fill.style.width = (d.total ? pct : 8) + '%';

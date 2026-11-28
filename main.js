@@ -366,7 +366,7 @@ ipcMain.handle('sb:segments', async (_e, videoId) => {
 // ---------- downloads (AB Download Manager bridge, built-in fallback) ----------
 // AB DM ships a local REST server (REST-API.yml): POST /add with a JSON array of
 // { link, headers, downloadPage }. Port 15151 is its default; configurable in app settings.
-const ABD_PORT = 15151;
+const ABD_PORT = Number(process.env.DB_ABD_PORT) || 15151;
 const dlItems = new Map(); // id -> DownloadItem (for cancel / open)
 let dlId = 0;
 
@@ -393,7 +393,7 @@ function wireDownloads(sess) {
     const url = item.getURL();
     if (!/^https?:/.test(url)) return;
     item.pause(); // hold while we ask AB DM
-    const sent = await abdAdd(url, item.getRequestHeaders(), wc ? wc.getURL() : '');
+    const sent = await abdAdd(url, {}, wc ? wc.getURL() : '');
     if (sent) {
       const partial = item.getSavePath();
       item.cancel();
@@ -402,6 +402,14 @@ function wireDownloads(sess) {
       return;
     }
     // AB DM not running / refused — built-in download with progress bar
+    // paused items don't get Electron's implicit default path, so set one
+    const downloads = app.getPath('downloads');
+    let base = item.getFilename(), save = path.join(downloads, base);
+    for (let i = 1; fs.existsSync(save); i++) {
+      const ext = path.extname(base), stem = base.slice(0, base.length - ext.length);
+      save = path.join(downloads, `${stem} (${i})${ext}`);
+    }
+    item.setSavePath(save);
     item.resume();
     const id = ++dlId;
     dlItems.set(id, item);
