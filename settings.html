@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Settings</title>
+<style>
+  :root {
+    --bg: #171321; --surface: #262032; --surface-2: #2f2842;
+    --fg: #e8def5; --muted: #70627e; --red: #eb6f92; --purple: #c4a7e7;
+    --teal: #9ccfd8; --green: #a6d5a8; --yellow: #f6c177; --border: #3a3350;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 34px 40px 60px;
+    background: var(--bg); color: var(--fg);
+    font: 14px/1.5 "Inter", "Segoe UI", system-ui, sans-serif;
+    user-select: none;
+  }
+  header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 26px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 500; letter-spacing: .5px; }
+  h1 span { color: var(--red); }
+  header .hint { color: var(--muted); font-size: 12px; }
+  .wrap { max-width: 620px; }
+
+  .field {
+    display: flex; align-items: center; gap: 16px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 13px 16px; margin-bottom: 10px;
+  }
+  .field .lbl { flex: 1; min-width: 0; }
+  .field .lbl b { display: block; font-weight: 500; }
+  .field .lbl small { color: var(--muted); font-size: 12px; }
+  select, input[type="number"], input[type="text"] {
+    background: var(--surface-2); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 11px; font: inherit; outline: none; user-select: text;
+  }
+  select:focus, input:focus { border-color: var(--red); }
+  input[type="number"] { width: 84px; }
+  input[type="color"] {
+    width: 42px; height: 30px; padding: 0; border: 1px solid var(--border);
+    border-radius: 8px; background: var(--surface-2); cursor: pointer;
+  }
+  input[type="checkbox"] { accent-color: var(--red); cursor: pointer; width: 16px; height: 16px; }
+  input:disabled { opacity: .4; }
+  #f-port { width: 96px; }
+  .inline { display: flex; align-items: center; gap: 10px; }
+  #msg { color: var(--muted); font-size: 12px; margin-top: 14px; min-height: 18px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1><span>⚙</span> settings</h1>
+    <span class="hint">Saved instantly — no restart needed</span>
+  </header>
+
+  <div class="field">
+    <div class="lbl"><b>Search engine</b><small>Used by the new tab page and the address bar</small></div>
+    <select id="f-engine">
+      <option value="ddg">DuckDuckGo</option>
+      <option value="google">Google</option>
+      <option value="startpage">Startpage</option>
+      <option value="brave">Brave Search</option>
+    </select>
+  </div>
+
+  <div class="field">
+    <div class="lbl"><b>Sleep timer</b><small>Park background tabs after this many minutes</small></div>
+    <div class="inline">
+      <input id="f-sleep" type="number" min="1" max="240" step="1" />
+      <span style="color: var(--muted)">min</span>
+    </div>
+  </div>
+
+  <div class="field">
+    <div class="lbl"><b>Accent color</b><small>Highlights, links and toggles in browser chrome</small></div>
+    <input id="f-accent" type="color" />
+  </div>
+
+  <div class="field">
+    <div class="lbl"><b>Downloads</b><small>Send downloads to AB Download Manager</small></div>
+    <div class="inline">
+      <input id="f-abd" type="checkbox" />
+      <span style="color: var(--muted)">port</span>
+      <input id="f-port" type="number" min="1" max="65535" step="1" />
+    </div>
+  </div>
+
+  <div id="msg"></div>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  // The host injects window.dbPage at dom-ready; poll to cover the race with
+  // this inline script running first.
+  function relayReady() {
+    return new Promise((resolve) => {
+      if (window.dbPage) return resolve(window.dbPage);
+      const t = setInterval(() => {
+        if (window.dbPage) { clearInterval(t); resolve(window.dbPage); }
+      }, 50);
+    });
+  }
+
+  let api = null;
+  let msgT = null;
+
+  function say(text) {
+    $('msg').textContent = text;
+    clearTimeout(msgT);
+    msgT = setTimeout(() => { $('msg').textContent = ''; }, 1600);
+  }
+
+  function apply(v) {
+    if (!v) return;
+    $('f-engine').value = v.searchEngine || 'ddg';
+    $('f-sleep').value = v.sleepMinutes ?? 15;
+    $('f-accent').value = v.accent || '#eb6f92';
+    $('f-abd').checked = v.downloadsUseAbd !== false;
+    $('f-port').value = v.downloadsPort ?? 15151;
+    $('f-port').disabled = !$('f-abd').checked;
+    document.documentElement.style.setProperty('--red', v.accent || '#eb6f92');
+  }
+
+  async function save(patch) {
+    if (!api) return;
+    try {
+      const v = await api.call('set', patch);
+      apply(v);
+      say('Saved');
+    } catch (e) {
+      $('msg').textContent = 'Save failed: ' + e.message;
+    }
+  }
+
+  $('f-engine').addEventListener('change', () => save({ searchEngine: $('f-engine').value }));
+  $('f-sleep').addEventListener('change', () => save({ sleepMinutes: $('f-sleep').value }));
+  $('f-accent').addEventListener('change', () => save({ accent: $('f-accent').value }));
+  $('f-abd').addEventListener('change', () => save({ downloadsUseAbd: $('f-abd').checked }));
+  $('f-port').addEventListener('change', () => save({ downloadsPort: $('f-port').value }));
+
+  (async () => {
+    api = await relayReady();
+    try { apply(await api.call('get')); }
+    catch (e) { $('msg').textContent = 'Load failed: ' + e.message; }
+  })();
+</script>
+</body>
+</html>

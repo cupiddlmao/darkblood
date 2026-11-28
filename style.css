@@ -246,6 +246,13 @@ button:hover { color: var(--fg); }
 }
 #btn-scripts:hover { background: var(--surface-2); color: var(--purple); }
 
+#btn-settings {
+  width: 28px; height: 28px; flex-shrink: 0; border-radius: 8px;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted); font-size: 14px; line-height: 1;
+}
+#btn-settings:hover { background: var(--surface-2); color: var(--teal); }
+
 /* ---------- sleeping tab placeholder ---------- */
 .sleeping {
   position: absolute; inset: 0;

@@ -78,7 +78,14 @@ function attachWebview(tab, url) {
   // userscripts ride alongside SponsorBlock — separate listeners, same events
   webview.addEventListener('dom-ready', () => {
     try {
-      if (webview.getURL().endsWith('scripts.html')) attachScriptsRelay(webview);
+      const u = webview.getURL();
+      if (u.endsWith('scripts.html')) attachScriptsRelay(webview);
+      else if (u.endsWith('newtab.html')) webview.executeJavaScript(newtabScript(), false).catch(() => {});
+      else if (u.endsWith('settings.html')) attachPageRelay(webview, 'settings');
+      else if (u.endsWith('history.html')) attachPageRelay(webview, 'history');
+      if (u.startsWith('dbapp://')) {
+        webview.executeJavaScript(accentScript(), false).catch(() => {});
+      }
     } catch {}
     injectUserScripts(webview);
   });
@@ -102,7 +109,8 @@ function attachWebview(tab, url) {
 
 /* ---------- tab sleeping ---------- */
 
-const SLEEP_AFTER_MS = 15 * 60 * 1000;   // park background tabs after 15 min
+// park background tabs after the configured number of minutes
+const sleepAfterMs = () => (prefs.sleepMinutes || 15) * 60 * 1000;
 
 function sleepTab(tab) {
   if (tab.sleeping || !tab.webview) return;
@@ -139,7 +147,7 @@ function isPlayingMedia(tab) {
 setInterval(async () => {
   for (const t of tabs) {
     if (t.id === active || t.sleeping || !t.webview) continue;
-    if (Date.now() - Math.max(t.lastActive || 0, t.created) < SLEEP_AFTER_MS) continue;
+    if (Date.now() - Math.max(t.lastActive || 0, t.created) < sleepAfterMs()) continue;
     if (await isPlayingMedia(t)) continue;
     sleepTab(t);
   }
@@ -238,7 +246,7 @@ function navigate(input) {
   if (!t) return;
   const q = input.trim();
   if (!q) return;
-  const url = isUrl(q) ? (/^https?:\/\//.test(q) ? q : 'https://' + q) : 'https://duckduckgo.com/?q=' + encodeURIComponent(q);
+  const url = isUrl(q) ? (/^https?:\/\//.test(q) ? q : 'https://' + q) : searchUrlFor(q);
   t.webview.loadURL(url);
   t.webview.focus();
 }
@@ -247,6 +255,8 @@ function navigate(input) {
 
 $('btn-new-tab').addEventListener('click', () => createTab());
 $('btn-scripts').addEventListener('click', () => createTab(SCRIPTS_URL));
+$('btn-settings').addEventListener('click', () => createTab(SETTINGS_URL));
+$('btn-history')?.addEventListener('click', () => createTab(HISTORY_URL));
 $('btn-back').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.navigationHistory?.goBack());
 $('btn-forward').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.navigationHistory?.goForward());
 $('btn-reload').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.reload());
@@ -355,6 +365,140 @@ const SB_HOOK = `(() => {
     }
   }, 300);
 })();`;
+
+/* ---------- settings ---------- */
+
+const SETTINGS_URL = new URL('settings.html', window.location.href).href;
+const HISTORY_URL = new URL('history.html', window.location.href).href;
+
+// cached view of main's settings (plus derived search template); refreshed when
+// the settings page writes so the omni-box and newtab pick changes up live
+let prefs = {
+  searchUrl: 'https://duckduckgo.com/?q=%s', searchName: 'DuckDuckGo',
+  accent: '#eb6f92', sleepMinutes: 15
+};
+
+function applyAccent() {
+  document.documentElement.style.setProperty('--red', prefs.accent || '#eb6f92');
+}
+
+function applyPrefs(view) {
+  if (!view) return;
+  prefs = { ...prefs, ...view };
+  applyAccent();
+  syncNewtabPages();
+}
+
+async function loadPrefs() {
+  try { applyPrefs(await window.darkblood?.settingsGet?.()); } catch {}
+}
+
+const searchUrlFor = (q) =>
+  String(prefs.searchUrl || 'https://duckduckgo.com/?q=%s').replace('%s', encodeURIComponent(q));
+
+// newtab.html can't reach IPC, so the host rewires its search form: engine
+// template, placeholder and accent are pushed in whenever settings change
+function accentScript() {
+  return `document.documentElement.style.setProperty('--red', ${JSON.stringify(prefs.accent || '#eb6f92')})`;
+}
+
+function newtabScript() {
+  return `(() => {
+  document.documentElement.style.setProperty('--red', ${JSON.stringify(prefs.accent || '#eb6f92')});
+  const form = document.querySelector('form');
+  if (!form) return;
+  form.__dbSearch = {
+    url: ${JSON.stringify(prefs.searchUrl || 'https://duckduckgo.com/?q=%s')},
+    name: ${JSON.stringify(prefs.searchName || 'DuckDuckGo')}
+  };
+  const input = form.querySelector('input');
+  if (input) input.placeholder = 'Search ' + form.__dbSearch.name + ' or type a URL';
+  if (form.__dbWired) return;
+  form.__dbWired = true;
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const q = input ? input.value.trim() : '';
+    if (!q) return;
+    location.href = form.__dbSearch.url.replace('%s', encodeURIComponent(q));
+  });
+})();`;
+}
+
+function syncNewtabPages() {
+  for (const t of tabs) {
+    if (!t.webview) continue;
+    try {
+      if (t.webview.getURL().endsWith('newtab.html'))
+        t.webview.executeJavaScript(newtabScript(), false).catch(() => {});
+    } catch {}
+  }
+}
+
+// settings.html / history.html run in a webview (no IPC): same relay pattern as
+// scripts.html, but one generic queue answered by kind.
+function relayCode(kind) {
+  return `(() => {
+  if (window.dbPage) return;
+  const pending = new Map();
+  let seq = 0;
+  window.dbPage = {
+    kind: ${JSON.stringify(kind)},
+    queue: [],
+    call: (op, payload) => new Promise((resolve, reject) => {
+      const id = ++seq;
+      pending.set(id, { resolve, reject });
+      window.dbPage.queue.push({ id, op, payload });
+    }),
+    response: (id, ok, data) => {
+      const p = pending.get(id);
+      if (!p) return;
+      pending.delete(id);
+      if (ok) p.resolve(data); else p.reject(new Error(String(data)));
+    }
+  };
+})();`;
+}
+
+const pageTimers = new WeakMap();
+function attachPageRelay(webview, kind) {
+  if (pageTimers.has(webview)) return;
+  webview.executeJavaScript(relayCode(kind), false).catch(() => {});
+  const t = setInterval(async () => {
+    if (!webview.isConnected) { clearInterval(t); pageTimers.delete(webview); return; }
+    let reqs = [];
+    try {
+      reqs = await webview.executeJavaScript(
+        'window.dbPage ? window.dbPage.queue.splice(0) : []', false);
+    } catch { clearInterval(t); pageTimers.delete(webview); return; }
+    for (const r of reqs || []) await answerPageRequest(webview, kind, r);
+  }, 120);
+  pageTimers.set(webview, t);
+}
+
+async function answerPageRequest(webview, kind, req) {
+  const reply = (ok, data) => webview.executeJavaScript(
+    `window.dbPage && window.dbPage.response(${JSON.stringify(req.id)}, ${ok}, ${JSON.stringify(data)})`, false)
+    .catch(() => {});
+  try {
+    if (kind === 'settings') {
+      if (req.op === 'get') return await reply(true, await window.darkblood.settingsGet());
+      if (req.op === 'set') {
+        const view = await window.darkblood.settingsSet(req.payload);
+        applyPrefs(view);
+        return await reply(true, view);
+      }
+    }
+    if (kind === 'history') {
+      if (req.op === 'list') return await reply(true, await window.darkblood.historyList());
+      if (req.op === 'remove') return await reply(true, await window.darkblood.historyDelete(req.payload));
+      if (req.op === 'clear') return await reply(true, await window.darkblood.historyClear());
+      if (req.op === 'open') { createTab(req.payload); return await reply(true, true); }
+    }
+    return await reply(false, 'unknown op');
+  } catch (e) {
+    return reply(false, e.message);
+  }
+}
 
 /* ---------- userscripts ---------- */
 
@@ -623,11 +767,14 @@ $('url').addEventListener('input', () => {
 // ---------- session save/restore ----------
 
 let saveT = null;
+// internal pages (newtab, manager UIs) are never restored or saved to history
+const isInternalUrl = (u) =>
+  /(newtab|scripts|settings|history)\.html$/.test(u);
 function scheduleSave() {
   clearTimeout(saveT);
   saveT = setTimeout(() => {
     window.darkblood?.sessionSave?.(tabs
-      .filter((t) => t.url && !t.url.includes('newtab.html') && !t.url.includes('scripts.html'))
+      .filter((t) => t.url && !isInternalUrl(t.url))
       .map((t) => ({ url: t.url, title: t.title })));
   }, 300);
 }
@@ -636,9 +783,10 @@ window.addEventListener('beforeunload', scheduleSave);
 // ---------- startup: restore session or start fresh ----------
 
 (async () => {
+  await loadPrefs();
   let saved = [];
   try { saved = (await window.darkblood?.sessionGet?.()) || []; } catch {}
-  saved = saved.filter((t) => t.url && !t.url.includes('newtab.html') && !t.url.includes('scripts.html')).slice(0, 20);
+  saved = saved.filter((t) => t.url && !isInternalUrl(t.url)).slice(0, 20);
   if (saved.length) {
     for (const t of saved) {
       const tab = createTab(t.url);

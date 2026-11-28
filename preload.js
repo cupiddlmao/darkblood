@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld('darkblood', {
   bookmarkState: (url) => ipcRenderer.invoke('bookmark:state', url),
   bookmarksList: () => ipcRenderer.invoke('bookmark:list'),
   extInstall: (idOrUrl) => ipcRenderer.invoke('ext:install', idOrUrl),
+  settingsGet: () => ipcRenderer.invoke('settings:get'),
+  settingsSet: (patch) => ipcRenderer.invoke('settings:set', patch),
   usGet: () => ipcRenderer.invoke('us:get'),
   usSave: (scripts) => ipcRenderer.invoke('us:save', scripts),
   usForUrl: (url) => ipcRenderer.invoke('us:for-url', url),

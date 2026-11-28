@@ -179,7 +179,7 @@ async function enableShields() {
   }
 }
 
-// ---------- bookmarks + history ----------
+// ---------- settings ----------
 const DATA = (f) => path.join(app.getPath('userData'), f);
 const readJson = (f, fallback) => { try { return JSON.parse(fs.readFileSync(DATA(f), 'utf8')); } catch { return fallback; } };
 let saveT2 = null;
@@ -187,6 +187,53 @@ const writeJsonSoon = (f, data) => {
   clearTimeout(saveT2);
   saveT2 = setTimeout(() => { try { fs.writeFileSync(DATA(f), JSON.stringify(data)); } catch {} }, 500);
 };
+
+const SETTINGS_DEFAULTS = {
+  searchEngine: 'ddg',       // key into SEARCH_ENGINES
+  sleepMinutes: 15,          // park background tabs after this long
+  accent: '#eb6f92',         // UI accent color
+  downloadsUseAbd: true,     // hand downloads to AB Download Manager
+  downloadsPort: 15151       // AB DM REST port
+};
+const SEARCH_ENGINES = {
+  ddg:       { name: 'DuckDuckGo',   url: 'https://duckduckgo.com/?q=%s' },
+  google:    { name: 'Google',       url: 'https://www.google.com/search?q=%s' },
+  startpage: { name: 'Startpage',    url: 'https://www.startpage.com/sp/search?query=%s' },
+  brave:     { name: 'Brave Search', url: 'https://search.brave.com/search?q=%s' }
+};
+
+let settings = { ...SETTINGS_DEFAULTS, ...readJson('settings.json', {}) };
+const saveSettings = () => {
+  try { fs.writeFileSync(DATA('settings.json'), JSON.stringify(settings, null, 2)); } catch {}
+};
+// what the settings page and the host renderer see: the stored values plus
+// the derived search template, so only main.js knows the engine URLs
+const settingsView = () => {
+  const eng = SEARCH_ENGINES[settings.searchEngine] || SEARCH_ENGINES.ddg;
+  return { ...settings, searchUrl: eng.url, searchName: eng.name };
+};
+
+ipcMain.handle('settings:get', () => settingsView());
+ipcMain.handle('settings:set', (_e, patch) => {
+  if (!patch || typeof patch !== 'object') return settingsView();
+  const next = { ...patch };
+  if ('searchEngine' in next && !SEARCH_ENGINES[next.searchEngine]) delete next.searchEngine;
+  if ('sleepMinutes' in next) {
+    const n = Number(next.sleepMinutes);
+    next.sleepMinutes = Number.isFinite(n) ? Math.min(240, Math.max(1, Math.round(n))) : SETTINGS_DEFAULTS.sleepMinutes;
+  }
+  if ('downloadsPort' in next) {
+    const n = Number(next.downloadsPort);
+    next.downloadsPort = Number.isFinite(n) ? Math.min(65535, Math.max(1, Math.round(n))) : SETTINGS_DEFAULTS.downloadsPort;
+  }
+  if ('accent' in next && !/^#[0-9a-f]{6}$/i.test(String(next.accent))) delete next.accent;
+  if ('downloadsUseAbd' in next) next.downloadsUseAbd = !!next.downloadsUseAbd;
+  settings = { ...settings, ...next };
+  saveSettings();
+  return settingsView();
+});
+
+// ---------- bookmarks + history ----------
 
 let bookmarks = readJson('bookmarks.json', []);   // [{url, title, ts}]
 let history  = readJson('history.json', []);      // [{url, title, ts}], newest last
@@ -366,7 +413,9 @@ ipcMain.handle('sb:segments', async (_e, videoId) => {
 // ---------- downloads (AB Download Manager bridge, built-in fallback) ----------
 // AB DM ships a local REST server (REST-API.yml): POST /add with a JSON array of
 // { link, headers, downloadPage }. Port 15151 is its default; configurable in app settings.
-const ABD_PORT = Number(process.env.DB_ABD_PORT) || 15151;
+// read live so a settings change applies without a restart; the env var still
+// wins so tests can point at a throwaway port
+const abdPort = () => Number(process.env.DB_ABD_PORT) || settings.downloadsPort || 15151;
 const dlItems = new Map(); // id -> DownloadItem (for cancel / open)
 let dlId = 0;
 
@@ -378,7 +427,7 @@ function abdAdd(link, headers, downloadPage) {
   return new Promise((resolve) => {
     const body = JSON.stringify([{ link, ...(headers && Object.keys(headers).length ? { headers } : {}), ...(downloadPage ? { downloadPage } : {}) }]);
     const req = http.request({
-      host: '127.0.0.1', port: ABD_PORT, path: '/add', method: 'POST',
+      host: '127.0.0.1', port: abdPort(), path: '/add', method: 'POST',
       headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
       timeout: 1500
     }, (res) => { res.resume(); resolve(res.statusCode >= 200 && res.statusCode < 300); });
@@ -401,16 +450,18 @@ function wireDownloads(sess) {
       save = path.join(downloads, `${stem} (${i})${ext}`);
     }
     item.setSavePath(save);
-    item.pause(); // hold while we ask AB DM
-    const sent = await abdAdd(url, {}, wc ? wc.getURL() : '');
-    if (sent) {
-      const partial = item.getSavePath();
-      item.cancel();
-      if (partial) { try { fs.unlinkSync(partial); } catch {} }
-      sendDlAll({ kind: 'toast', text: '\u21E3 Sent to AB Download Manager: ' + item.getFilename() });
-      return;
+    if (settings.downloadsUseAbd !== false) {
+      item.pause(); // hold while we ask AB DM
+      const sent = await abdAdd(url, {}, wc ? wc.getURL() : '');
+      if (sent) {
+        const partial = item.getSavePath();
+        item.cancel();
+        if (partial) { try { fs.unlinkSync(partial); } catch {} }
+        sendDlAll({ kind: 'toast', text: '\u21E3 Sent to AB Download Manager: ' + item.getFilename() });
+        return;
+      }
     }
-    // AB DM not running / refused — built-in download with progress bar
+    // AB DM disabled / not running / refused — built-in download with progress bar
     item.resume();
     const id = ++dlId;
     dlItems.set(id, item);
@@ -513,3 +564,4 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
+
