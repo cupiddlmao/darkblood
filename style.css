@@ -331,6 +331,12 @@ button:hover { color: var(--fg); }
 #views { flex: 1; position: relative; }
 webview { position: absolute; inset: 0; width: 100%; height: 100%; }
 webview.hidden { visibility: hidden; }
+#views::after {
+  content: ''; position: absolute; inset: 0; z-index: 4;
+  background: var(--bg); opacity: 0; pointer-events: none;
+}
+#views.switching::after { animation: view-veil .16s ease-out; }
+@keyframes view-veil { from { opacity: .55; } to { opacity: 0; } }
 
 #statusbar {
   position: fixed;

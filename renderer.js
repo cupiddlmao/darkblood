@@ -1,4 +1,5 @@
 const $ = (id) => document.getElementById(id);
+const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)');
 // no __dirname here (contextIsolation) — resolve newtab.html relative to this page
 const NEW_TAB = new URL('newtab.html', window.location.href).href;
 
@@ -206,10 +207,21 @@ setInterval(() => {
   scrollYOf(t.webview).then((y) => { t.lastScrollY = y; }).catch(() => {});
 }, 400);
 
+// host-side veil fades out over the views on tab switch (webviews ignore opacity)
+function veilViews() {
+  if (REDUCED.matches) return;
+  const v = $('views');
+  v.classList.remove('switching');
+  void v.offsetWidth;
+  v.classList.add('switching');
+}
+
 function activate(id) {
   const t = tabs.find((x) => x.id === id);
   if (t?.sleeping) { wakeTab(t); return; }   // switching to a sleeping tab wakes it
+  const switched = active !== id;
   active = id;
+  if (switched) veilViews();
   for (const x of tabs) {
     x.webview?.classList.toggle('hidden', x.id !== id);
     x.placeholder?.classList.toggle('hidden', x.id !== id);
@@ -250,7 +262,6 @@ $('btn-shield').addEventListener('click', async () => {
 
 /* ---------- rendering ---------- */
 
-const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)');
 const FAV_SVG = '<svg class="favicon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
 
 // persistent per-tab node, created once and updated in place
