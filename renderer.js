@@ -399,12 +399,31 @@ const SB_HOOK = `(() => {
     // youtube in-stream ads: network blocking can't always separate ad video
     // from content video, so force-finish the ad + hit the skip button
     const player = document.getElementById('movie_player');
-    if (player && player.classList.contains('ad-showing')) {
+    const adShowing = player && player.classList.contains('ad-showing');
+    if (adShowing) {
       const av = document.querySelector('video');
-      if (av) { try { av.currentTime = av.duration || 1e5; } catch {} }
-      const skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button');
+      if (av) {
+        if (!window.__dbAdRate) {
+          window.__dbAdRate = av.playbackRate;
+          try { av.muted = true; } catch {}
+          try { av.playbackRate = 16; } catch {}
+        }
+        try { if (av.duration && isFinite(av.duration)) av.currentTime = Math.max(0, av.duration - 0.4); } catch {}
+        try { av.currentTime = av.currentTime + 30; } catch {}
+      }
+      const skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button, .ytp-ad-skip-button-container button')
+        || [...document.querySelectorAll('button')].find((b) => b.offsetParent && /^skip/i.test((b.textContent || '').trim()));
       skip && skip.click();
+      document.querySelectorAll('.ytp-ad-overlay-close-button').forEach((b) => b.click());
       return;
+    }
+    // ad over: undo our rate/mute hacks on the content video
+    if (window.__dbAdRate) {
+      const av = document.querySelector('video');
+      if (av) {
+        try { av.playbackRate = window.__dbAdRate; av.muted = false; } catch {}
+      }
+      window.__dbAdRate = null;
     }
     const segs = window.__sbSegs || [];
     const v = document.querySelector('video');
