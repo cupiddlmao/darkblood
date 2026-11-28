@@ -713,6 +713,27 @@ app.whenReady().then(() => {
   wireDownloads(session.defaultSession);
   wireDownloads(session.fromPartition('persist:main'));
 
+  // Google sign-in ("this browser or app may not be secure"): Chromium sends
+  // its compiled-in Sec-CH-UA brands — never "Google Chrome" — so Google
+  // refuses embedded browsers. Patch the client-hint headers ourselves.
+  // (safe: the adblocker only owns onHeadersReceived, not onBeforeSendHeaders)
+  const CHROME_MAJOR = (app.userAgentFallback.match(/Chrome\/(\d+)/) || [])[1] || '156';
+  const CH_HEADERS = {
+    'sec-ch-ua': `"Not:A-Brand";v="24", "Chromium";v="${CHROME_MAJOR}", "Google Chrome";v="${CHROME_MAJOR}"`,
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': '"Linux"'
+  };
+  const chromeBrandHeaders = (sess) => {
+    sess.webRequest.onBeforeSendHeaders({ urls: ['*://*.google.com/*', '*://*.googleusercontent.com/*'] }, (details, cb) => {
+      const h = details.requestHeaders;
+      for (const k of Object.keys(h)) if (/^sec-ch-ua(-mobile|-platform)?$/i.test(k)) delete h[k];
+      Object.assign(h, CH_HEADERS);
+      cb({ requestHeaders: h });
+    });
+  };
+  chromeBrandHeaders(session.defaultSession);
+  chromeBrandHeaders(session.fromPartition('persist:main'));
+
   // full chrome.* API layer: tabs, cookies, runtime, popups, context menus.
   // Registered BEFORE createWindow so no tab registration races the handlers.
   chromeExtensions = new ElectronChromeExtensions({

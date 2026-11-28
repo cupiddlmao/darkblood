@@ -96,12 +96,12 @@ function attachWebview(tab, url) {
     } catch {}
   });
   webview.addEventListener('dom-ready', () => {
-    webview.executeJavaScript(SB_HOOK, true).catch(() => {});
+    webview.executeJavaScript(UA_HOOK, true).catch(() => {});
   });
   // the hook can already be installed in an SPA page — refresh it so the
   // new hook code takes effect without a restart
   webview.addEventListener('did-navigate', () => {
-    webview.executeJavaScript(SB_HOOK, true).catch(() => {});
+    webview.executeJavaScript(UA_HOOK, true).catch(() => {});
   });
   // userscripts ride alongside SponsorBlock — separate listeners, same events
   webview.addEventListener('dom-ready', () => {
@@ -498,6 +498,28 @@ async function loadSponsorBlock(tab) {
 
 // one-time hook inside the guest page: watches the <video> element and seeks
 // past any loaded segment; SPA navigation just swaps window.__sbSegs
+// navigator.userAgentData: Chromium's compiled-in brand list never includes
+// "Google Chrome", which Google's sign-in checks. Patch brands to match our
+// Chrome UA masquerade.
+const UA_HOOK = `(() => {
+  if (window.__dbUADone || !navigator.userAgentData) return;
+  window.__dbUADone = true;
+  const m = navigator.userAgent.match(/Chrome\/(\d+(?:\.\d+)*)/);
+  const major = m ? m[1].split('.')[0] : '156';
+  const full = m ? m[1] : '156.0.0.0';
+  const brands = [{ brand: 'Not:A-Brand', version: '24' }, { brand: 'Chromium', version: major }, { brand: 'Google Chrome', version: major }];
+  try {
+    Object.defineProperty(navigator.userAgentData, 'brands', { get: () => brands.map((b) => ({ ...b })), configurable: true });
+  } catch {}
+  try {
+    const orig = navigator.userAgentData.getHighEntropyValues.bind(navigator.userAgentData);
+    navigator.userAgentData.getHighEntropyValues = (hints) => orig(hints).then((v) => ({
+      ...v, brands,
+      fullVersionList: brands.map((b) => ({ brand: b.brand, version: b.brand === 'Not:A-Brand' ? b.version : full }))
+    }));
+  } catch {}
+})();`;
+
 const SB_HOOK = `(() => {
   if (window.__sbInstalled) return;
   window.__sbInstalled = true;
