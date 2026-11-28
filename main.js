@@ -37,10 +37,18 @@ let win;
 // one process, many windows — Chrome's model: profile files must not be
 // opened by two separate processes, so a second launch opens a new window
 // in the existing process instead of forking a whole second browser
+// default-browser duties: URLs the OS hands us become tabs. Second launch
+// passes its argv here; a cold start keeps argv for after the UI is up.
+const argvUrls = (argv) => (argv || []).filter((a) => /^https?:\/\//.test(a));
+let coldUrlsSent = false;
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', () => createWindow());
+  app.on('second-instance', (_e, argv) => {
+    createWindow();
+    for (const u of argvUrls(argv)) win?.webContents.send('ext-create-tab', u);
+  });
 }
 
 function createWindow() {
@@ -61,6 +69,14 @@ function createWindow() {
   });
   win.loadURL('dbapp://browser/index.html');
   win.once('ready-to-show', () => win.show());
+  // cold start with a URL (OS handed one at launch): become a tab once the
+  // renderer's startup IIFE has made its initial tabs; only ever sent once
+  if (!coldUrlsSent && argvUrls(process.argv).length) {
+    coldUrlsSent = true;
+    setTimeout(() => {
+      for (const u of argvUrls(process.argv)) win?.webContents.send('ext-create-tab', u);
+    }, 800);
+  }
 
 
 
