@@ -376,7 +376,7 @@ const sendDlAll = (payload) => {
 
 function abdAdd(link, headers, downloadPage) {
   return new Promise((resolve) => {
-    const body = JSON.stringify([{ link, headers, downloadPage }]);
+    const body = JSON.stringify([{ link, ...(headers && Object.keys(headers).length ? { headers } : {}), ...(downloadPage ? { downloadPage } : {}) }]);
     const req = http.request({
       host: '127.0.0.1', port: ABD_PORT, path: '/add', method: 'POST',
       headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
