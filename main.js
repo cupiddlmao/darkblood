@@ -7,6 +7,14 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 const { ElectronChromeExtensions } = require('electron-chrome-extensions');
+// electron-chrome-extensions touches guest webContents that may already be
+// destroyed (ExtensionStore.removeTab race): swallow only that, log the rest
+process.on('uncaughtException', (err) => {
+  console.log('[main] uncaught', err && err.message);
+  if (!/Object has been destroyed/.test(err?.message || '') &&
+      !/electron-chrome-extensions/.test(err?.stack || '')) console.log(err?.stack);
+});
+
 const http = require('http');
 const path = require('path');
 const fs = require('fs');
@@ -699,7 +707,7 @@ app.whenReady().then(() => {
   });
   ipcMain.on('ext-remove-tab', (_e, wcId) => {
     const wc = wcFromId(wcId);
-    if (wc && chromeExtensions) chromeExtensions.removeTab(wc, win);
+    try { if (wc && chromeExtensions) chromeExtensions.removeTab(wc, win); } catch (err) { console.log('[main] removeTab:', err.message); }
   });
 
   createWindow();
