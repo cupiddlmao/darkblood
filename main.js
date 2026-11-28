@@ -1,0 +1,374 @@
+const { app, BrowserWindow, ipcMain, session, net, webContents, protocol } = require('electron');
+
+// UI is served from a privileged scheme: file:// is an opaque origin that
+// cannot even request custom schemes like crx:// (extension icons)
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'dbapp', privileges: { standard: true, secure: true, supportFetchAPI: true, bypassCSP: true, stream: true, corsEnabled: true } }
+]);
+
+const { ElectronChromeExtensions } = require('electron-chrome-extensions');
+const http = require('http');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { ElectronBlocker } = require('@ghostery/adblocker-electron');
+// package "exports" hides subpaths; resolve by absolute path instead
+// (index.js sits next to preload_path.js in dist/commonjs)
+const PRELOAD_PATH = path.join(
+  path.dirname(require.resolve('@ghostery/adblocker-electron')),
+  'preload_path.js'
+);
+
+// NOTE: do not force ozone-platform=wayland — with the proprietary NVIDIA driver
+// Chromium's GPU process renders a black window. Default (XWayland) works.
+// background tabs shouldn't get throttled into uselessness
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+
+let win;
+
+// one process, many windows — Chrome's model: profile files must not be
+// opened by two separate processes, so a second launch opens a new window
+// in the existing process instead of forking a whole second browser
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => createWindow());
+}
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1280,
+    height: 820,
+    minWidth: 720,
+    frame: false,               // custom tab strip doubles as the titlebar
+    backgroundColor: '#171321',
+    show: false,                // paint once, then appear — no white/blank flash
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      webviewTag: true,
+      sandbox: false   // needed by extension preload scripts (browser-action etc.)
+    }
+  });
+  win.loadURL('dbapp://browser/index.html');
+  win.once('ready-to-show', () => win.show());
+
+  // surface renderer errors on our stdout so failures aren't silent
+  win.webContents.on('console-message', (e) => {
+    console.log('[renderer]', e.message);
+  });
+  // keep new windows (popups, target=_blank) inside the same webview user,
+  // opening in the system default is fine for now
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    win.webContents.send('open-in-new-tab', url);
+    return { action: 'deny' };
+  });
+}
+
+// ---------- session restore ----------
+const SESSION_FILE = () => path.join(app.getPath('userData'), 'session.json');
+let saveTimer = null;
+ipcMain.handle('session:get', () => {
+  try { return JSON.parse(fs.readFileSync(SESSION_FILE(), 'utf8')); } catch { return []; }
+});
+ipcMain.on('session:save', (_e, tabs) => {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try { fs.writeFileSync(SESSION_FILE(), JSON.stringify(tabs)); } catch {}
+  }, 300);
+});
+
+// window controls for the frameless titlebar (per-window)
+ipcMain.on('win', (e, action) => {
+  const w = BrowserWindow.fromWebContents(e.sender);
+  if (!w) return;
+  if (action === 'minimize') w.minimize();
+  else if (action === 'maximize') w.isMaximized() ? w.unmaximize() : w.maximize();
+  else if (action === 'close') w.close();
+});
+
+let blockedCount = 0;
+let blocker = null;
+let shieldsOff = new Set();        // hostnames with shields disabled by the user
+const OFF_FILE = () => path.join(app.getPath('userData'), 'shields-off.json');
+
+const hostOf = (url) => {
+  try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; }
+};
+const shieldsOffFor = (url) => shieldsOff.has(hostOf(url));
+
+// shields: easylist + easyprivacy, engine cached in userData after first build.
+// Wired by hand instead of enableBlockingInSession() so we can gate EVERYTHING
+// (network + cosmetics) per-hostname: click the shield to toggle a site off.
+async function enableShields() {
+  try {
+    const ENGINE_FILE = path.join(app.getPath('userData'), 'adblocker-engine.bin');
+    // filter lists are a moving target — rebuild if the cache is older than 7 days
+    const stale = fs.existsSync(ENGINE_FILE) &&
+      (Date.now() - fs.statSync(ENGINE_FILE).mtimeMs) > 7 * 24 * 3600 * 1000;
+    if (stale) console.log('[shields] cache is stale, rebuilding...');
+    if (fs.existsSync(ENGINE_FILE) && !stale) {
+      blocker = await ElectronBlocker.deserialize(fs.readFileSync(ENGINE_FILE));
+      console.log('[shields] engine loaded from cache');
+    } else {
+      console.log('[shields] building engine from lists (first run)...');
+      blocker = await ElectronBlocker.fromLists(fetch, [
+        'https://easylist.to/easylist/easylist.txt',
+        'https://easylist.to/easylist/easyprivacy.txt',
+        // uBlock Origin's live lists — 'quick-fixes' is the one that fights YouTube ads
+        'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt',
+        'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt',
+        'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt',
+        'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances.txt'
+      ]);
+      fs.writeFileSync(ENGINE_FILE, blocker.serialize());
+      console.log('[shields] engine built and cached');
+    }
+    if (fs.existsSync(OFF_FILE())) {
+      shieldsOff = new Set(JSON.parse(fs.readFileSync(OFF_FILE(), 'utf8')));
+    }
+
+    const sess = session.fromPartition('persist:main');
+
+    // network filters, gated per-host and scheme — never touch extension,
+    // devtools or internal schemes (the blocker would cancel them)
+    const shiedlable = (u) => /^https?:\/\//.test(u);
+    sess.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, cb) => {
+      if (!shiedlable(details.url) || shieldsOffFor(details.url)) return cb({});
+      blocker.onBeforeRequest(details, cb);
+    });
+    sess.webRequest.onHeadersReceived({ urls: ['<all_urls>'] }, (details, cb) => {
+      if (!shiedlable(details.url) || shieldsOffFor(details.url)) return cb({});
+      blocker.onHeadersReceived(details, cb);
+    });
+
+    // cosmetic filters (the CSS that can hide site UI) via the library's
+    // preload script, same per-host gate
+    sess.registerPreloadScript({ type: 'frame', filePath: PRELOAD_PATH });
+    ipcMain.handle('@ghostery/adblocker/inject-cosmetic-filters', (event, url, msg) => {
+      if (shieldsOffFor(url)) return { active: false, styles: '' };
+      return blocker.onInjectCosmeticFilters(event, url, msg);
+    });
+    ipcMain.handle('@ghostery/adblocker/is-mutation-observer-enabled', (event) =>
+      blocker.onIsMutationObserverEnabled(event));
+
+    blocker.on('request-blocked', () => {
+      blockedCount++;
+      for (const w of BrowserWindow.getAllWindows()) {
+        w.webContents.send('shields', blockedCount);
+      }
+    });
+
+    // per-site toggle API for the shield button
+    ipcMain.handle('shields:toggle', (_e, url) => {
+      const host = hostOf(url);
+      if (!host) return true;
+      if (shieldsOff.has(host)) shieldsOff.delete(host);
+      else shieldsOff.add(host);
+      fs.writeFileSync(OFF_FILE(), JSON.stringify([...shieldsOff]));
+      console.log('[shields]', host, shieldsOff.has(host) ? 'OFF' : 'ON');
+      return !shieldsOff.has(host);
+    });
+    ipcMain.handle('shields:state', (_e, url) => !shieldsOffFor(url));
+
+    console.log('[shields] enabled on persist:main');
+  } catch (e) {
+    console.log('[shields] failed:', e.message);
+  }
+}
+
+// ---------- bookmarks + history ----------
+const DATA = (f) => path.join(app.getPath('userData'), f);
+const readJson = (f, fallback) => { try { return JSON.parse(fs.readFileSync(DATA(f), 'utf8')); } catch { return fallback; } };
+let saveT2 = null;
+const writeJsonSoon = (f, data) => {
+  clearTimeout(saveT2);
+  saveT2 = setTimeout(() => { try { fs.writeFileSync(DATA(f), JSON.stringify(data)); } catch {} }, 500);
+};
+
+let bookmarks = readJson('bookmarks.json', []);   // [{url, title, ts}]
+let history  = readJson('history.json', []);      // [{url, title, ts}], newest last
+
+const normUrl = (u) => u.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '');
+
+ipcMain.handle('bookmark:toggle', (_e, url, title) => {
+  const i = bookmarks.findIndex((b) => b.url === url);
+  if (i >= 0) bookmarks.splice(i, 1);
+  else bookmarks.push({ url, title: title || url, ts: Date.now() });
+  writeJsonSoon('bookmarks.json', bookmarks);
+  return i < 0;   // true = now bookmarked
+});
+ipcMain.handle('bookmark:state', (_e, url) => bookmarks.some((b) => b.url === url));
+ipcMain.handle('bookmark:list', () => bookmarks);
+
+ipcMain.on('history:add', (_e, url, title) => {
+  if (!/^https?:\/\//.test(url)) return;
+  const last = history[history.length - 1];
+  if (last && last.url === url) { last.ts = Date.now(); if (title) last.title = title; }
+  else history.push({ url, title: title || url, ts: Date.now() });
+  if (history.length > 5000) history = history.slice(-5000);
+  writeJsonSoon('history.json', history);
+});
+
+// omni-box suggestions: bookmarks first, then history by recency, then web search
+ipcMain.handle('omni:suggest', (_e, q) => {
+  q = q.trim().toLowerCase();
+  if (!q) return [];
+  const out = [];
+  for (const b of bookmarks) {
+    if ((b.title + ' ' + normUrl(b.url)).toLowerCase().includes(q))
+      out.push({ type: 'bookmark', url: b.url, title: b.title });
+  }
+  const seen = new Set(out.map((o) => o.url));
+  for (let i = history.length - 1; i >= 0 && out.length < 8; i--) {
+    const h = history[i];
+    if (!seen.has(h.url) && (h.title + ' ' + normUrl(h.url)).toLowerCase().includes(q)) {
+      seen.add(h.url);
+      out.push({ type: 'history', url: h.url, title: h.title });
+    }
+  }
+  return out;
+});
+
+// ---------- extensions (Chrome Web Store compatible) ----------
+const EXT_DIR = () => path.join(app.getPath('userData'), 'extensions');
+const extensions = new Map();   // id -> Extension
+
+async function loadAllExtensions() {
+  const dir = EXT_DIR();
+  fs.mkdirSync(dir, { recursive: true });
+  const sess = session.fromPartition('persist:main');
+  for (const name of fs.readdirSync(dir)) {
+    const p = path.join(dir, name);
+    if (!fs.statSync(p).isDirectory()) continue;
+    try {
+      const ext = await sess.extensions.loadExtension(p, { allowFileAccess: true });
+      extensions.set(ext.id, ext);
+      console.log('[ext] loaded:', ext.name, ext.id);
+    } catch (e) {
+      console.log('[ext] failed to load', name + ':', e.message);
+    }
+  }
+}
+
+// install from a Chrome Web Store extension id (or any string containing one)
+ipcMain.handle('ext:install', async (_e, idOrUrl) => {
+  const id = (String(idOrUrl).match(/[a-p]{32}/) || [])[0];
+  if (!id) return { ok: false, error: 'No extension id found' };
+  try {
+    const u = 'https://clients2.google.com/service/update2/crx' +
+      '?response=redirect&acceptformat=crx2,crx3&prodversion=138.0.7204.251' +
+      '&prodchannel=stable&os=linux&arch=x64' +
+      '&x=' + encodeURIComponent('id=' + id + '&installsource=ondemand&uc');
+    const r = await net.fetch(u, { redirect: 'follow' });
+    if (!r.ok) return { ok: false, error: 'Download failed (HTTP ' + r.status + ')' };
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.slice(0, 4).toString() !== 'Cr24') return { ok: false, error: 'Not a CRX file' };
+    const headerLen = buf.readUInt32LE(8);
+    const zipBuf = buf.slice(12 + headerLen);
+    const zipFile = path.join(os.tmpdir(), id + '.zip');
+    fs.writeFileSync(zipFile, zipBuf);
+    const dir = path.join(EXT_DIR(), id);
+    if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+    const AdmZip = require('adm-zip');
+    new AdmZip(zipFile).extractAllTo(dir, true);
+    const ext = await session.fromPartition('persist:main').extensions.loadExtension(dir, { allowFileAccess: true });
+    extensions.set(ext.id, ext);
+    console.log('[ext] installed:', ext.name, ext.id);
+    return { ok: true, id: ext.id, name: ext.name };
+  } catch (e) {
+    console.log('[ext] install failed:', e.message);
+    return { ok: false, error: e.message };
+  }
+});
+
+// ---------- SponsorBlock: skip sponsored segments inside videos ----------
+const SB_CATEGORIES = ['sponsor', 'selfpromo', 'interaction', 'intro', 'outro', 'preview'];
+ipcMain.handle('sb:segments', async (_e, videoId) => {
+  if (!/^[-\w]{11}$/.test(videoId)) return [];
+  try {
+    const r = await session.fromPartition('persist:main').fetch(
+      'https://sponsor.ajay.app/api/skipSegments?videoID=' + videoId +
+      '&categories=' + encodeURIComponent(JSON.stringify(SB_CATEGORIES)));
+    if (!r.ok) return [];
+    return (await r.json())
+      .filter((s) => s.actionType === 'skip')
+      .map((s) => ({ start: s.segment[0], end: s.segment[1], category: s.category }));
+  } catch { return []; }
+});
+
+let chromeExtensions = null;
+let pendingCreateTab = null;
+
+const wcFromId = (id) => {
+  try { return webContents.fromId(Number(id)); } catch { return null; }
+};
+
+app.whenReady().then(() => {
+  // present as plain Chrome — sites (notably YouTube) serve broken/experimental
+  // layouts to unknown Electron user-agents
+  app.userAgentFallback = app.userAgentFallback
+    .replace(/darkblood-browser\/[\d.]+\s*/, '')
+    .replace(/Electron\/[\d.]+\s*/, '');
+  console.log('[ua]', app.userAgentFallback);
+
+  enableShields();
+  loadAllExtensions();
+
+  // full chrome.* API layer: tabs, cookies, runtime, popups, context menus.
+  // Registered BEFORE createWindow so no tab registration races the handlers.
+  chromeExtensions = new ElectronChromeExtensions({
+    session: session.fromPartition('persist:main'),
+    createTab: (details) => new Promise((resolve) => {
+      pendingCreateTab = resolve;
+      win?.webContents.send('ext-create-tab', details?.url || '');
+    }),
+    selectTab: (tab) => win?.webContents.send('ext-select-tab', tab.id),
+    removeTab: (tab) => win?.webContents.send('ext-remove-tab', tab.id),
+    createWindow: async () => { createWindow(); return win; },
+    removeWindow: async (b) => b.close()
+  });
+  // lets <browser-action-list> render extension icons in our UI
+  ElectronChromeExtensions.handleCRXProtocol(session.defaultSession);
+  protocol.handle('dbapp', (request) => {
+    const u = new URL(request.url);
+    const rel = decodeURIComponent(u.pathname).replace(/^\/+/, '') || 'index.html';
+    const file = path.join(__dirname, rel);
+    if (!file.startsWith(__dirname)) return new Response('Forbidden', { status: 403 });
+    try {
+      const data = fs.readFileSync(file);
+      const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.png': 'image/png' };
+      return new Response(data, { headers: { 'content-type': types[path.extname(file)] || 'application/octet-stream' } });
+    } catch {
+      return new Response('Not found', { status: 404 });
+    }
+  });
+  ipcMain.on('ext-add-tab', (_e, wcId) => {
+    const wc = wcFromId(wcId);
+    if (wc && chromeExtensions) chromeExtensions.addTab(wc, win);
+  });
+  ipcMain.on('ext-tab-created', (_e, wcId) => {
+    const wc = wcFromId(wcId);
+    if (!wc) return;
+    if (pendingCreateTab) { pendingCreateTab([wc, win]); pendingCreateTab = null; }
+    else if (chromeExtensions) chromeExtensions.addTab(wc, win);
+  });
+  ipcMain.on('ext-select-tab', (_e, wcId) => {
+    const wc = wcFromId(wcId);
+    if (wc && chromeExtensions) chromeExtensions.selectTab(wc);
+  });
+  ipcMain.on('ext-remove-tab', (_e, wcId) => {
+    const wc = wcFromId(wcId);
+    if (wc && chromeExtensions) chromeExtensions.removeTab(wc, win);
+  });
+
+  createWindow();
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});

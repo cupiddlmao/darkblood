@@ -1,0 +1,28 @@
+const { contextBridge, ipcRenderer } = require('electron');
+
+// wires <browser-action-list> in index.html to the extension system
+require('electron-chrome-extensions/browser-action').injectBrowserAction();
+
+contextBridge.exposeInMainWorld('darkblood', {
+  win: (action) => ipcRenderer.send('win', action),
+  onNewTab: (cb) => ipcRenderer.on('open-in-new-tab', (_e, url) => cb(url)),
+  onShields: (cb) => ipcRenderer.on('shields', (_e, count) => cb(count)),
+  shieldsToggle: (url) => ipcRenderer.invoke('shields:toggle', url),
+  shieldsState: (url) => ipcRenderer.invoke('shields:state', url),
+  sessionGet: () => ipcRenderer.invoke('session:get'),
+  sessionSave: (tabs) => ipcRenderer.send('session:save', tabs),
+  sbSegments: (videoId) => ipcRenderer.invoke('sb:segments', videoId),
+  omniSuggest: (q) => ipcRenderer.invoke('omni:suggest', q),
+  historyAdd: (url, title) => ipcRenderer.send('history:add', url, title),
+  bookmarkToggle: (url, title) => ipcRenderer.invoke('bookmark:toggle', url, title),
+  bookmarkState: (url) => ipcRenderer.invoke('bookmark:state', url),
+  bookmarksList: () => ipcRenderer.invoke('bookmark:list'),
+  extInstall: (idOrUrl) => ipcRenderer.invoke('ext:install', idOrUrl),
+  reportActive: (url) => ipcRenderer.send('tabs:active', url),
+  onNavigateActive: (cb) => ipcRenderer.on('navigate-active-tab', (_e, url) => cb(url)),
+  onExtCreateTab: (cb) => ipcRenderer.on('ext-create-tab', (_e, url) => cb(url)),
+  extAddTab: (wcId) => ipcRenderer.send('ext-add-tab', wcId),
+  extTabCreated: (wcId) => ipcRenderer.send('ext-tab-created', wcId),
+  extSelectTab: (wcId) => ipcRenderer.send('ext-select-tab', wcId),
+  extRemoveTab: (wcId) => ipcRenderer.send('ext-remove-tab', wcId)
+});

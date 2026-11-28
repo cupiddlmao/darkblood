@@ -1,0 +1,20 @@
+{
+  "name": "darkblood-browser",
+  "version": "0.1.0",
+  "description": "A terminal-flavored browser shell for kitty's Vague-ish palette",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "45.5.0"
+  },
+  "allowScripts": {
+    "electron@37.10.3": true
+  },
+  "dependencies": {
+    "@ghostery/adblocker-electron": "^2.20.3",
+    "adm-zip": "^0.6.1",
+    "electron-chrome-extensions": "^4.10.0"
+  }
+}

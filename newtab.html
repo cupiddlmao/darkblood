@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>New Tab</title>
+<style>
+  :root {
+    --bg: #171321; --surface: #262032; --surface-2: #2f2842;
+    --fg: #e8def5; --muted: #70627e; --red: #eb6f92; --purple: #c4a7e7;
+    --teal: #9ccfd8; --green: #a6d5a8; --yellow: #f6c177; --border: #3a3350;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 34px;
+    background: var(--bg); color: var(--fg);
+    font: 15px/1.5 "Inter", "Segoe UI", system-ui, sans-serif;
+  }
+  #clock { font-size: 52px; font-weight: 200; letter-spacing: 2px; color: var(--purple); }
+  form { width: min(560px, 80vw); }
+  input {
+    width: 100%; padding: 14px 22px;
+    background: var(--surface); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 27px;
+    font: inherit; outline: none;
+  }
+  input:focus { border-color: var(--red); background: var(--surface-2); }
+  input::placeholder { color: var(--muted); }
+  .tiles { display: flex; gap: 14px; }
+  a {
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    width: 88px; padding: 14px 0 10px;
+    background: var(--surface); border-radius: 12px;
+    color: var(--fg); text-decoration: none; font-size: 12px;
+    transition: background .15s;
+  }
+  a:hover { background: var(--surface-2); }
+  a span.glyph { font-size: 24px; color: var(--red); }
+</style>
+</head>
+<body>
+  <div id="clock">--:--</div>
+  <form action="https://duckduckgo.com/" method="get">
+    <input type="search" name="q" placeholder="Search DuckDuckGo or type a URL" autofocus />
+  </form>
+  <div class="tiles">
+    <a href="https://github.com"><span class="glyph">⌥</span>GitHub</a>
+    <a href="https://www.youtube.com"><span class="glyph">▶</span>YouTube</a>
+    <a href="https://reddit.com"><span class="glyph">◉</span>Reddit</a>
+    <a href="https://cachyos.org"><span class="glyph">◆</span>CachyOS</a>
+    <a href="https://news.ycombinator.com"><span class="glyph">Y</span>Hacker&nbsp;News</a>
+  </div>
+  <script>
+    const el = document.getElementById('clock');
+    const tick = () => el.textContent =
+      new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    tick(); setInterval(tick, 1000);
+  </script>
+</body>
+</html>

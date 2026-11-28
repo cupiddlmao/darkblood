@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>darkblood</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- tab strip -->
+  <header id="tabstrip">
+    <div class="logo">◆</div>
+    <div id="tabs"></div>
+    <button id="btn-new-tab" title="New tab (Ctrl+T)">+</button>
+    <div class="spacer"></div>
+    <div class="win-controls">
+      <button id="win-min" title="Minimize">─</button>
+      <button id="win-max" title="Maximize">▢</button>
+      <button id="win-close" title="Close">✕</button>
+    </div>
+  </header>
+
+  <!-- toolbar -->
+  <div id="toolbar">
+    <button class="nav" id="btn-back" title="Back (Alt+←)">
+      <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button class="nav" id="btn-forward" title="Forward (Alt+→)">
+      <svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button class="nav" id="btn-reload" title="Reload (Ctrl+R)">
+      <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+
+    <div id="url-pill" >
+      <svg id="lock" viewBox="0 0 24 24"><path d="M6 10V7a6 6 0 0 1 12 0v3m-13 0h14a1 1 0 0 1 1 1v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a1 1 0 0 1 1-1z" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+      <input id="url" type="text" spellcheck="false" placeholder="Search or enter address" />
+      <button id="btn-star" title="Bookmark (Ctrl+D)">
+        <svg viewBox="0 0 24 24"><path d="M12 3.5l2.5 5.4 5.8.7-4.3 4 1.2 5.8L12 16.6l-5.2 2.8 1.2-5.8-4.3-4 5.8-.7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+      </button>
+      <button id="btn-shield" title="Shields on">
+        <svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.4 7.7-8 9-4.6-1.3-8-4.5-8-9V6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+        <span id="shield-count"></span>
+      </button>
+      <browser-action-list id="ext-actions" partition="persist:main" alignment="bottom right"></browser-action-list>
+      <button id="ext-add" title="Add extension by Chrome Web Store id (restart to apply)">+</button>
+    </div>
+  </div>
+
+  <!-- bookmarks bar -->
+  <div id="bmbar"></div>
+
+  <!-- page views -->
+  <div id="omni"></div>
+
+  <!-- find in page -->
+  <div id="findbar">
+    <input id="find-input" type="text" placeholder="Find in page" />
+    <span id="find-count"></span>
+    <button id="find-close">✕</button>
+  </div>
+  <main id="views"></main>
+  <div id="statusbar"></div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>
