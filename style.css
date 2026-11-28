@@ -232,8 +232,17 @@ button:hover { color: var(--fg); }
   color: var(--muted);
   flex-shrink: 0;
   max-width: 180px;
+  position: relative;
+  transition: background-color .12s var(--ease), color .12s var(--ease), transform .12s var(--ease);
 }
-#bmbar .bm:hover { background: var(--surface); color: var(--fg); }
+#bmbar .bm::after {
+  content: ''; position: absolute; left: 9px; right: 9px; bottom: 3px; height: 1px;
+  background: var(--red); transform: scaleX(0); transform-origin: left;
+  transition: transform .18s var(--ease);
+}
+#bmbar .bm:hover { background: var(--surface); color: var(--fg); transform: translateY(-1px); }
+#bmbar .bm:hover::after { transform: scaleX(1); }
+#bmbar .bm:active { transform: scale(.97); }
 #bmbar .bm .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 
 /* ---------- extension actions ---------- */
@@ -355,6 +364,8 @@ webview.hidden { visibility: hidden; }
   z-index: 10;
 }
 #statusbar:empty { display: none; }
+#statusbar { animation: status-in .12s var(--ease); }
+@keyframes status-in { from { opacity: 0; } to { opacity: 1; } }
 
 /* ---------- downloads bar ---------- */
 #dlbar {
@@ -366,7 +377,10 @@ webview.hidden { visibility: hidden; }
 .dl-row {
   display: flex; align-items: center; gap: 10px;
   height: 30px; padding: 0 6px; border-radius: 8px; font-size: 12px; color: #e8def5;
+  transition: background-color .12s var(--ease);
+  animation: dl-in .18s var(--ease);
 }
+@keyframes dl-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 .dl-row:hover { background: #262032; }
 .dl-row.done .dl-name, .dl-row.done .dl-meta { color: #9ccfd8; }
 .dl-name { max-width: 34%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -386,10 +400,11 @@ webview.hidden { visibility: hidden; }
   position: fixed; left: 16px; bottom: 16px; z-index: 99999;
   background: #171321; border: 1px solid #eb6f92; color: #e8def5;
   padding: 8px 14px; border-radius: 10px; font-size: 12px;
-  opacity: 0; transition: opacity .25s; pointer-events: none;
+  opacity: 0; transform: translateY(6px);
+  transition: opacity .2s var(--ease), transform .2s var(--ease); pointer-events: none;
   max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.host-toast.show { opacity: 1; }
+.host-toast.show { opacity: 1; transform: none; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
