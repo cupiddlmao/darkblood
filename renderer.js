@@ -73,7 +73,7 @@ function attachWebview(tab, url) {
     if (e.url.startsWith('dbapp://')) return;   // internal pages: newtab, scripts
     if (e.url.startsWith('file://') && e.url.endsWith('newtab.html')) return;
     tab.url = e.url;
-    if (tab.id === active) { $('url').value = e.url; omniGen++; omniItems = []; hideOmni(); refreshShield(); refreshBookmark(); }
+    if (tab.id === active) { $('url').value = e.url; omniGen++; omniItems = []; hideOmni(); refreshShield(); refreshBookmark(); updateNav(); }
     window.darkblood?.historyAdd?.(e.url, tab.title);
     loadSponsorBlock(tab);
     scheduleSave();
@@ -82,7 +82,7 @@ function attachWebview(tab, url) {
   webview.addEventListener('did-navigate-in-page', (e) => {
     if (e.isMainFrame) {
       tab.url = e.url;
-      if (tab.id === active) $('url').value = e.url;
+      if (tab.id === active) { $('url').value = e.url; updateNav(); }
       loadSponsorBlock(tab);
       scheduleSave();
     }
