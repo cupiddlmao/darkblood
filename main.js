@@ -474,6 +474,20 @@ function detachAuthenticator(wc) {
 }
 
 ipcMain.handle('passkey:list', () => readPasskeys().map(publicPasskey));
+// rpId -> stored credential ids, for the page hook that makes usernameless
+// get() work (Electron's WebAuthn delegate refuses an empty allowCredentials)
+const toB64u = (b64) => String(b64 || '')
+  .split('+').join('-').split('/').join('_').replace(/=+$/, '');
+ipcMain.handle('passkey:map', () => {
+  const map = {};
+  for (const p of readPasskeys()) {
+    (map[p.rpId] = map[p.rpId] || []).push({
+      id: toB64u(p.id),
+      userHandle: toB64u(p.userHandleB64)
+    });
+  }
+  return map;
+});
 ipcMain.handle('passkey:refresh', async () => {
   // harvest every live tab's authenticator, not just the active one: the
   // settings page itself is a webview, so "active tab" is never the login tab

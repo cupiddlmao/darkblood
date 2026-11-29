@@ -104,6 +104,10 @@ function attachWebview(tab, url) {
   webview.addEventListener('did-navigate', () => {
     webview.executeJavaScript(CHROMEISH_HOOK + UA_HOOK, true).catch(() => {});
   });
+  // passkeys: usernameless sign-in (see PASSKEY_HOOK) — baked per page load so a
+  // passkey created in this session is usable on the next page
+  webview.addEventListener('dom-ready', () => injectPasskeyHook(webview));
+  webview.addEventListener('did-navigate', () => injectPasskeyHook(webview));
   // userscripts ride alongside SponsorBlock — separate listeners, same events
   webview.addEventListener('dom-ready', () => {
     try {
@@ -576,6 +580,75 @@ const CHROMEISH_HOOK = `(() => {
     if (!replaced) { window.chrome = window.chrome || {}; Object.assign(window.chrome, chromeish); }
   } catch {}
 })();`;
+
+/* ---------- passkeys: usernameless sign-in ---------- */
+// Electron's WebAuthn delegate refuses navigator.credentials.get() with an empty
+// allowCredentials — which is exactly how Google's bare "Sign in with a passkey"
+// button (and every discoverable flow) asks. The provider already knows this
+// profile's credential ids per rpId, so the hook hands them over as an allow
+// list. Nothing is faked: the assertion still comes from the virtual
+// authenticator, this only fills in which credentials to ask it for.
+const PASSKEY_HOOK = (mapJson) => `(() => {
+  if (!window.navigator || !navigator.credentials) return;
+  window.__dbPkMap = ${mapJson};
+  if (window.__dbPkHooked) return;
+  window.__dbPkHooked = true;
+  const toBytes = (s) => {
+    const std = String(s).split('-').join('+').split('_').join('/');
+    const mod = std.length % 4;
+    const bin = atob(mod ? std + '===='.slice(0, 4 - mod) : std);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  };
+  const rpMatches = (host) => {
+    const map = window.__dbPkMap || {};
+    const hits = [];
+    for (const rp in map) {
+      if (host === rp || host.slice(-(rp.length + 1)) === '.' + rp) hits.push(rp);
+    }
+    return hits.sort((a, b) => b.length - a.length);
+  };
+  const used = (rp) => { try { console.log('__db-passkey-used ' + (rp || location.hostname)); } catch (e) {} };
+  const container = navigator.credentials;
+  const origGet = container.get.bind(container);
+  const origCreate = container.create.bind(container);
+  container.get = function (options) {
+    let label = '';
+    let opts = options;
+    try {
+      const pk = options && options.publicKey;
+      if (pk) {
+        label = pk.rpId || location.hostname;
+        if (!pk.allowCredentials || pk.allowCredentials.length === 0) {
+          const hits = rpMatches(location.hostname);
+          const entries = [];
+          for (const rp of hits) for (const e of (window.__dbPkMap[rp] || [])) entries.push(e);
+          if (entries.length) {
+            label = hits[0];
+            opts = { ...options, publicKey: { ...pk, allowCredentials: entries.map((e) => ({ type: 'public-key', id: toBytes(e.id) })) } };
+          }
+        }
+      }
+    } catch (e) {}
+    const p = origGet(opts);
+    return p && typeof p.then === 'function' ? p.then((r) => { used(label); return r; }) : p;
+  };
+  container.create = function (options) {
+    let label = location.hostname;
+    try {
+      if (options && options.publicKey && options.publicKey.rp && options.publicKey.rp.id) label = options.publicKey.rp.id;
+    } catch (e) {}
+    const p = origCreate(options);
+    return p && typeof p.then === 'function' ? p.then((r) => { used('' + label); return r; }) : p;
+  };
+})();`;
+
+async function injectPasskeyHook(webview) {
+  let map = {};
+  try { map = (await window.darkblood?.passkeyMap?.()) || {}; } catch { return; }
+  try { await webview.executeJavaScript(PASSKEY_HOOK(JSON.stringify(map)), false); } catch {}
+}
 
 const SB_HOOK = `(() => {
   if (window.__sbInstalled) return;
