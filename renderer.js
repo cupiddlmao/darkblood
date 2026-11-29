@@ -95,14 +95,17 @@ function attachWebview(tab, url) {
       });
     } catch {}
   });
+  // ad suppression: cosmetic kill-list, in-stream ad finisher, SponsorBlock
+  // skipping — the hook guards itself, so re-running it is cheap and makes a
+  // freshly edited hook take effect on SPA navigations too
   webview.addEventListener('dom-ready', () => {
-
-
+    webview.executeJavaScript(SB_HOOK, true).catch(() => {});
   });
   // the hook can already be installed in an SPA page — refresh it so the
   // new hook code takes effect without a restart
   webview.addEventListener('did-navigate', () => {
     webview.executeJavaScript(CHROMEISH_HOOK + UA_HOOK, true).catch(() => {});
+    webview.executeJavaScript(SB_HOOK, true).catch(() => {});
   });
   // passkeys: usernameless sign-in (see PASSKEY_HOOK) — baked per page load so a
   // passkey created in this session is usable on the next page
@@ -688,6 +691,7 @@ const SB_HOOK = `(() => {
       if (av) {
         if (!window.__dbAdRate) {
           window.__dbAdRate = av.playbackRate;
+          window.__dbAdMuted = av.muted;   // restore the user's mute state too
           try { av.muted = true; } catch {}
           try { av.playbackRate = 16; } catch {}
         }
@@ -704,9 +708,10 @@ const SB_HOOK = `(() => {
     if (window.__dbAdRate) {
       const av = document.querySelector('video');
       if (av) {
-        try { av.playbackRate = window.__dbAdRate; av.muted = false; } catch {}
+        try { av.playbackRate = window.__dbAdRate; av.muted = !!window.__dbAdMuted; } catch {}
       }
       window.__dbAdRate = null;
+      window.__dbAdMuted = null;
     }
     const segs = window.__sbSegs || [];
     const v = document.querySelector('video');
