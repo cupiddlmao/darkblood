@@ -520,6 +520,13 @@ function detachAuthenticator(wc) {
   return true;
 }
 
+// the page hook reports each resolved get()/create(); reuse the toast channel
+const passkeyToast = (text) => {
+  for (const b of BrowserWindow.getAllWindows()) {
+    if (!b.isDestroyed()) b.webContents.send('dl:update', { kind: 'toast', text });
+  }
+};
+
 ipcMain.handle('passkey:list', () => readPasskeys().map(publicPasskey));
 // rpId -> stored credential ids, for the page hook that makes usernameless
 // get() work (Electron's WebAuthn delegate refuses an empty allowCredentials)
@@ -947,6 +954,13 @@ app.on('web-contents-created', (_e, contents) => {
   contents.once('destroyed', () => authenticators.delete(contents.id));
   contents.on('devtools-opened', () => detachAuthenticator(contents));
   contents.on('devtools-closed', () => attachAuthenticator(contents));
+  // the passkey hook announces every resolved get()/create() on the page
+  contents.on('console-message', (e) => {
+    const msg = e && e.message ? String(e.message) : '';
+    if (msg.indexOf('__db-passkey-used') !== 0) return;
+    const rp = msg.slice('__db-passkey-used'.length).trim();
+    passkeyToast('Passkey used for ' + (rp || 'this site'));
+  });
   // a login/signup page finishing a create() lands here: collect the new passkey
   contents.on('did-navigate', (_e, url) => {
     if (!/(accounts\.google\.com|signin|login)/i.test(url || '')) return;
