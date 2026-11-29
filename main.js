@@ -28,7 +28,10 @@ const { ElectronBlocker } = require('@ghostery/adblocker-electron');
 // background tabs shouldn't get throttled into uselessness
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 
-let win;
+let win;                       // the primary window: owns session.json
+// windows opened by dragging a tab out. The Set is also the strong reference
+// that keeps their BrowserWindow JS objects from being collected.
+const detachedWins = new Set();
 
 // one process, many windows — Chrome's model: profile files must not be
 // opened by two separate processes, so a second launch opens a new window
@@ -51,7 +54,8 @@ function deliverUrls(urls) {
   }
 }
 
-ipcMain.handle('ext:pending-urls', () => {
+ipcMain.handle('ext:pending-urls', (e) => {
+  if (BrowserWindow.fromWebContents(e.sender) !== win) return [];
   rendererReady = true;
   const out = pendingUrls;
   pendingUrls = [];
@@ -78,11 +82,15 @@ if (!app.requestSingleInstanceLock()) {
   });
 }
 
-function createWindow() {
-  win = new BrowserWindow({
+// one shell, many windows. opts.detached opens a window for a tab that was
+// dragged out of a strip: same UI and persist:main partition, but it is not the
+// primary window, so it neither restores nor rewrites the saved session.
+function createWindow(opts = {}) {
+  const w = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 720,
+    ...(opts.bounds || {}),
     frame: false,               // custom tab strip doubles as the titlebar
     backgroundColor: '#171321',
     show: false,                // paint once, then appear — no white/blank flash
@@ -94,36 +102,67 @@ function createWindow() {
       sandbox: false   // needed by extension preload scripts (browser-action etc.)
     }
   });
-  win.loadURL('dbapp://browser/index.html');
-  win.once('ready-to-show', () => win.show());
+  if (!opts.detached) win = w;
+  w.loadURL('dbapp://browser/index.html' +
+    (opts.url ? '?url=' + encodeURIComponent(opts.url) : ''));
+  w.once('ready-to-show', () => w.show());
 
-  rendererReady = false;   // fresh renderer: queue handoffs until it asks
-  win.on('closed', () => { win = null; rendererReady = false; });
+  if (!opts.detached) {
+    rendererReady = false;   // fresh renderer: queue handoffs until it asks
+    w.on('closed', () => { win = null; rendererReady = false; });
+  }
+  w.on('closed', () => detachedWins.delete(w));
 
   // surface renderer errors on our stdout so failures aren't silent
-  win.webContents.on('console-message', (e) => {
+  w.webContents.on('console-message', (e) => {
     console.log('[renderer]', e.message);
   });
   // keep new windows (popups, target=_blank) inside the same webview user,
   // opening in the system default is fine for now
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    win.webContents.send('open-in-new-tab', url);
+  w.webContents.setWindowOpenHandler(({ url }) => {
+    w.webContents.send('open-in-new-tab', url);
     return { action: 'deny' };
   });
+  return w;
+}
+
+// drag a tab below the strip: it becomes its own window of the same session
+function openDetachedWindow(url, from) {
+  const b = from && !from.isDestroyed() ? from.getBounds()
+    : (win && !win.isDestroyed() ? win.getBounds() : null);
+  // offset, so it reads as a new window rather than a modal clone
+  const bounds = b ? { x: b.x + 40, y: b.y + 40, width: b.width, height: b.height } : undefined;
+  const w = createWindow({ detached: true, url, bounds });
+  detachedWins.add(w);
+  return w;
 }
 
 
 // ---------- session restore ----------
 const SESSION_FILE = () => path.join(app.getPath('userData'), 'session.json');
 let saveTimer = null;
-ipcMain.handle('session:get', () => {
+// session.json belongs to the primary window. A torn-out window restores its one
+// tab from the URL and its saves are dropped here, so detaching can neither
+// duplicate nor corrupt the saved session (documented limitation: a detached
+// tab is not part of session restore until it is closed in its own window).
+const isPrimarySender = (e) => BrowserWindow.fromWebContents(e.sender) === win;
+ipcMain.handle('session:get', (e) => {
+  if (!isPrimarySender(e)) return [];
   try { return JSON.parse(fs.readFileSync(SESSION_FILE(), 'utf8')); } catch { return []; }
 });
-ipcMain.on('session:save', (_e, tabs) => {
+ipcMain.on('session:save', (e, tabs) => {
+  if (!isPrimarySender(e)) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     try { fs.writeFileSync(SESSION_FILE(), JSON.stringify(tabs)); } catch {}
   }, 300);
+});
+
+ipcMain.handle('tab:detach', (e, url) => {
+  const from = BrowserWindow.fromWebContents(e.sender);
+  if (!from || !/^https?:\/\//i.test(String(url || ''))) return false;
+  openDetachedWindow(String(url), from);
+  return true;
 });
 
 // window controls for the frameless titlebar (per-window)
@@ -854,8 +893,8 @@ const wcFromId = (id) => {
 // Two sources share one popup path: 'tab' (right-click on the strip) and the
 // page menu built from the webview's context-menu params. Menu items never
 // touch the DOM from main — tab actions go back to the renderer's tab APIs.
-function sendCtxAction(a) {
-  win?.webContents.send('ctx-action', a);
+function sendCtxAction(a, host) {
+  (host && !host.isDestroyed() ? host : win)?.webContents.send('ctx-action', a);
 }
 
 // "Copy image" for a page image: fetch it with the page as referer (hotlink
@@ -879,9 +918,9 @@ async function copyImage(src, pageURL) {
   }
 }
 
-function tabMenuTemplate(info = {}) {
+function tabMenuTemplate(info = {}, host) {
   const id = info.id;
-  const send = (action, extra) => sendCtxAction({ action, id, ...extra });
+  const send = (action, extra) => sendCtxAction({ action, id, ...extra }, host);
   const items = [
     { label: 'New tab', click: () => send('new-tab') },
     { label: 'Duplicate tab', click: () => send('duplicate') },
@@ -906,7 +945,7 @@ function tabMenuTemplate(info = {}) {
 
 // params come from the webview 'context-menu' event; everything is optional so
 // the same builder works for links, images, media, selections and editables
-function contextMenuTemplate(info) {
+function contextMenuTemplate(info, host) {
   const p = info?.params || {};
   const wc = wcFromId(info?.wcId);
   const x = Math.round(p.x || 0), y = Math.round(p.y || 0);
@@ -918,7 +957,7 @@ function contextMenuTemplate(info) {
   const httpSrc = /^https?:/i.test(src);
   const isMedia = httpSrc && (p.mediaType === 'video' || p.mediaType === 'audio');
   const isImage = httpSrc && !isMedia;
-  const open = (url, background) => sendCtxAction({ action: 'new-tab-url', url, background: !!background });
+  const open = (url, background) => sendCtxAction({ action: 'new-tab-url', url, background: !!background }, host);
   const items = [];
   const sep = () => {
     if (items.length && items[items.length - 1].type !== 'separator') items.push({ type: 'separator' });
@@ -988,9 +1027,10 @@ function contextMenuTemplate(info) {
 }
 
 ipcMain.on('ctx:show', (e, info) => {
-  const items = info?.source === 'tab' ? tabMenuTemplate(info) : contextMenuTemplate(info);
-  if (!items.length) return;
   const host = BrowserWindow.fromWebContents(e.sender);
+  // actions must come back to the window that opened the menu, not always the primary
+  const items = info?.source === 'tab' ? tabMenuTemplate(info, host) : contextMenuTemplate(info, host);
+  if (!items.length) return;
   Menu.buildFromTemplate(items).popup({ window: host });
 });
 
@@ -1138,23 +1178,26 @@ app.whenReady().then(() => {
   // webviews run in persist:main, which keeps its own protocol registry —
   // without this the internal pages (newtab, scripts) never load inside a tab
   session.fromPartition('persist:main').protocol.handle('dbapp', serveDbapp);
-  ipcMain.on('ext-add-tab', (_e, wcId) => {
+  ipcMain.on('ext-add-tab', (e, wcId) => {
     const wc = wcFromId(wcId);
-    if (wc && chromeExtensions) chromeExtensions.addTab(wc, win);
+    const owner = BrowserWindow.fromWebContents(e.sender) || win;
+    if (wc && chromeExtensions) chromeExtensions.addTab(wc, owner);
   });
-  ipcMain.on('ext-tab-created', (_e, wcId) => {
+  ipcMain.on('ext-tab-created', (e, wcId) => {
     const wc = wcFromId(wcId);
     if (!wc) return;
-    if (pendingCreateTab) { pendingCreateTab([wc, win]); pendingCreateTab = null; }
-    else if (chromeExtensions) chromeExtensions.addTab(wc, win);
+    const owner = BrowserWindow.fromWebContents(e.sender) || win;
+    if (pendingCreateTab && owner === win) { pendingCreateTab([wc, win]); pendingCreateTab = null; }
+    else if (chromeExtensions) chromeExtensions.addTab(wc, owner);
   });
   ipcMain.on('ext-select-tab', (_e, wcId) => {
     const wc = wcFromId(wcId);
     if (wc && chromeExtensions) chromeExtensions.selectTab(wc);
   });
-  ipcMain.on('ext-remove-tab', (_e, wcId) => {
+  ipcMain.on('ext-remove-tab', (e, wcId) => {
     const wc = wcFromId(wcId);
-    try { if (wc && chromeExtensions) chromeExtensions.removeTab(wc, win); } catch (err) { console.log('[main] removeTab:', err.message); }
+    const owner = BrowserWindow.fromWebContents(e.sender) || win;
+    try { if (wc && chromeExtensions) chromeExtensions.removeTab(wc, owner); } catch (err) { console.log('[main] removeTab:', err.message); }
   });
 
   createWindow();

@@ -31,6 +31,7 @@ button:hover { color: var(--fg); }
 
 /* ---------- tab strip ---------- */
 #tabstrip {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -44,7 +45,13 @@ button:hover { color: var(--fg); }
 .spacer { flex: 1; }
 
 /* many tabs: the strip scrolls instead of squashing every title to nothing */
-#tabs { display: flex; gap: 4px; overflow-x: auto; overflow-y: hidden; max-width: calc(100% - 200px); scrollbar-width: none; }
+/* position: relative makes each tab's offsetLeft a strip-content coordinate —
+   the drag math uses it because transforms (FLIP, the ghost) never affect it */
+#tabs { position: relative; display: flex; gap: 4px; overflow-x: auto; overflow-y: hidden; max-width: calc(100% - 200px); scrollbar-width: none;
+  /* a reorder must never make the browser nudge scrollLeft to "anchor" the
+     content — that shift happens behind the drag's back and costs a frame of
+     drift between the ghost and the pointer */
+  overflow-anchor: none; }
 #tabs::-webkit-scrollbar { display: none; }
 
 .tab {
@@ -92,11 +99,39 @@ button:hover { color: var(--fg); }
 .tab:hover .close { visibility: visible; }
 .tab .close:hover { background: #483f63; color: var(--fg); }
 
-/* drag reorder: the strip kills FLIP/enter transitions on the tabs only while
-   a drag is live, so neighbours slot in instantly instead of fighting the ghost */
-#tabs.dragging .tab { transition: none !important; animation: none !important; }
-.tab.dragging { position: relative; z-index: 3; opacity: .92; }
+/* drag reorder: the grabbed tab lifts above every neighbour; the others are
+   moved by FLIP (Web Animations), so their enter animation is the only thing
+   that has to be suppressed while a drag is live */
+#tabs.dragging .tab:not(.dragging) { animation: none !important; }
+/* the lifted tab may never transition: it must track the pointer 1:1. The
+   drag ghost is the same element style, pinned to <body> so the strip's
+   overflow clip cannot cut it off once it leaves the bar. */
+.tab.dragging {
+  position: relative; z-index: 6; cursor: grabbing; opacity: 1;
+  animation: none !important; transition: none !important;
+  background: var(--surface-2); color: var(--fg);
+  will-change: transform;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, .5), 0 2px 6px rgba(0, 0, 0, .35),
+              inset 0 -2px 0 var(--red);
+}
 body.tab-dragging, body.tab-dragging .tab { cursor: grabbing; }
+/* a <webview> is a guest widget: its hit-testing swallows the pointer as soon as
+   the cursor crosses into the page area, and DOM pointer capture in the host
+   cannot hold across that boundary. While a drag is live the page must not eat
+   the moves, or tear-out and edge scrolling would stall at the strip edge. */
+body.tab-dragging webview { pointer-events: none; }
+/* torn-out cue: the pointer is below the strip, dropping opens a new window.
+   Absolutely placed on purpose — a cue that takes flex width would shrink the
+   strip and reflow every tab in the middle of the drag. */
+#detach-hint {
+  display: none; position: absolute; left: 50%; top: 8px; transform: translateX(-50%);
+  padding: 3px 10px; border-radius: 999px; z-index: 7;
+  font-size: 11px; line-height: 1.4; white-space: nowrap; color: var(--fg);
+  background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--red);
+  pointer-events: none; -webkit-app-region: no-drag;
+}
+body.tab-detach #detach-hint { display: block; }
+body.tab-detach #tabs { opacity: .7; }
 
 /* pinned: small fixed slot at the front, icon only, closed from its menu */
 .tab.pinned { min-width: 34px; max-width: 34px; padding: 0; justify-content: center; }
@@ -441,14 +476,6 @@ webview.hidden { visibility: hidden; }
 @keyframes pop-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
 
 /* drag-reordering a tab: it owns its transform, no transitions allowed */
-.tab.dragging {
-  transition: none !important;
-  z-index: 10;
-  position: relative;
-  box-shadow: 0 2px 10px rgba(0,0,0,.45);
-  background: var(--surface-2);
-  cursor: grabbing;
-}
 body.tab-dragging { user-select: none; cursor: grabbing; }
 /* no window-drag zone while a tab is held, so gaps/edges can never hijack the gesture */
 body.tab-dragging #tabstrip { -webkit-app-region: no-drag; }

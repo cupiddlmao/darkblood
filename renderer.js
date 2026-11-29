@@ -2,6 +2,8 @@ const $ = (id) => document.getElementById(id);
 const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)');
 // no __dirname here (contextIsolation) — resolve newtab.html relative to this page
 const NEW_TAB = new URL('newtab.html', window.location.href).href;
+// set when main opened this window for a tab dragged out of another strip
+const DETACHED_URL = new URLSearchParams(window.location.search).get('url');
 
 let nextId = 0;
 let tabs = [];          // { id, webview, title, url }
@@ -325,15 +327,36 @@ function buildTabEl(t) {
 }
 
 // ---------- drag to reorder tabs ----------
-// Pointer drag. The grabbed node follows the cursor with a transform; the DOM is
-// reordered live by comparing the pointer against each neighbour's midpoint
-// (getBoundingClientRect, so FLIP transforms and a scrolled strip can't skew it),
-// and the data model is only rewritten on drop. Pinned tabs sit at the front and
-// never drag.
-const DRAG_THRESHOLD = 5;
-let dragT = null;   // { tab, node, startX, startY, grabDX, active, order0, lastX }
+// Brave-like pointer drag. The grabbed tab lifts out of the strip (scale +
+// shadow + z-index) and tracks the pointer 1:1 through a plain transform, while
+// its neighbours glide to their new slots with a short FLIP instead of jumping.
+// Each neighbour's midpoint has an 8px dead band, so a tab parked on a boundary
+// cannot jitter. The data model is only rewritten on drop; Esc glides the tab
+// back to the slot it started in. Pinned tabs sit at the front and never drag.
+const DRAG_THRESHOLD = 4;    // px of travel before a press becomes a drag
+const DRAG_HYST = 8;         // px either side of a midpoint that changes nothing
+const SLIDE_MS = 140;        // neighbour slide + drop settle
+const SLIDE_EASE = 'cubic-bezier(.2, 0, 0, 1)';   // Chromium-ish ease-out
+const DETACH_PX = 80;        // pointer this far below the strip = tear the tab out
+const LIFT = 1.04;           // how much the grabbed tab grows
+
+let dragT = null;   // live drag, see pointerdown
 let dragEdge = 0;   // -1 left, 1 right: pointer parked on the strip's edge
 let dragRAF = 0;
+
+const stripNode = () => $('tabs');
+const isTab = (n) => n.nodeType === 1 && n.classList.contains('tab');
+const isMovable = (n) => isTab(n) && !n.classList.contains('pinned') && !n.classList.contains('closing');
+
+// index of a tab among the draggable slots (pinned tabs never move)
+function slotOf(node) {
+  let i = 0;
+  for (const k of node.parentElement.children) {
+    if (k === node) break;
+    if (isMovable(k)) i++;
+  }
+  return i;
+}
 
 $('tabs').addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || e.target.closest('.close')) return;
@@ -341,27 +364,121 @@ $('tabs').addEventListener('pointerdown', (e) => {
   if (!node) return;
   const tab = tabs.find((x) => x.el === node);
   if (!tab || tab.pinned) return;
+  const strip = stripNode(), sr = strip.getBoundingClientRect();
   dragT = {
-    tab, node, startX: e.clientX, startY: e.clientY,
-    grabDX: e.clientX - node.getBoundingClientRect().left,
-    active: false, order0: tabs.map((t) => t.id)
+    tab, node, pointerId: e.pointerId,
+    startX: e.clientX, startY: e.clientY,
+    // pointer offset inside the node, in strip-content coordinates: the tab's
+    // visual left must sit at clientX - grabDX for the whole drag
+    grabDX: e.clientX - sr.left + strip.scrollLeft - node.offsetLeft,
+    // same offset vertically: the lift scales around the grabbed point, so the
+    // pixel under the cursor stays the pixel under the cursor (true 1:1)
+    grabDY: e.clientY - sr.top - node.offsetTop,
+    x: e.clientX, y: e.clientY,
+    active: false, detached: false, slot: 0,
+    // freeze the scroll limit: FLIP transforms temporarily inflate scrollWidth,
+    // and letting max follow them makes the browser clamp scrollLeft under us
+    maxScroll: Math.max(0, strip.scrollWidth - strip.clientWidth),
+    order0: tabs.map((t) => t.id)
   };
+  // capture on press, not on threshold: a fast flick that leaves the strip in a
+  // single frame must still deliver its pointermove/pointerup to us
   try { node.setPointerCapture(e.pointerId); } catch {}
 });
+
+// the press crossed the threshold: lift the tab out of the flow
+function beginDrag() {
+  const d = dragT, strip = stripNode(), node = d.node;
+  d.active = true;
+  // a press that re-rendered the strip can have moved the node (which releases
+  // its capture); take it back before the pointer can leave the strip
+  try { node.setPointerCapture(d.pointerId); } catch {}
+  // a settle glide from the previous drop must not fight the pointer
+  for (const a of node.getAnimations()) if (a.id === 'tab-settle') a.cancel();
+  node._settling = null;
+  node._dx = 0;
+  node._dy = 0;
+  // the strip clips its overflow and the page is a guest widget, so a lifted
+  // tab left in the strip would be cut off the moment the pointer leaves the
+  // bar. The drag is drawn by a fixed ghost on <body> instead; the real node
+  // stays in the strip (hidden) as the slot holder, so every FLIP measurement
+  // and the drop order keep using real layout boxes.
+  node.style.transformOrigin = d.grabDX + 'px ' + d.grabDY + 'px';
+  d.ghost = ghostOf(node, d);
+  node.style.visibility = 'hidden';
+  node.style.transform = 'translate3d(0, 0, 0) scale(' + LIFT + ')';
+  d.slot = slotOf(node);
+  strip.classList.add('dragging');
+  document.body.classList.add('tab-dragging');
+  node.classList.add('dragging');
+}
+
+// a fixed, non-interactive copy of the tab that can float over the page
+function ghostOf(node, d) {
+  const g = node.cloneNode(true);
+  g.classList.remove('enter');        // its entrance animation would fight the lift
+  g.classList.add('dragging');
+  Object.assign(g.style, {
+    position: 'fixed', left: '0px', top: '0px', margin: '0px',
+    width: node.offsetWidth + 'px', height: node.offsetHeight + 'px',
+    zIndex: '9999', pointerEvents: 'none',
+    transformOrigin: d.grabDX + 'px ' + d.grabDY + 'px',
+    transform: 'translate3d(' + (d.startX - d.grabDX) + 'px, ' +
+      (d.startY - d.grabDY) + 'px, 0) scale(' + LIFT + ')'
+  });
+  document.body.appendChild(g);
+  return g;
+}
+
+// glide the released tab from wherever the pointer left it to its layout slot
+function settle(node) {
+  const from = node.style.transform || 'translate3d(0, 0, 0) scale(' + LIFT + ')';
+  const a = node.animate(
+    [{ transform: from }, { transform: 'translate3d(0, 0, 0) scale(1)' }],
+    { duration: SLIDE_MS, easing: SLIDE_EASE });
+  a.id = 'tab-settle';
+  // the live animation is the token: a newer drag clears it, so this glide's
+  // late callback can never strip the transform off a drag that started since
+  node._settling = a;
+  const done = () => {
+    if (node._settling !== a) return;
+    node._settling = null;
+    node.classList.remove('dragging');
+    node.style.transform = '';
+    node.style.transformOrigin = '';
+  };
+  a.finished.then(done, done);
+  setTimeout(done, SLIDE_MS + 200);   // cancelled / never-resolves fallback
+}
 
 function endDrag(commit) {
   const d = dragT;
   if (!d) return;
   dragT = null;
-  const strip = $('tabs');
-  strip.classList.remove('dragging');
-  document.body.classList.remove('tab-dragging');
-  d.node.style.transform = '';
-  d.node._dx = 0;
-  d.node.classList.remove('dragging');
   dragEdge = 0;
   if (dragRAF) { cancelAnimationFrame(dragRAF); dragRAF = 0; }
-  if (!d.active) return;                 // never crossed the threshold: a plain click
+  const strip = stripNode(), node = d.node;
+  if (d.ghost) { d.ghost.remove(); d.ghost = null; }
+  strip.classList.remove('dragging');
+  document.body.classList.remove('tab-dragging', 'tab-detach');
+  if (!d.active) {                    // never crossed the threshold: a plain click
+    node.style.transform = '';
+    node.classList.remove('dragging');
+    return;
+  }
+  // only a real page can be torn out; an internal page (newtab, settings) has
+  // no window to live in on its own, so it just settles back into the strip
+  const url = d.tab.url || (d.tab.webview ? d.tab.webview.src : '');
+  if (commit && d.detached && /^https?:/i.test(url)) {
+    // stay hidden: the tab is leaving the strip, so it must not flash back into
+    // its slot while closeTab saves the scroll position before removing it
+    node.classList.remove('dragging');
+    node.style.transform = '';
+    window.darkblood?.detachTab?.(url);
+    closeTab(d.tab.id);
+    return;
+  }
+  node.style.visibility = '';         // back in the strip for the settle glide
   if (commit) {
     // DOM order is the truth now; pinned nodes already sit at the front
     const dom = [...strip.querySelectorAll('.tab')]
@@ -372,74 +489,158 @@ function endDrag(commit) {
       tabs.push(...next);
     }
     scheduleSave();
+    renderTabs();
   } else {
-    // Esc / pointercancel: put the order we started with back
+    // Esc / pointercancel: restore the starting order. Re-inserting moves the
+    // dragged node's layout box, so add the same delta to its translate first —
+    // it then glides home from where the pointer left it instead of teleporting.
+    const vis0 = node.getBoundingClientRect().left;
     const byId = new Map(tabs.map((t) => [t.id, t]));
     const restored = d.order0.map((id) => byId.get(id)).filter(Boolean);
     if (restored.length === tabs.length) {
       tabs.length = 0;
       tabs.push(...restored);
     }
+    renderTabs();
+    node._dx = (node._dx || 0) + (vis0 - node.getBoundingClientRect().left);
+    node.style.transform = 'translate3d(' + node._dx + 'px, ' + (node._dy || 0) + 'px, 0) scale(' + LIFT + ')';
   }
-  renderTabs();
+  settle(node);
 }
 
-// keep the grabbed node under the cursor and slot it between its neighbours
-function dragFollow(x) {
-  const strip = $('tabs'), node = dragT.node;
-  const layoutLeft = node.getBoundingClientRect().left - (node._dx || 0);
-  node._dx = (x - dragT.grabDX) - layoutLeft;
-  node.style.transform = `translateX(${node._dx}px)`;
-
-  // insert before the first unpinned tab whose midpoint the pointer has passed
-  let ref = null;
-  for (const n of strip.children) {
-    if (n === node || n.classList.contains('pinned') || n.classList.contains('closing')) continue;
-    const r = n.getBoundingClientRect();
-    if (x < r.left + r.width / 2) { ref = n; break; }
+// which draggable slot the pointer wants. Each neighbour's midpoint has an 8px
+// dead band, and the walk starts from the tab's current slot, so a pointer
+// parked exactly on a boundary can never flip a tab back and forth.
+function slotForPointer(clientX) {
+  const strip = stripNode(), node = dragT.node;
+  const px = clientX - strip.getBoundingClientRect().left + strip.scrollLeft;
+  const others = [...strip.children].filter((k) => isMovable(k) && k !== node);
+  let slot = dragT.slot;
+  for (let j = 0; j < others.length; j++) {
+    const mid = others[j].offsetLeft + others[j].offsetWidth / 2;
+    if (j < slot) {
+      if (px < mid - DRAG_HYST) { slot = j; break; }   // back across this one
+    } else if (px > mid + DRAG_HYST) {
+      slot = j + 1;                                     // forward past it
+    }
   }
-  if (ref) {
-    if (node.nextElementSibling !== ref) strip.insertBefore(node, ref);
-  } else if (strip.lastElementChild !== node) {
-    strip.appendChild(node);
+  return slot;
+}
+
+function reorderToSlot(slot) {
+  const strip = stripNode(), node = dragT.node;
+  const others = [...strip.children].filter((k) => isMovable(k) && k !== node);
+  const ref = slot < others.length ? others[slot] : null;
+  if (ref === node.nextElementSibling || (!ref && node === strip.lastElementChild)) return;
+  slideNeighbours(() => strip.insertBefore(node, ref));
+}
+
+// FLIP for every tab but the dragged one: measure where each neighbour is
+// *visually* now (in-flight slides included), re-insert, then animate from that
+// point to its new slot. Interrupting a slide mid-air picks up where it was, so
+// crossing back and forth never snaps.
+function slideNeighbours(mutate) {
+  const strip = stripNode(), node = dragT.node;
+  const kids = [...strip.children].filter((k) => isTab(k) && k !== node);
+  const before = new Map();
+  for (const k of kids) before.set(k, k.getBoundingClientRect().left);
+  for (const k of kids) for (const a of k.getAnimations()) if (a.id === 'tab-slide') a.cancel();
+  mutate();
+  for (const k of kids) {
+    const dx = before.get(k) - k.getBoundingClientRect().left;
+    if (Math.abs(dx) <= 0.5) continue;
+    const a = k.animate(
+      [{ transform: 'translateX(' + dx + 'px)' }, { transform: 'none' }],
+      { duration: SLIDE_MS, easing: SLIDE_EASE });
+    a.id = 'tab-slide';
+  }
+}
+
+// keep the grabbed tab glued to the pointer: its visual left is clientX -
+// grabDX in viewport space, with the strip's scroll folded in, so edge-scrolling
+// never drags it sideways. The transform is written in the same task as any
+// layout change, so no frame can show the two disagreeing.
+function dragFollow(clientX, clientY) {
+  const d = dragT;
+  if (!d) return;
+  const strip = stripNode(), node = d.node;
+  const sr = strip.getBoundingClientRect();
+
+  // tear-out cue: pointer well below the strip means "drop = new window"
+  const detached = clientY > sr.bottom + DETACH_PX;
+  if (detached !== d.detached) {
+    d.detached = detached;
+    document.body.classList.toggle('tab-detach', detached);
+    if (detached) dragEdge = 0;
+  }
+  if (!detached) {
+    const slot = slotForPointer(clientX);
+    if (slot !== d.slot) { d.slot = slot; reorderToSlot(slot); }
+  }
+  // measure after a possible reorder, then write transform once — no transition
+  const layoutLeft = sr.left + node.offsetLeft - strip.scrollLeft;
+  node._dx = (clientX - d.grabDX) - layoutLeft;
+  node._dy = clientY - d.startY;
+  node.style.transform = 'translate3d(' + node._dx + 'px, ' + node._dy + 'px, 0) scale(' + LIFT + ')';
+  // the ghost is positioned straight from the pointer, so it can never drift
+  // with a reorder or an edge scroll: its grab point is always under the cursor
+  if (d.ghost) {
+    d.ghost.style.transform = 'translate3d(' + (clientX - d.grabDX) + 'px, ' +
+      (clientY - d.grabDY) + 'px, 0) scale(' + LIFT + ')';
   }
 }
 
 // overflowed strip: scroll while the pointer is parked on an edge, even if the
-// mouse is not moving — tabs keep sliding under it and the drop point follows
+// mouse is not moving. Re-applying the transform from the last pointer position
+// keeps the dragged tab nailed to the cursor while tabs slide underneath it.
 function dragScrollTick() {
   dragRAF = 0;
-  if (!dragT?.active) return;
-  const strip = $('tabs');
-  const max = strip.scrollWidth - strip.clientWidth;
-  const before = strip.scrollLeft;
-  strip.scrollLeft = Math.max(0, Math.min(max, before + dragEdge * 14));
-  if (strip.scrollLeft !== before) dragFollow(dragT.lastX);
-  if (dragEdge) dragRAF = requestAnimationFrame(dragScrollTick);
+  const d = dragT;
+  if (!d?.active || d.detached) return;
+  const strip = stripNode();
+  const max = d.maxScroll;
+  if (max > 0 && dragEdge) {
+    const before = strip.scrollLeft;
+    strip.scrollLeft = Math.max(0, Math.min(max, before + dragEdge * 14));
+    if (strip.scrollLeft !== before) dragFollow(d.x, d.y);
+    dragRAF = requestAnimationFrame(dragScrollTick);
+  }
 }
 
 window.addEventListener('pointermove', (e) => {
   if (!dragT) return;
-  const strip = $('tabs'), node = dragT.node;
-  if (!dragT.active) {
-    if (Math.hypot(e.clientX - dragT.startX, e.clientY - dragT.startY) < DRAG_THRESHOLD) return;
-    if (tabs.length < 2) { dragT = null; return; }
-    dragT.active = true;
-    node._dx = 0;
-    strip.classList.add('dragging');
-    document.body.classList.add('tab-dragging');
-    node.classList.add('dragging');
+  // the button came up without a pointerup reaching us (released outside the
+  // app): drop the tab where it is instead of leaving a ghost glued on
+  if (e.buttons === 0) { endDrag(true); return; }
+  // a reorder re-inserts the node, which drops its capture; take it straight
+  // back so a drag can still leave the strip and reach the page area
+  if (!dragT.node.hasPointerCapture?.(dragT.pointerId)) {
+    try { dragT.node.setPointerCapture(dragT.pointerId); } catch {}
   }
-  dragT.lastX = e.clientX;
-  dragFollow(e.clientX);
-  const sr = strip.getBoundingClientRect();
+  if (!dragT.active) {
+    if (e.pointerId !== dragT.pointerId) return;
+    if (Math.hypot(e.clientX - dragT.startX, e.clientY - dragT.startY) < DRAG_THRESHOLD) return;
+    if (tabs.length < 2) { dragT = null; return; }   // nothing to reorder
+    beginDrag();
+  }
+  dragT.x = e.clientX;
+  dragT.y = e.clientY;
+  dragFollow(e.clientX, e.clientY);
+  const sr = stripNode().getBoundingClientRect();
   const edge = 26;
-  dragEdge = e.clientX < sr.left + edge ? -1 : e.clientX > sr.right - edge ? 1 : 0;
+  dragEdge = dragT.detached ? 0
+    : e.clientX < sr.left + edge ? -1 : e.clientX > sr.right - edge ? 1 : 0;
   if (dragEdge && !dragRAF) dragRAF = requestAnimationFrame(dragScrollTick);
 });
 
-window.addEventListener('pointerup', () => { if (dragT) endDrag(true); });
+window.addEventListener('pointerup', (e) => {
+  if (dragT && (e.pointerId === dragT.pointerId || !dragT.active)) endDrag(true);
+});
 window.addEventListener('pointercancel', () => { if (dragT) endDrag(false); });
+// NOTE: lostpointercapture is deliberately not a cancel — moving a node inside
+// the strip releases capture on every reorder, so it is repaired on the next
+// pointermove instead. A drag whose button came up elsewhere is caught by the
+// buttons === 0 check above.
 
 // tab already left the data model: collapse + fade its node, then drop it
 function retireTab(d) {
@@ -487,10 +688,13 @@ function renderTabs() {
     else el.insertBefore(t.el, ref);
   }
   for (const c of [...el.children]) if (!live.has(c)) retireTab(c);
+  // re-inserting a node releases its pointer capture; without this a drag that
+  // starts on a press which re-ordered the strip dies at the page boundary
+  if (dragT && !dragT.active) { try { dragT.node.setPointerCapture(dragT.pointerId); } catch {} }
   // FLIP: last, invert, play
   if (REDUCED.matches || dragT) return;   // the dragged node owns its own transform
   for (const [t, left] of first) {
-    if (t === dragT?.tab) continue;
+    if (t === dragT?.tab || t.el.classList.contains('dragging') || t.el._settling) continue;
     const dx = left - t.el.getBoundingClientRect().left;
     if (Math.abs(dx) > 0.5) {
       t.el.animate([{ transform: `translateX(${dx}px)` }, { transform: 'none' }],
@@ -1486,6 +1690,13 @@ window.addEventListener('beforeunload', scheduleSave);
 
 (async () => {
   await loadPrefs();
+  // torn-out window: it owns exactly the tab it was created for, never the
+  // saved session (main hands non-primary windows an empty session anyway)
+  if (DETACHED_URL) {
+    createTab(DETACHED_URL);
+    renderBookmarkBar();
+    return;
+  }
   let saved = [];
   if (prefs.startup !== 'fresh') {
     try { saved = (await window.darkblood?.sessionGet?.()) || []; } catch {}

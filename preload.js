@@ -45,6 +45,7 @@ contextBridge.exposeInMainWorld('darkblood', {
   dlCancel: (id) => ipcRenderer.send('dl:cancel', id),
   onDownload: (cb) => ipcRenderer.on('dl:update', (_e, d) => cb(d)),
   ctxShow: (info) => ipcRenderer.send('ctx:show', info),
+  detachTab: (url) => ipcRenderer.invoke('tab:detach', url),
   onCtxAction: (cb) => ipcRenderer.on('ctx-action', (_e, a) => cb(a)),
   zoomGet: (host) => ipcRenderer.invoke('zoom:get', host),
   zoomSet: (host, factor) => ipcRenderer.invoke('zoom:set', host, factor),
