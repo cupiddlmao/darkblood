@@ -1,4 +1,6 @@
-const { app, BrowserWindow, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard, safeStorage, nativeImage, ClipboardItem } = require('electron');
+
+const copyText = (text) => { try { clipboard.writeText(String(text || '')).catch(() => {}); } catch {} };
 
 // UI is served from a privileged scheme: file:// is an opaque origin that
 // cannot even request custom schemes like crx:// (extension icons)
@@ -848,9 +850,62 @@ const wcFromId = (id) => {
   try { return webContents.fromId(Number(id)); } catch { return null; }
 };
 
-// ---------- page context menu (guest webviews only) ----------
+// ---------- context menus ----------
+// Two sources share one popup path: 'tab' (right-click on the strip) and the
+// page menu built from the webview's context-menu params. Menu items never
+// touch the DOM from main — tab actions go back to the renderer's tab APIs.
+function sendCtxAction(a) {
+  win?.webContents.send('ctx-action', a);
+}
+
+// "Copy image" for a page image: fetch it with the page as referer (hotlink
+// protection), then put the decoded bitmap on the clipboard. Chromium's srcURL
+// is the resolved source, so a srcset image gives the candidate it picked.
+async function copyImage(src, pageURL) {
+  try {
+    const res = await session.fromPartition('persist:main').fetch(src, {
+      headers: pageURL ? { referer: pageURL } : {}
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (nativeImage.createFromBuffer(buf).isEmpty()) throw new Error('not an image');
+    const mime = (res.headers.get('content-type') || 'image/png').split(';')[0].trim();
+    // Electron 45 dropped clipboard.writeImage in favour of ClipboardItem
+    const Item = ClipboardItem;
+    await clipboard.write([new Item({ [mime]: new Blob([buf], { type: mime }) })]);
+    hostNotify('Image copied');
+  } catch {
+    hostNotify('Could not copy image');
+  }
+}
+
+function tabMenuTemplate(info = {}) {
+  const id = info.id;
+  const send = (action, extra) => sendCtxAction({ action, id, ...extra });
+  const items = [
+    { label: 'New tab', click: () => send('new-tab') },
+    { label: 'Duplicate tab', click: () => send('duplicate') },
+    { label: 'Reload', click: () => send('reload') },
+    { type: 'separator' },
+    { label: info.muted ? 'Unmute tab' : 'Mute tab', click: () => send('mute') },
+    { label: 'Copy page address', enabled: !!info.url, click: () => copyText(info.url) },
+    { label: 'Bookmark this tab', enabled: !!info.url, click: () => send('bookmark') },
+    { type: 'separator' },
+    { label: info.pinned ? 'Unpin tab' : 'Pin tab', click: () => send('pin') },
+    { type: 'separator' },
+    { label: 'Close tab', accelerator: 'CmdOrCtrl+W', click: () => send('close') }
+  ];
+  if (info.otherCount > 0) items.push({ label: 'Close other tabs', click: () => send('close-others') });
+  if (info.rightCount > 0) items.push({ label: 'Close tabs to the right', click: () => send('close-right') });
+  if (info.canReopen) {
+    items.push({ type: 'separator' });
+    items.push({ label: 'Reopen closed tab', accelerator: 'CmdOrCtrl+Shift+T', click: () => send('reopen') });
+  }
+  return items;
+}
+
 // params come from the webview 'context-menu' event; everything is optional so
-// the same builder works for links, images, selections and editable fields
+// the same builder works for links, images, media, selections and editables
 function contextMenuTemplate(info) {
   const p = info?.params || {};
   const wc = wcFromId(info?.wcId);
@@ -858,13 +913,63 @@ function contextMenuTemplate(info) {
   const link = p.linkURL || '';
   const src = p.srcURL || '';
   const sel = (p.selectionText || '').trim();
-  const eng = SEARCH_ENGINES[settings.searchEngine] || SEARCH_ENGINES.ddg;
-  const openTab = (url) => win?.webContents.send('open-in-new-tab', url);
+  const linkText = (info?.linkText || '').trim();
+  const isLink = /^https?:/i.test(link);
+  const httpSrc = /^https?:/i.test(src);
+  const isMedia = httpSrc && (p.mediaType === 'video' || p.mediaType === 'audio');
+  const isImage = httpSrc && !isMedia;
+  const open = (url, background) => sendCtxAction({ action: 'new-tab-url', url, background: !!background });
   const items = [];
   const sep = () => {
     if (items.length && items[items.length - 1].type !== 'separator') items.push({ type: 'separator' });
   };
 
+  if (isMedia) {
+    items.push(
+      { label: 'Copy media address', click: () => copyText(src) },
+      { label: 'Open media in new tab', click: () => open(src) },
+      { label: 'Save media with AB Download Manager', click: () => abdAdd(src, {}, p.pageURL || '') }
+    );
+    sep();
+  } else if (isImage) {
+    items.push(
+      { label: 'Open image in new tab', click: () => open(src) },
+      { label: 'Copy image', click: () => copyImage(src, p.pageURL || '') },
+      { label: 'Save image as…', click: () => session.fromPartition('persist:main').downloadURL(src) },
+      { label: 'Search this image on Google', click: () => open('https://www.google.com/searchbyimage?image_url=' + encodeURIComponent(src)) },
+      { label: 'Download image with AB Download Manager', click: () => abdAdd(src, {}, p.pageURL || '') }
+    );
+    sep();
+  }
+
+  if (isLink) {
+    items.push(
+      { label: 'Open link in new tab', click: () => open(link) },
+      { label: 'Open link in background tab', click: () => open(link, true) },
+      { label: 'Copy link address', click: () => copyText(link) }
+    );
+    if (linkText) items.push({ label: 'Copy link text', click: () => copyText(linkText) });
+    items.push({ label: 'Save link with AB Download Manager', click: () => abdAdd(link, {}, p.pageURL || '') });
+    sep();
+  }
+
+  if (sel) {
+    const q = sel.length > 32 ? sel.slice(0, 32) + '…' : sel;
+    items.push(
+      { label: 'Search Google for “' + q + '”', click: () => open('https://www.google.com/search?q=' + encodeURIComponent(sel)) },
+      { label: 'Copy', click: () => copyText(sel) }
+    );
+    sep();
+  }
+  if (p.isEditable && wc) {
+    items.push(
+      { label: 'Paste', click: () => wc.paste() },
+      { label: 'Select all', click: () => wc.selectAll() }
+    );
+    sep();
+  }
+
+  // generic page items at the bottom of every menu
   if (wc) {
     items.push(
       { label: 'Back', enabled: wc.navigationHistory.canGoBack(), click: () => wc.navigationHistory.goBack() },
@@ -872,59 +977,18 @@ function contextMenuTemplate(info) {
       { label: 'Reload', click: () => wc.reload() }
     );
   }
-
-  if (link) {
-    sep();
-    items.push(
-      { label: 'Open link in new tab', click: () => openTab(link) },
-      { label: 'Copy link address', click: () => clipboard.writeText(link) }
-    );
-  }
-
-  if ((link && /^https?:/i.test(link)) || (src && /^https?:/i.test(src))) {
-    sep();
-    if (src && /^https?:/i.test(src)) {
-      items.push({ label: 'Save image as…', click: () => session.fromPartition('persist:main').downloadURL(src) });
-    }
-    if (link && /^https?:/i.test(link)) {
-      items.push({ label: 'Download link with AB Download Manager', click: () => abdAdd(link, {}, p.pageURL || '') });
-    }
-  }
-
-  if (sel || p.isEditable) {
-    sep();
-    if (sel) items.push({ label: 'Copy', click: () => clipboard.writeText(sel) });
-    if (p.isEditable && wc) {
-      items.push(
-        { label: 'Paste', click: () => wc.paste() },
-        { label: 'Select all', click: () => wc.selectAll() }
-      );
-    }
-  }
-
-  if (sel) {
-    sep();
-    const q = sel.length > 32 ? sel.slice(0, 32) + '…' : sel;
-    items.push({
-      label: 'Search ' + eng.name + ' for “' + q + '”',
-      click: () => openTab(eng.url.replace('%s', encodeURIComponent(sel)))
-    });
-  }
-
-  if (wc) {
-    sep();
-    items.push({
-      label: 'Inspect element',
-      // free the CDP session first — DevTools can't attach while the passkey
-      // provider holds the webContents debugger (it re-attaches on close)
-      click: () => { detachAuthenticator(wc); setTimeout(() => wc.inspectElement(x, y), 100); }
-    });
-  }
+  sep();
+  items.push({
+    label: 'Inspect element',
+    // free the CDP session first — DevTools can't attach while the passkey
+    // provider holds the webContents debugger (it re-attaches on close)
+    click: () => { if (!wc) return; detachAuthenticator(wc); setTimeout(() => wc.inspectElement(x, y), 100); }
+  });
   return items;
 }
 
 ipcMain.on('ctx:show', (e, info) => {
-  const items = contextMenuTemplate(info);
+  const items = info?.source === 'tab' ? tabMenuTemplate(info) : contextMenuTemplate(info);
   if (!items.length) return;
   const host = BrowserWindow.fromWebContents(e.sender);
   Menu.buildFromTemplate(items).popup({ window: host });

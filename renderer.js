@@ -94,11 +94,29 @@ function attachWebview(tab, url) {
     if (t && Number.isFinite(t.lastScrollY))
       window.darkblood?.bookmarkScroll?.(cur, t.lastScrollY)?.catch?.(() => {});
   });
-  webview.addEventListener('context-menu', (e) => {
+  webview.addEventListener('context-menu', async (e) => {
     const p = e.params || {};
+    // the menu has a "Copy link text" item, but context-menu params carry no
+    // anchor text — read it from the element under the cursor first
+    let linkText = '';
+    if (p.linkURL) {
+      try {
+        // params.x/y arrive in host-window coordinates; elementFromPoint wants
+        // guest CSS pixels, so undo the webview's offset (and zoom, if any)
+        const wr = webview.getBoundingClientRect();
+        const z = (webview.getZoomFactor && webview.getZoomFactor()) || 1;
+        const gx = Math.round(((p.x || 0) - wr.left) / z);
+        const gy = Math.round(((p.y || 0) - wr.top) / z);
+        linkText = await withTimeout(webview.executeJavaScript(
+          '(() => { const el = document.elementFromPoint(' + gx + ', ' + gy + ');' +
+          ' const a = el && el.closest && el.closest("a");' +
+          ' return (a && (a.innerText || a.textContent || "").trim()) || ""; })()', true), 600) || '';
+      } catch {}
+    }
     try {
       window.darkblood?.ctxShow?.({
         wcId: webview.getWebContentsId(),
+        linkText,
         params: {
           x: p.x, y: p.y, linkURL: p.linkURL, srcURL: p.srcURL,
           selectionText: p.selectionText, isEditable: p.isEditable,
@@ -297,7 +315,12 @@ function buildTabEl(t) {
   d.className = 'tab enter';
   d.innerHTML = FAV_SVG + '<span class="title"></span><button class="close">\u2715</button>';
   d.addEventListener('mousedown', (e) => { if (!e.target.closest('.close')) activate(t.id); });
-  d.querySelector('.close').addEventListener('click', () => closeTab(t.id));
+  d.querySelector('.close').addEventListener('click', () => requestClose(t.id));
+  d.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    window.darkblood?.ctxShow?.(tabMenuInfo(t));
+  });
   return d;
 }
 
@@ -415,6 +438,9 @@ window.addEventListener('pointermove', (e) => {
   if (dragEdge && !dragRAF) dragRAF = requestAnimationFrame(dragScrollTick);
 });
 
+window.addEventListener('pointerup', () => { if (dragT) endDrag(true); });
+window.addEventListener('pointercancel', () => { if (dragT) endDrag(false); });
+
 // tab already left the data model: collapse + fade its node, then drop it
 function retireTab(d) {
   if (d.classList.contains('closing')) return;
@@ -438,11 +464,9 @@ function renderTabs() {
     let d = t.el;
     if (!d) d = t.el = buildTabEl(t);
     live.add(d);
-window.addEventListener('pointerup', () => { if (dragT) endDrag(true); });
-window.addEventListener('pointercancel', () => { if (dragT) endDrag(false); });
-
     if (!d.isConnected) el.appendChild(d);
     d.classList.toggle('active', t.id === active);
+    d.classList.toggle('pinned', !!t.pinned);
     const title = d.querySelector('.title');
     if (title.textContent !== t.title) title.textContent = t.title;
     if (d._fav !== (t.favicon || '')) {
@@ -453,6 +477,8 @@ window.addEventListener('pointercancel', () => { if (dragT) endDrag(false); });
       d.querySelector('.favicon').replaceWith(fav);
     }
   }
+  // a live drag owns the DOM order until the drop commits it
+  if (dragT?.active) return;
   // DOM order must follow the data model (nodes are persistent, so appendChild alone never reorders)
   let ref = el.firstElementChild;
   for (const t of tabs) {
@@ -466,7 +492,6 @@ window.addEventListener('pointercancel', () => { if (dragT) endDrag(false); });
   for (const [t, left] of first) {
     if (t === dragT?.tab) continue;
     const dx = left - t.el.getBoundingClientRect().left;
-    d.classList.toggle('pinned', !!t.pinned);
     if (Math.abs(dx) > 0.5) {
       t.el.animate([{ transform: `translateX(${dx}px)` }, { transform: 'none' }],
         { duration: 160, easing: 'cubic-bezier(.2,.8,.2,1)' });
@@ -474,11 +499,95 @@ window.addEventListener('pointercancel', () => { if (dragT) endDrag(false); });
   }
 }
 
+// ---------- tab strip context menu ----------
+const closedTabs = [];   // last 10 user-closed tabs, reopened at their old index
+
+function tabMenuInfo(tab) {
+  const i = tabs.indexOf(tab);
+  let muted = !!tab.muted;
+  try { if (tab.webview) muted = tab.webview.isAudioMuted(); } catch {}
+  return {
+    source: 'tab', id: tab.id, index: i,
+    url: tab.url || (tab.webview ? tab.webview.src : ''),
+    title: tab.title, muted, pinned: !!tab.pinned,
+    otherCount: tabs.length - 1,
+    // closing "to the right" must never take a pinned tab with it
+    rightCount: tabs.slice(i + 1).filter((t) => !t.pinned).length,
+    canReopen: closedTabs.length > 0
+  };
+}
+
+function requestClose(id) {
+  const i = tabs.findIndex((t) => t.id === id);
+  if (i === -1) return;
+  const t = tabs[i];
+  const url = t.url || (t.webview ? t.webview.src : '');
+  if (url && !isInternalUrl(url)) {
+    closedTabs.push({ url, title: t.title, index: i, pinned: !!t.pinned });
+    if (closedTabs.length > 10) closedTabs.shift();
+  }
+  closeTab(id);
+}
+
+function reopenClosed() {
+  const c = closedTabs.pop();
+  if (!c) return;
+  const tab = createTab(c.url, {
+    index: Math.min(c.index, tabs.length), pinned: c.pinned, title: c.title
+  });
+  if (c.title) { tab.title = c.title; renderTabs(); }
+}
+
+function togglePin(tab) {
+  if (!tab) return;
+  tab.pinned = !tab.pinned;
+  const i = tabs.indexOf(tab);
+  tabs.splice(i, 1);
+  tabs.splice(tab.pinned ? tabs.filter((t) => t.pinned).length : tabs.length, 0, tab);
+  renderTabs();
+  scheduleSave();
+}
+
+async function closeMany(list) {
+  for (const t of [...list]) {
+    requestClose(t.id);
+    await new Promise((r) => setTimeout(r, 30));   // let activate/save settle
+  }
+}
+
+window.darkblood?.onCtxAction?.((a) => {
+  const tab = tabs.find((t) => t.id === a.id);
+  switch (a.action) {
+    case 'new-tab': createTab(); break;
+    case 'new-tab-url':
+      if (a.url) createTab(a.url, { background: !!a.background });
+      break;
+    case 'duplicate':
+      if (tab) createTab(tab.url || (tab.webview ? tab.webview.src : NEW_TAB), {
+        index: tabs.indexOf(tab) + 1, title: tab.title
+      });
+      break;
+    case 'reload': tab?.webview?.reload(); break;
+    case 'mute':
+      if (tab) {
+        let muted = !!tab.muted;
+        try { if (tab.webview) muted = tab.webview.isAudioMuted(); } catch {}
+        tab.muted = !muted;
+        try { tab.webview?.setAudioMuted(tab.muted); } catch {}
+      }
+      break;
+    case 'bookmark': if (tab) bookmarkTab(tab); break;
+    case 'pin': togglePin(tab); break;
+    case 'close': requestClose(a.id); break;
+    case 'close-others': closeMany(tabs.filter((t) => t.id !== a.id)); break;
+    case 'close-right': closeMany(tabs.slice(tabs.indexOf(tab) + 1).filter((t) => !t.pinned)); break;
+    case 'reopen': reopenClosed(); break;
+  }
+});
+
 function updateNav() {
   const t = tabs.find((x) => x.id === active);
   if (!t) return;
-  // a live drag owns the DOM order until the drop commits it
-  if (dragT?.active) return;
   if (!t.webview) { $('btn-back').disabled = true; $('btn-forward').disabled = true; return; }
   const nav = t.webview.navigationHistory;
   $('btn-back').disabled = !nav?.canGoBack();
@@ -526,9 +635,16 @@ $('url').addEventListener('keydown', (e) => {
 $('url').addEventListener('focus', () => $('url').select());
 
 window.addEventListener('keydown', (e) => {
+  // Escape abandons a live tab drag and puts the original order back
+  if (e.key === 'Escape' && dragT) {
+    e.preventDefault();
+    e.stopPropagation();
+    endDrag(false);
+    return;
+  }
   const mod = e.ctrlKey;
   if (mod && e.key === 't') { e.preventDefault(); createTab(); }
-  else if (mod && e.key === 'w') { e.preventDefault(); closeTab(active); }
+  else if (mod && e.key === 'w') { e.preventDefault(); requestClose(active); }
   else if (mod && e.key === 'l') { e.preventDefault(); $('url').focus(); }
   else if (mod && e.key === 'r') { e.preventDefault(); tabs.find((x) => x.id === active)?.webview.reload(); }
   else if (mod && e.key === 'd') { e.preventDefault(); toggleBookmark(); }
@@ -635,13 +751,6 @@ const CHROMEISH_HOOK = `(() => {
           description: { get: () => 'Portable Document Format' }, length: { get: () => 1 },
           item: { value: (i) => (i === 0 ? mime : null) }, namedItem: { value: () => mime }
         });
-  // Escape abandons a live tab drag and puts the original order back
-  if (e.key === 'Escape' && dragT) {
-    e.preventDefault();
-    e.stopPropagation();
-    endDrag(false);
-    return;
-  }
         p[0] = mime;
         return p;
       });
@@ -1227,14 +1336,17 @@ async function refreshBookmark() {
   $('btn-star').classList.toggle('marked', marked);
 }
 
-async function toggleBookmark() {
-  const t = tabs.find((x) => x.id === active);
+async function bookmarkTab(t) {
   const url = t && (t.url || t.webview.src);
   if (!url || url.startsWith('file://') || url.startsWith('dbapp://')) return;
   const y = t.webview ? await scrollYOf(t.webview) : 0;
   const marked = await window.darkblood.bookmarkToggle(url, t.title, y);
-  $('btn-star').classList.toggle('marked', marked);
+  if (t.id === active) $('btn-star').classList.toggle('marked', marked);
   renderBookmarkBar();
+}
+
+function toggleBookmark() {
+  return bookmarkTab(tabs.find((x) => x.id === active));
 }
 
 // ---------- bookmarks bar ----------
@@ -1380,9 +1492,13 @@ window.addEventListener('beforeunload', scheduleSave);
     saved = saved.filter((t) => t.url && !isInternalUrl(t.url)).slice(0, 20);
   }
   if (saved.length) {
+    // pinned tabs first, order preserved inside each group
+    saved = [...saved.filter((t) => t.pinned), ...saved.filter((t) => !t.pinned)];
+    let last = null;
     for (const t of saved) {
       last = createTab(t.url, { pinned: !!t.pinned, title: t.title, background: true });
     }
+    if (last) activate(last.id);
     renderTabs();
   } else {
     createTab();
@@ -1491,14 +1607,10 @@ window.darkblood.onDownload((d) => {
 // "+" turns into a tiny inline id field (prompt() is unsupported in Electron)
 $('ext-add').addEventListener('click', () => {
   if ($('ext-id')) return;
-    // pinned tabs first, order preserved inside each group
-    saved = [...saved.filter((t) => t.pinned), ...saved.filter((t) => !t.pinned)];
-    let last = null;
   const inp = document.createElement('input');
   inp.id = 'ext-id'; inp.placeholder = 'Web Store id / URL'; inp.spellcheck = false;
   $('ext-add').before(inp); inp.focus();
   const done = () => inp.remove();
-    if (last) activate(last.id);
   inp.addEventListener('blur', done);
   inp.addEventListener('keydown', async (e) => {
     if (e.key === 'Escape') return done();
