@@ -82,41 +82,6 @@ if (!app.requestSingleInstanceLock()) {
   });
 }
 
-// DB_SELFTEST: temporary verification harness, removed before shipping
-async function runSelfTest() {
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const mode = process.env.DB_SELFTEST;
-  try {
-    if (mode === 'cookies') {
-      const file = '/tmp/db-test-cookies.txt';
-      fs.writeFileSync(file, [
-        '# Netscape HTTP Cookie File',
-        '.example.com\tTRUE\t/\tFALSE\t1960000000\tdb_a\tvalueA',
-        '#HttpOnly_example.com\tTRUE\t/\tTRUE\t1960000000\tdb_b\tvalueB',
-        'garbage line without tabs'
-      ].join('\n'));
-      const res = await win.webContents.executeJavaScript(
-        'window.darkblood.settingsImportCookies(' + JSON.stringify(file) + ')');
-      console.log('[selftest] import =', JSON.stringify(res));
-      const all = await session.fromPartition('persist:main').cookies.get({});
-      const mine = all.filter((c) => c.name.startsWith('db_'));
-      console.log('[selftest] readback =', JSON.stringify(mine.map((c) => ({
-        name: c.name, value: c.value, domain: c.domain, path: c.path,
-        secure: c.secure, httpOnly: c.httpOnly, exp: c.expirationDate
-      }))));
-      for (const c of mine) {
-        await session.fromPartition('persist:main').cookies.remove(
-          (c.secure ? 'https' : 'http') + '://' + c.domain.replace(/^\./, '') + c.path, c.name);
-      }
-      console.log('[selftest] cleaned =', (await session.fromPartition('persist:main').cookies.get({})).filter((c) => c.name.startsWith('db_')).length);
-    }
-  } catch (e) {
-    console.log('[selftest] error =', e && e.stack || e);
-  }
-  console.log('[selftest] done');
-  setTimeout(() => app.quit(), 300);
-}
-
 function createWindow() {
   win = new BrowserWindow({
     width: 1280,
@@ -135,7 +100,6 @@ function createWindow() {
   });
   win.loadURL('dbapp://browser/index.html');
   win.once('ready-to-show', () => win.show());
-  win.once('ready-to-show', () => { if (process.env.DB_SELFTEST) runSelfTest(); });
 
   rendererReady = false;   // fresh renderer: queue handoffs until it asks
   win.on('closed', () => { win = null; rendererReady = false; });
@@ -385,6 +349,150 @@ async function importCookies(file) {
   return out;
 }
 ipcMain.handle('cookies:import', (_e, file) => importCookies(file));
+
+// ---------- passkeys (built-in WebAuthn provider) ----------
+// Chromium's DevTools protocol ships a spec-compliant software authenticator:
+// WebAuthn.enable + addVirtualAuthenticator gives every guest webview a real
+// platform authenticator, so navigator.credentials.create()/get() work in-page
+// (no JS shims, no fake dialog). getCredentials exports the resident
+// credential — private key included — so passkeys survive a restart; we keep
+// them in userData/passkeys.json and re-add them on every attach.
+const PASSKEYS_FILE = () => DATA('passkeys.json');
+const readPasskeys = () => {
+  const list = readJson('passkeys.json', []);
+  return Array.isArray(list)
+    ? list.filter((p) => p && p.id && p.rpId && p.privateKeyPkcs8B64)
+    : [];
+};
+const writePasskeys = (list) => {
+  try { fs.writeFileSync(PASSKEYS_FILE(), JSON.stringify(list, null, 2)); }
+  catch (e) { console.log('[passkey] write:', e.message); }
+};
+const publicPasskey = (p) => ({ id: p.id, rpId: p.rpId, name: p.name, created: p.created });
+
+const authenticators = new Map();   // webContents.id -> { authenticatorId, wc }
+
+// pull whatever the authenticator holds into passkeys.json; returns new entries
+async function harvestPasskeys(state) {
+  const wc = state.wc;
+  if (!wc || wc.isDestroyed() || !wc.debugger.isAttached()) return [];
+  let credentials = [];
+  try {
+    ({ credentials } = await wc.debugger.sendCommand(
+      'WebAuthn.getCredentials', { authenticatorId: state.authenticatorId }));
+  } catch (e) { console.log('[passkey] getCredentials:', e.message); return []; }
+  const stored = readPasskeys();
+  const known = new Set(stored.map((p) => p.id));
+  const fresh = [];
+  for (const c of credentials || []) {
+    if (!c || !c.credentialId || !c.privateKey || !c.rpId || known.has(c.credentialId)) continue;
+    fresh.push({
+      id: c.credentialId,
+      rpId: c.rpId,
+      userHandleB64: c.userHandle || '',
+      privateKeyPkcs8B64: c.privateKey,
+      name: c.userName || c.rpId,
+      created: Date.now()
+    });
+  }
+  if (fresh.length) {
+    writePasskeys(stored.concat(fresh));
+    console.log('[passkey] stored', fresh.length, 'new passkey(s):',
+      fresh.map((p) => p.rpId).join(', '));
+  }
+  return fresh;
+}
+
+// a fresh authenticator has no credentials: replay the ones we saved
+async function restorePasskeys(state) {
+  const list = readPasskeys();
+  let ok = 0;
+  for (const p of list) {
+    try {
+      await state.wc.debugger.sendCommand('WebAuthn.addCredential', {
+        authenticatorId: state.authenticatorId,
+        credential: {
+          credentialId: p.id,
+          // NOTE: the protocol's Credential type spells this isResidentCredential
+          // (not isResidentKey); sending the wrong name is rejected as
+          // "Invalid parameters" for the missing required field
+          isResidentCredential: true,
+          rpId: p.rpId,
+          userHandle: p.userHandleB64 || '',
+          privateKey: p.privateKeyPkcs8B64,
+          signCount: 0
+        }
+      });
+      ok++;
+    } catch (e) {
+      console.log('[passkey] addCredential failed:', p.rpId || p.id, e.message);
+    }
+  }
+  if (list.length) console.log('[passkey] restored', ok + '/' + list.length, 'passkey(s)');
+}
+
+async function attachAuthenticator(wc) {
+  if (authenticators.has(wc.id)) return authenticators.get(wc.id);
+  try {
+    wc.debugger.attach('1.3');
+  } catch (e) {
+    console.log('[passkey] debugger attach:', e.message);
+    return null;
+  }
+  try {
+    await wc.debugger.sendCommand('WebAuthn.enable');
+    const { authenticatorId } = await wc.debugger.sendCommand('WebAuthn.addVirtualAuthenticator', {
+      options: {
+        protocol: 'ctap2',
+        transport: 'internal',
+        hasResidentKey: true,
+        hasUserVerification: true,
+        isUserVerified: true,
+        automaticPresenceSimulation: true
+      }
+    });
+    const state = { authenticatorId, wc };
+    authenticators.set(wc.id, state);
+    console.log('[passkey] attached', wc.id, authenticatorId);
+    await restorePasskeys(state);
+    return state;
+  } catch (e) {
+    console.log('[passkey] virtual authenticator:', e.message);
+    try { wc.debugger.detach(); } catch {}
+    return null;
+  }
+}
+
+// DevTools and webContents.debugger share one CDP session, so the provider
+// steps aside while the page inspector is open and comes back when it closes.
+function detachAuthenticator(wc) {
+  const state = authenticators.get(wc.id);
+  authenticators.delete(wc.id);
+  if (!state) return false;
+  try { wc.debugger.detach(); } catch {}
+  return true;
+}
+
+ipcMain.handle('passkey:list', () => readPasskeys().map(publicPasskey));
+ipcMain.handle('passkey:refresh', async () => {
+  // harvest every live tab's authenticator, not just the active one: the
+  // settings page itself is a webview, so "active tab" is never the login tab
+  for (const state of [...authenticators.values()]) await harvestPasskeys(state);
+  return readPasskeys().map(publicPasskey);
+});
+ipcMain.handle('passkey:delete', async (_e, id) => {
+  const list = readPasskeys();
+  const next = list.filter((p) => p.id !== id);
+  if (next.length !== list.length) writePasskeys(next);
+  for (const state of [...authenticators.values()]) {
+    try {
+      await state.wc.debugger.sendCommand('WebAuthn.removeCredential', {
+        authenticatorId: state.authenticatorId, credentialId: id
+      });
+    } catch (e) { console.log('[passkey] removeCredential:', e.message); }
+  }
+  return next.map(publicPasskey);
+});
 
 // ---------- bookmarks + history ----------
 
@@ -751,7 +859,12 @@ function contextMenuTemplate(info) {
 
   if (wc) {
     sep();
-    items.push({ label: 'Inspect element', click: () => wc.inspectElement(x, y) });
+    items.push({
+      label: 'Inspect element',
+      // free the CDP session first — DevTools can't attach while the passkey
+      // provider holds the webContents debugger (it re-attaches on close)
+      click: () => { detachAuthenticator(wc); setTimeout(() => wc.inspectElement(x, y), 100); }
+    });
   }
   return items;
 }
@@ -767,6 +880,20 @@ ipcMain.on('ctx:show', (e, info) => {
 // zoom from the guest's own input stream
 app.on('web-contents-created', (_e, contents) => {
   if (contents.getType() !== 'webview') return;
+  // every tab gets the built-in passkey provider; the debugger (and with it the
+  // authenticator) dies with the webContents, so nothing needs unwinding here
+  attachAuthenticator(contents);
+  contents.once('destroyed', () => authenticators.delete(contents.id));
+  contents.on('devtools-opened', () => detachAuthenticator(contents));
+  contents.on('devtools-closed', () => attachAuthenticator(contents));
+  // a login/signup page finishing a create() lands here: collect the new passkey
+  contents.on('did-navigate', (_e, url) => {
+    if (!/(accounts\.google\.com|signin|login)/i.test(url || '')) return;
+    setTimeout(() => {
+      const state = authenticators.get(contents.id);
+      if (state) harvestPasskeys(state);
+    }, 4000);
+  });
   contents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown' || !input.control || input.key !== '0') return;
     event.preventDefault();
