@@ -98,6 +98,12 @@
   </div>
   <div id="us-list"></div>
 
+  <div class="field" style="margin-top: 22px">
+    <div class="lbl"><b>ƒk Passkeys</b><small id="pk-count"></small></div>
+    <button id="pk-refresh" class="btn">Refresh</button>
+  </div>
+  <div id="pk-list"></div>
+
   <div class="field">
     <div class="lbl"><b>Import cookies</b><small>Netscape cookies.txt exported from another browser (e.g. Brave)</small></div>
     <div class="inline">
@@ -236,9 +242,54 @@
     try { await api.call('open-scripts'); } catch (e) { say('Failed: ' + e.message); }
   });
 
+  // passkeys created in any tab are harvested by main; Refresh pulls whatever
+  // the live authenticators hold and merges it into the stored list
+  async function renderPasskeys(list) {
+    let items = list;
+    if (!items) {
+      try { items = await api.call('passkey-list'); } catch { return; }
+    }
+    const box = $('pk-list');
+    box.innerHTML = '';
+    $('pk-count').textContent = items.length
+      ? items.length + ' stored — used automatically when a site asks for a passkey'
+      : 'None yet — create one on a site that offers passkeys';
+    for (const p of items) {
+      const row = document.createElement('div');
+      row.className = 'us-row';
+      const name = document.createElement('b');
+      name.textContent = p.name || p.rpId;
+      const meta = document.createElement('small');
+      meta.textContent = p.rpId + (p.created ? ' \u00b7 ' + new Date(p.created).toLocaleDateString() : '');
+      const del = document.createElement('button');
+      del.textContent = '\u2715'; del.title = 'Delete passkey';
+      row.append(name, meta, del);
+      box.append(row);
+      del.addEventListener('click', async () => {
+        try {
+          const next = await api.call('passkey-delete', p.id);
+          say('Deleted passkey for ' + p.rpId);
+          renderPasskeys(next);
+        } catch (e) { say('Delete failed: ' + e.message); }
+      });
+    }
+  }
+
+  $('pk-refresh').addEventListener('click', async () => {
+    $('pk-refresh').disabled = true;
+    try {
+      renderPasskeys(await api.call('passkey-refresh'));
+      say('Checked the authenticator');
+    } catch (e) {
+      say('Refresh failed: ' + e.message);
+    } finally {
+      $('pk-refresh').disabled = false;
+    }
+  });
+
   (async () => {
     api = await relayReady();
-    try { apply(await api.call('get')); renderScripts(); }
+    try { apply(await api.call('get')); renderScripts(); renderPasskeys(); }
     catch (e) { $('msg').textContent = 'Load failed: ' + e.message; }
   })();
 </script>

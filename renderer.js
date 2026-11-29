@@ -827,6 +827,10 @@ async function answerPageRequest(webview, kind, req) {
       if (req.op === 'open-scripts') { createTab(SCRIPTS_URL); return await reply(true, true); }
       // cookies.txt import: the page has no fs, main parses + writes the cookies
       if (req.op === 'import-cookies') return await reply(true, await window.darkblood.settingsImportCookies(req.payload));
+      // passkey management: list / pull from the live authenticator / delete
+      if (req.op === 'passkey-list') return await reply(true, await window.darkblood.passkeyList());
+      if (req.op === 'passkey-refresh') return await reply(true, await window.darkblood.passkeyRefresh());
+      if (req.op === 'passkey-delete') return await reply(true, await window.darkblood.passkeyDelete(req.payload));
     }
     if (kind === 'history') {
       if (req.op === 'list') return await reply(true, await window.darkblood.historyList());
