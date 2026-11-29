@@ -89,11 +89,13 @@
   const $ = (id) => document.getElementById(id);
 
   // The host injects window.dbPage at dom-ready; poll to cover the race.
-  function relayReady() {
-    return new Promise((resolve) => {
+  function relayReady(timeoutMs = 8000) {
+    return new Promise((resolve, reject) => {
       if (window.dbPage) return resolve(window.dbPage);
+      const started = Date.now();
       const t = setInterval(() => {
         if (window.dbPage) { clearInterval(t); resolve(window.dbPage); }
+        else if (Date.now() - started > timeoutMs) { clearInterval(t); reject(new Error('host relay not ready')); }
       }, 50);
     });
   }
@@ -172,17 +174,33 @@
     qT = setTimeout(render, 80);
   });
 
+  // two-step button instead of confirm(): a native modal dialog inside a
+  // webview blocks the whole browser, and a dismissed one looked like a
+  // button that does nothing
+  let clearArmed = false, clearT = null;
+  const disarm = () => {
+    clearArmed = false;
+    clearTimeout(clearT);
+    $('clear-all').textContent = 'Clear all';
+  };
   $('clear-all').addEventListener('click', async () => {
     if (!all.length) return;
-    if (!confirm('Clear all browsing history? This cannot be undone.')) return;
+    if (!clearArmed) {
+      clearArmed = true;
+      $('clear-all').textContent = 'Clear all — sure?';
+      clearT = setTimeout(disarm, 3500);
+      return;
+    }
+    disarm();
     all = (await api.call('clear')) || [];
     render();
   });
 
   (async () => {
-    api = await relayReady();
-    try { all = (await api.call('list')) || []; }
-    catch (e) { $('count').textContent = 'Load failed: ' + e.message; }
+    try {
+      api = await relayReady();
+      all = (await api.call('list')) || [];
+    } catch (e) { $('count').textContent = 'Load failed: ' + e.message; }
     render();
   })();
 </script>

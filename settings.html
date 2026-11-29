@@ -145,11 +145,15 @@
 
   // The host injects window.dbPage at dom-ready; poll to cover the race with
   // this inline script running first.
-  function relayReady() {
-    return new Promise((resolve) => {
+  // the host injects window.dbPage at dom-ready; give up instead of polling
+  // for a relay that is never coming (page opened outside the browser)
+  function relayReady(timeoutMs = 8000) {
+    return new Promise((resolve, reject) => {
       if (window.dbPage) return resolve(window.dbPage);
+      const started = Date.now();
       const t = setInterval(() => {
         if (window.dbPage) { clearInterval(t); resolve(window.dbPage); }
+        else if (Date.now() - started > timeoutMs) { clearInterval(t); reject(new Error('host relay not ready')); }
       }, 50);
     });
   }
@@ -223,7 +227,7 @@
       const meta = document.createElement('small'); meta.textContent = (s.matches || []).length + ' match' + ((s.matches || []).length === 1 ? '' : 'es');
       const on = document.createElement('input'); on.type = 'checkbox'; on.checked = !!s.enabled; on.title = 'Enabled';
       const del = document.createElement('button'); del.textContent = '\u2715'; del.title = 'Delete';
-      row.append(meta, on, del);
+      row.append(name, meta, on, del);
       box.append(row);
       on.addEventListener('change', async () => {
         const next = scripts.map((x) => (x.id === s.id ? { ...x, enabled: on.checked } : x));
@@ -288,9 +292,12 @@
   });
 
   (async () => {
-    api = await relayReady();
-    try { apply(await api.call('get')); renderScripts(); renderPasskeys(); }
-    catch (e) { $('msg').textContent = 'Load failed: ' + e.message; }
+    try {
+      api = await relayReady();
+      apply(await api.call('get'));
+      renderScripts();
+      renderPasskeys();
+    } catch (e) { $('msg').textContent = 'Load failed: ' + e.message; }
   })();
 </script>
 </body>

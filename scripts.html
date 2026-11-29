@@ -100,11 +100,13 @@
 
   // The host injects window.dbScripts at dom-ready; a poll covers the race with
   // our own inline script running first.
-  function relayReady() {
-    return new Promise((resolve) => {
+  function relayReady(timeoutMs = 8000) {
+    return new Promise((resolve, reject) => {
       if (window.dbScripts) return resolve(window.dbScripts);
+      const started = Date.now();
       const t = setInterval(() => {
         if (window.dbScripts) { clearInterval(t); resolve(window.dbScripts); }
+        else if (Date.now() - started > timeoutMs) { clearInterval(t); reject(new Error('host relay not ready')); }
       }, 50);
       window.addEventListener('db-us-ready', () => {
         if (window.dbScripts) { clearInterval(t); resolve(window.dbScripts); }
@@ -146,14 +148,12 @@
   }
 
   async function persist() {
-    const api = await relayReady();
-    try { await api.save(scripts); }
+    try { await (await relayReady()).save(scripts); }
     catch (e) { $('msg').textContent = 'Save failed: ' + e.message; }
   }
 
   async function load() {
-    const api = await relayReady();
-    try { scripts = (await api.list()) || []; }
+    try { scripts = (await (await relayReady()).list()) || []; }
     catch (e) { scripts = []; $('msg').textContent = 'Load failed: ' + e.message; }
     render();
   }
