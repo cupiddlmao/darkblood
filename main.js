@@ -9,6 +9,9 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 const { ElectronChromeExtensions } = require('electron-chrome-extensions');
+// identity hooks are shared with the renderer so tabs and popups present the
+// exact same page surface (see hooks.js)
+const { UA_HOOK, CHROMEISH_HOOK, PASSKEY_HOOK } = require('./hooks.js');
 // electron-chrome-extensions touches guest webContents that may already be
 // destroyed (ExtensionStore.removeTab race): swallow only that, log the rest
 process.on('uncaughtException', (err) => {
@@ -27,11 +30,24 @@ const { ElectronBlocker } = require('@ghostery/adblocker-electron');
 // Chromium's GPU process renders a black window. Default (XWayland) works.
 // background tabs shouldn't get throttled into uselessness
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
+// Google Identity Services (Pinterest's "Continue with Google", many others)
+// uses FedCM whenever Chromium advertises it. Electron ships the API but no
+// FedCM account-chooser UI, so the click dies with a NetworkError and no window
+// ever opens. Without FedCM, GSI falls back to the classic OAuth popup, which
+// this browser can present as a real window.
+const disabledFeatures = new Set(
+  app.commandLine.getSwitchValue('disable-features').split(',').map((s) => s.trim()).filter(Boolean)
+);
+disabledFeatures.add('FedCm');
+app.commandLine.appendSwitch('disable-features', [...disabledFeatures].join(','));
 
 let win;                       // the primary window: owns session.json
 // windows opened by dragging a tab out. The Set is also the strong reference
 // that keeps their BrowserWindow JS objects from being collected.
 const detachedWins = new Set();
+// window.open() child windows. Kept referenced and recognizable so they never
+// get mistaken for a shell (no tab strip) and are closed with their opener.
+const popupWins = new Set();
 
 // one process, many windows — Chrome's model: profile files must not be
 // opened by two separate processes, so a second launch opens a new window
@@ -124,6 +140,123 @@ function createWindow(opts = {}) {
     return { action: 'deny' };
   });
   return w;
+}
+
+// ---------- popups opened by page content ----------
+// A <webview> without allowpopups blocks window.open() before any JS handler
+// sees it, so OAuth ("Continue with Google"), passkey and payment popups used
+// to return null and do nothing. main.js now decides every request: a window
+// with features becomes a real child BrowserWindow — native opener,
+// window.close() and postMessage all keep working, which is what the OAuth
+// handshake needs — while a plain new-window request still becomes a tab in
+// the shell that hosts the page.
+
+function popupFeatures(features) {
+  const out = {};
+  for (const part of String(features || '').split(',')) {
+    const eq = part.indexOf('=');
+    const key = (eq < 0 ? part : part.slice(0, eq)).trim().toLowerCase();
+    if (key) out[key] = eq < 0 ? true : part.slice(eq + 1).trim();
+  }
+  return out;
+}
+
+const featurePx = (value, fallback, min, max) => {
+  const n = parseInt(value, 10);
+  return Number.isFinite(n) ? Math.max(min, Math.min(n, max)) : fallback;
+};
+
+function wantsPopup(details) {
+  // Chromium makes a popup only when window features are present. target=_blank
+  // and middle-click carry none and belong in the tab strip. about:blank is the
+  // script scratchpad case (window.open then document.write) and needs the
+  // opener proxy a tab cannot provide.
+  if (String(details?.features || '').trim()) return true;
+  return /^about:blank(?:[?#]|$)/i.test(String(details?.url || ''));
+}
+
+// the shell window that owns a page: its host webContents for a guest, itself
+// for a shell page, and the primary window for windows without a tab strip
+function shellFor(contents) {
+  if (!contents || contents.isDestroyed()) return win;
+  const host = contents.hostWebContents;
+  if (host) {
+    const hostWin = BrowserWindow.fromWebContents(host);
+    if (hostWin && !hostWin.isDestroyed()) return hostWin;
+  }
+  const own = BrowserWindow.fromWebContents(contents);
+  if (own && !own.isDestroyed() && !popupWins.has(own)) return own;
+  return win;
+}
+
+function popupWindowOptions(details, opener) {
+  const f = popupFeatures(details?.features);
+  const width = featurePx(f.width, 800, 240, 2400);
+  const height = featurePx(f.height, 600, 200, 2000);
+  const opts = {
+    width,
+    height,
+    minWidth: 240,
+    minHeight: 200,
+    // native close button: a site that never calls window.close() (failed or
+    // abandoned sign-in) must not strand the user with no way out
+    frame: true,
+    autoHideMenuBar: true,
+    backgroundColor: '#171321',
+    webPreferences: { partition: 'persist:main' }   // same session: cookies shared
+  };
+  const left = parseInt(f.left, 10);
+  const top = parseInt(f.top, 10);
+  if (Number.isFinite(left)) opts.x = left;
+  if (Number.isFinite(top)) opts.y = top;
+  if (!('x' in opts) && !('y' in opts)) {
+    const shell = shellFor(opener);
+    if (shell && !shell.isDestroyed()) {
+      const b = shell.getBounds();
+      opts.x = Math.round(b.x + (b.width - width) / 2);
+      opts.y = Math.round(b.y + (b.height - height) / 2);
+    }
+  }
+  const resizable = String(f.resizable ?? '').toLowerCase();
+  if (resizable === 'no' || resizable === '0') opts.resizable = false;
+  return opts;
+}
+
+function routeWindowOpen(opener, details) {
+  if (wantsPopup(details)) {
+    return { action: 'allow', overrideBrowserWindowOptions: popupWindowOptions(details, opener) };
+  }
+  const shell = shellFor(opener);
+  if (shell && !shell.isDestroyed()) {
+    shell.webContents.send('open-in-new-tab', details?.url || 'about:blank');
+  }
+  return { action: 'deny' };
+}
+
+function injectIdentity(contents) {
+  if (!contents || contents.isDestroyed()) return;
+  contents.executeJavaScript(CHROMEISH_HOOK + UA_HOOK, true).catch(() => {});
+  try {
+    contents.executeJavaScript(PASSKEY_HOOK(JSON.stringify(passkeyMap())), false).catch(() => {});
+  } catch {}
+}
+
+// a child window Electron created for an allowed window.open()
+function adoptPopup(child, opener) {
+  popupWins.add(child);
+  child.setMenuBarVisibility(false);
+  // popups never had a tab's worth of wiring: same authenticator, hooks and
+  // new-window routing as a guest, but no tab strip and no session entry
+  wireGuest(child.webContents, { injectIdentity: true });
+  // destroy, not close(): a page with a beforeunload handler (any half-filled
+  // sign-in form) can veto close(), and a popup must never outlive its opener
+  const closeWithOpener = () => { if (!child.isDestroyed()) child.destroy(); };
+  if (opener && !opener.isDestroyed()) opener.once('destroyed', closeWithOpener);
+  child.once('closed', () => {
+    popupWins.delete(child);
+    if (opener && !opener.isDestroyed()) opener.removeListener('destroyed', closeWithOpener);
+  });
+  console.log('[popup]', child.getSize().join('x'));
 }
 
 // drag a tab below the strip: it becomes its own window of the same session
@@ -563,7 +696,7 @@ ipcMain.handle('passkey:list', () => readPasskeys().map(publicPasskey));
 // get() work (Electron's WebAuthn delegate refuses an empty allowCredentials)
 const toB64u = (b64) => String(b64 || '')
   .split('+').join('-').split('/').join('_').replace(/=+$/, '');
-ipcMain.handle('passkey:map', () => {
+const passkeyMap = () => {
   const map = {};
   for (const p of readPasskeys()) {
     (map[p.rpId] = map[p.rpId] || []).push({
@@ -572,7 +705,8 @@ ipcMain.handle('passkey:map', () => {
     });
   }
   return map;
-});
+};
+ipcMain.handle('passkey:map', passkeyMap);
 ipcMain.handle('passkey:refresh', async () => {
   // harvest every live tab's authenticator, not just the active one: the
   // settings page itself is a webview, so "active tab" is never the login tab
@@ -1034,16 +1168,20 @@ ipcMain.on('ctx:show', (e, info) => {
   Menu.buildFromTemplate(items).popup({ window: host });
 });
 
-// Ctrl+0 inside a guest page can't reach the host keydown handler, so reset
-// zoom from the guest's own input stream
-app.on('web-contents-created', (_e, contents) => {
-  if (contents.getType() !== 'webview') return;
-  // every tab gets the built-in passkey provider; the debugger (and with it the
-  // authenticator) dies with the webContents, so nothing needs unwinding here
+// every tab gets the built-in passkey provider; popups get this same wiring
+// when they are adopted. The debugger (and with it the authenticator) dies with
+// the webContents, so nothing needs unwinding here.
+function wireGuest(contents, opts = {}) {
   attachAuthenticator(contents);
   contents.once('destroyed', () => authenticators.delete(contents.id));
   contents.on('devtools-opened', () => detachAuthenticator(contents));
   contents.on('devtools-closed', () => attachAuthenticator(contents));
+  // no allowpopups route existed before: every open request now reaches main,
+  // which either allows a real popup or turns it into a tab
+  contents.setWindowOpenHandler((details) => routeWindowOpen(contents, details));
+  contents.on('did-create-window', (child) => adoptPopup(child, contents));
+  // popup contents are not webviews, so the renderer never injects into them
+  if (opts.injectIdentity) contents.on('dom-ready', () => injectIdentity(contents));
   // the passkey hook announces every resolved get()/create() on the page
   contents.on('console-message', (e) => {
     const msg = e && e.message ? String(e.message) : '';
@@ -1089,6 +1227,13 @@ app.on('web-contents-created', (_e, contents) => {
     }
     win?.webContents.send('zoom-reset', contents.getURL());
   });
+}
+
+// Ctrl+0 inside a guest page can't reach the host keydown handler, so reset
+// zoom from the guest's own input stream
+app.on('web-contents-created', (_e, contents) => {
+  if (contents.getType() !== 'webview') return;
+  wireGuest(contents);
 });
 
 app.whenReady().then(() => {
