@@ -1154,8 +1154,45 @@ function sendCtxAction(a, host) {
 // fallback for images the guest cannot locate (shadow DOM, cross-frame).
 
 // Runs in the guest: find the <img> the menu's srcURL came from (currentSrc is
-// the srcset candidate Chromium picked) and a point still over the image, so
-// copyImageAt targets the image and not a hover overlay.
+// the srcset candidate Chromium picked) and export it as PNG bytes. The page
+// already decoded the bitmap, so webp/avif/gif/svg all work, at natural size.
+// A no-cors <img> taints the canvas even when the CDN sends CORS headers, so
+// on a throw re-fetch it from this page with CORS; images that send no CORS
+// headers at all fall through to the copy-at-point fallback.
+const guestImagePng = async function (src) {
+  const abs = (u) => { try { return new URL(u, location.href).href; } catch { return String(u || ''); } };
+  const want = abs(src);
+  const imgs = [...document.images];
+  let el = imgs.find((i) => abs(i.currentSrc) === want || abs(i.src) === want);
+  if (!el) el = imgs.find((i) => abs(i.currentSrc).split('#')[0] === want.split('#')[0]);
+  if (!el) return null;
+  const nw = el.naturalWidth || 0, nh = el.naturalHeight || 0;
+  // guard against RAM-eating canvas allocations; the fallbacks still apply
+  if (!nw || !nh || nw * nh > 25e6) return null;
+  const toPng = (img, w, h) => {
+    const cv = document.createElement('canvas');
+    cv.width = w;
+    cv.height = h;
+    const ctx = cv.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0);
+    const b64 = cv.toDataURL('image/png').split(',')[1];
+    return b64 ? { b64, nw: w, nh: h } : null;
+  };
+  // fast path: the image is same-origin or was fetched CORS-clean by the page
+  try { return toPng(el, nw, nh); } catch { /* canvas is tainted */ }
+  // the <img> loaded no-cors, which taints the canvas even when the server
+  // sends CORS headers. Re-fetch CORS-clean from the page, then draw that.
+  try {
+    const res = await fetch(el.currentSrc || el.src, { mode: 'cors' });
+    if (!res.ok) return null;
+    const bmp = await createImageBitmap(await res.blob());
+    if (!bmp.width || !bmp.height || bmp.width * bmp.height > 25e6) return null;
+    return toPng(bmp, bmp.width, bmp.height);
+  } catch { return null; }
+};
+
+// copy-at-point needs a point still over the image (not a hover overlay)
 const guestImageAt = function (src) {
   const abs = (u) => { try { return new URL(u, location.href).href; } catch { return String(u || ''); } };
   const want = abs(src);
@@ -1195,12 +1232,30 @@ async function clipboardBitmap() {
 async function copyImage(src, pageURL, wc) {
   try {
     if (wc && !wc.isDestroyed()) {
+      // 1) export the bitmap the guest already decoded
+      const png = await wc.executeJavaScript(
+        '(' + guestImagePng.toString() + ')(' + JSON.stringify(src) + ')', true
+      ).catch(() => null);
+      if (png && png.b64) {
+        const bytes = Buffer.from(png.b64, 'base64');
+        if (bytes.length > 8) {
+          const Item = ClipboardItem;
+          await clipboard.write([new Item({ 'image/png': new Blob([bytes], { type: 'image/png' }) })]);
+          const cur = await clipboardBitmap();
+          if (cur && cur.width === png.nw && cur.height === png.nh) {
+            hostNotify('Image copied');
+            return;
+          }
+        }
+      }
+
+      // 2) Chromium's copy-at-point, for canvases the page tainted
       const pt = await wc.executeJavaScript(
         '(' + guestImageAt.toString() + ')(' + JSON.stringify(src) + ')', true
       ).catch(() => null);
       if (pt && Number.isFinite(pt.x)) {
         const before = await clipboardBitmap();
-        wc.copyImageAt(Math.round(pt.x), Math.round(pt.y));
+        try { wc.copyImageAt(Math.round(pt.x), Math.round(pt.y)); } catch {}
         // the write is posted asynchronously; poll until the new bitmap lands
         for (let i = 0; i < 10; i++) {
           await new Promise((r) => setTimeout(r, 120));
