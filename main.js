@@ -1023,6 +1023,54 @@ const wcFromId = (id) => {
   try { return webContents.fromId(Number(id)); } catch { return null; }
 };
 
+// ---------- toolbar Back / Forward ----------
+// The <webview> element has no navigationHistory property (measured in 45.5.0:
+// only the deprecated canGoBack()/goBack() wrappers exist), so the host page
+// cannot read or drive the guest's real NavigationHistory. It asks main, which
+// owns that object, and main pushes the truth back on every navigation.
+const navGuest = (wcId) => {
+  const wc = wcFromId(wcId);
+  return wc && !wc.isDestroyed() && wc.getType() === 'webview' ? wc : null;
+};
+
+function pushNavState(contents) {
+  if (!contents || contents.isDestroyed()) return;
+  const host = contents.hostWebContents;   // the window embedding this guest
+  if (!host || host.isDestroyed()) return;
+  try {
+    host.send('nav-state', {
+      wcId: contents.id,
+      canGoBack: contents.navigationHistory.canGoBack(),
+      canGoForward: contents.navigationHistory.canGoForward()
+    });
+  } catch {}
+}
+
+ipcMain.handle('nav:state', (_e, wcId) => {
+  const wc = navGuest(wcId);
+  if (!wc) return { canGoBack: false, canGoForward: false };
+  try {
+    return {
+      canGoBack: wc.navigationHistory.canGoBack(),
+      canGoForward: wc.navigationHistory.canGoForward()
+    };
+  } catch {
+    return { canGoBack: false, canGoForward: false };
+  }
+});
+
+ipcMain.on('nav:go', (_e, wcId, dir) => {
+  const wc = navGuest(wcId);
+  if (!wc) return;
+  try {
+    if (dir === 'back') wc.navigationHistory.goBack();
+    else if (dir === 'forward') wc.navigationHistory.goForward();
+  } catch (err) { console.log('[main] nav:', err.message); }
+  // a call that lands on a history edge navigates nowhere and fires no event,
+  // so settle the buttons from the real state either way
+  setTimeout(() => pushNavState(wc), 150);
+});
+
 // ---------- context menus ----------
 // Two sources share one popup path: 'tab' (right-click on the strip) and the
 // page menu built from the webview's context-menu params. Menu items never
@@ -1180,6 +1228,10 @@ function wireGuest(contents, opts = {}) {
   // which either allows a real popup or turns it into a tab
   contents.setWindowOpenHandler((details) => routeWindowOpen(contents, details));
   contents.on('did-create-window', (child) => adoptPopup(child, contents));
+  // every commit and in-page move — including one our own goBack() caused —
+  // refreshes the embedding window's Back/Forward buttons
+  contents.on('did-navigate', () => pushNavState(contents));
+  contents.on('did-navigate-in-page', () => pushNavState(contents));
   // popup contents are not webviews, so the renderer never injects into them
   if (opts.injectIdentity) contents.on('dom-ready', () => injectIdentity(contents));
   // the passkey hook announces every resolved get()/create() on the page

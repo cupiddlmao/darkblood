@@ -49,5 +49,8 @@ contextBridge.exposeInMainWorld('darkblood', {
   onCtxAction: (cb) => ipcRenderer.on('ctx-action', (_e, a) => cb(a)),
   zoomGet: (host) => ipcRenderer.invoke('zoom:get', host),
   zoomSet: (host, factor) => ipcRenderer.invoke('zoom:set', host, factor),
-  onZoomReset: (cb) => ipcRenderer.on('zoom-reset', (_e, url) => cb(url))
+  onZoomReset: (cb) => ipcRenderer.on('zoom-reset', (_e, url) => cb(url)),
+  navState: (wcId) => ipcRenderer.invoke('nav:state', wcId),
+  navGo: (wcId, dir) => ipcRenderer.send('nav:go', wcId, dir),
+  onNavState: (cb) => ipcRenderer.on('nav-state', (_e, s) => cb(s))
 });

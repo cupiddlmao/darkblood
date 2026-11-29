@@ -66,6 +66,9 @@ function attachWebview(tab, url) {
         window.darkblood?.extTabCreated?.(id);
       }
     } catch {}
+    // the guest id only exists now, so this is the first moment Back/Forward
+    // can be read for this tab
+    if (tab.id === active) updateNav();
   });
   webview.addEventListener('page-title-updated', (e) => { tab.title = e.title; renderTabs(); });
   webview.addEventListener('page-favicon-updated', (e) => { tab.favicon = e.favUrl; renderTabs(); });
@@ -817,14 +820,43 @@ window.darkblood?.onCtxAction?.((a) => {
   }
 });
 
+// <webview> has no navigationHistory in Electron 45 — only the deprecated
+// canGoBack()/goBack() wrappers — so the host cannot read the guest's history
+// itself. Main answers with the real NavigationHistory and pushes every change,
+// which is also what re-enables Forward after a Back.
+const navWcId = (t) => {
+  try { return t && t.webview ? t.webview.getWebContentsId() : 0; } catch { return 0; }
+};
+
+function setNavState(canBack, canFwd) {
+  $('btn-back').disabled = !canBack;
+  $('btn-forward').disabled = !canFwd;
+}
+
 function updateNav() {
   const t = tabs.find((x) => x.id === active);
   if (!t) return;
-  if (!t.webview) { $('btn-back').disabled = true; $('btn-forward').disabled = true; return; }
-  const nav = t.webview.navigationHistory;
-  $('btn-back').disabled = !nav?.canGoBack();
-  $('btn-forward').disabled = !nav?.canGoForward();
+  const wcId = navWcId(t);
+  if (!wcId) { setNavState(false, false); return; }
+  window.darkblood?.navState?.(wcId).then((s) => {
+    // async answer: drop it if the active tab or its guest changed meanwhile
+    if (!s || tabs.find((x) => x.id === active) !== t || navWcId(t) !== wcId) return;
+    setNavState(s.canGoBack, s.canGoForward);
+  }).catch(() => {});
 }
+
+function navStep(dir) {
+  const wcId = navWcId(tabs.find((x) => x.id === active));
+  if (wcId) window.darkblood?.navGo?.(wcId, dir);
+}
+
+// main pushes after did-navigate / did-navigate-in-page, including the one our
+// own goBack()/goForward() caused
+window.darkblood?.onNavState?.((s) => {
+  const t = tabs.find((x) => x.id === active);
+  if (!t || !s || navWcId(t) !== s.wcId) return;
+  setNavState(s.canGoBack, s.canGoForward);
+});
 
 /* ---------- navigation ---------- */
 
@@ -848,8 +880,8 @@ $('btn-new-tab').addEventListener('click', () => createTab());
 $('btn-scripts').addEventListener('click', () => createTab(SCRIPTS_URL));
 $('btn-settings').addEventListener('click', () => createTab(SETTINGS_URL));
 $('btn-history')?.addEventListener('click', () => createTab(HISTORY_URL));
-$('btn-back').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.navigationHistory?.goBack());
-$('btn-forward').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.navigationHistory?.goForward());
+$('btn-back').addEventListener('click', () => navStep('back'));
+$('btn-forward').addEventListener('click', () => navStep('forward'));
 $('btn-reload').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.reload());
 $('win-min').addEventListener('click', () => window.darkblood.win('minimize'));
 $('win-max').addEventListener('click', () => window.darkblood.win('maximize'));
@@ -888,8 +920,8 @@ window.addEventListener('keydown', (e) => {
     localStorage.setItem('bmbar-hidden', v);
     renderBookmarkBar();
   }
-  else if (e.altKey && e.key === 'ArrowLeft') tabs.find((x) => x.id === active)?.webview.navigationHistory?.goBack();
-  else if (e.altKey && e.key === 'ArrowRight') tabs.find((x) => x.id === active)?.webview.navigationHistory?.goForward();
+  else if (e.altKey && e.key === 'ArrowLeft') navStep('back');
+  else if (e.altKey && e.key === 'ArrowRight') navStep('forward');
 });
 
 if (window.darkblood?.onNewTab) window.darkblood.onNewTab((url) => createTab(url));
