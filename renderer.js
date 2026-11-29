@@ -96,12 +96,13 @@ function attachWebview(tab, url) {
     } catch {}
   });
   webview.addEventListener('dom-ready', () => {
-    webview.executeJavaScript(UA_HOOK, true).catch(() => {});
+
+
   });
   // the hook can already be installed in an SPA page — refresh it so the
   // new hook code takes effect without a restart
   webview.addEventListener('did-navigate', () => {
-    webview.executeJavaScript(UA_HOOK, true).catch(() => {});
+    webview.executeJavaScript(CHROMEISH_HOOK + UA_HOOK, true).catch(() => {});
   });
   // userscripts ride alongside SponsorBlock — separate listeners, same events
   webview.addEventListener('dom-ready', () => {
@@ -504,12 +505,13 @@ async function loadSponsorBlock(tab) {
 const UA_HOOK = `(() => {
   if (window.__dbUADone || !navigator.userAgentData) return;
   window.__dbUADone = true;
-  const m = navigator.userAgent.match(/Chrome\/(\d+(?:\.\d+)*)/);
+  const m = navigator.userAgent.match(/Chrome\\/(\\d+(?:\\.\\d+)*)/);
   const major = m ? m[1].split('.')[0] : '156';
   const full = m ? m[1] : '156.0.0.0';
   const brands = [{ brand: 'Not:A-Brand', version: '24' }, { brand: 'Chromium', version: major }, { brand: 'Google Chrome', version: major }];
   try {
-    Object.defineProperty(navigator.userAgentData, 'brands', { get: () => brands.map((b) => ({ ...b })), configurable: true });
+    const uadProto = Object.getPrototypeOf(navigator.userAgentData);
+    Object.defineProperty(uadProto, 'brands', { get: () => brands.map((b) => ({ ...b })), configurable: true });
   } catch {}
   try {
     const orig = navigator.userAgentData.getHighEntropyValues.bind(navigator.userAgentData);
@@ -517,6 +519,61 @@ const UA_HOOK = `(() => {
       ...v, brands,
       fullVersionList: brands.map((b) => ({ brand: b.brand, version: b.brand === 'Not:A-Brand' ? b.version : full }))
     }));
+  } catch {}
+})();`;
+
+// Chrome-ish surface: Electron lacks the PDF plugin (navigator.plugins is
+// empty — a classic "browser may not be secure" flag) and may differ on
+// webdriver/window.chrome. Present the same surface a real Chrome would.
+const CHROMEISH_HOOK = `(() => {
+  if (window.__dbChromeish) return;
+  window.__dbChromeish = true;
+  try { if (navigator.webdriver !== false) Object.defineProperty(navigator, 'webdriver', { get: () => false, configurable: true }); } catch {}
+  try {
+    if (!navigator.plugins.length) {
+      const PDF_NAMES = [['PDF Viewer', 'internal-pdf-viewer'], ['Chrome PDF Viewer', 'internal-pdf-viewer'],
+        ['Chromium PDF Viewer', 'internal-pdf-viewer'], ['Microsoft Edge PDF Viewer', 'internal-pdf-viewer'],
+        ['WebKit built-in PDF', 'internal-pdf-viewer']];
+      const mime = Object.create(MimeType.prototype);
+      Object.defineProperties(mime, {
+        type: { get: () => 'application/pdf' }, suffixes: { get: () => 'pdf' },
+        description: { get: () => 'Portable Document Format' }
+      });
+      const plugs = PDF_NAMES.map(([name, file]) => {
+        const p = Object.create(Plugin.prototype);
+        Object.defineProperties(p, {
+          name: { get: () => name }, filename: { get: () => file },
+          description: { get: () => 'Portable Document Format' }, length: { get: () => 1 },
+          item: { value: (i) => (i === 0 ? mime : null) }, namedItem: { value: () => mime }
+        });
+        p[0] = mime;
+        return p;
+      });
+      mime.enabledPlugin = plugs[0];
+      const arr = { length: plugs.length, item: (i) => (i >= 0 && i < plugs.length ? plugs[i] : null),
+        namedItem: (n) => plugs.find((p) => p.name === n) || null };
+      plugs.forEach((p, i) => { arr[i] = p; });
+      arr[Symbol.iterator] = function* () { yield* plugs; };
+      Object.defineProperty(Navigator.prototype, 'plugins', { get: () => arr, configurable: true });
+      const mimes = Object.assign(Object.create(Object.getPrototypeOf(navigator.mimeTypes)), {
+        0: mime, length: 1, item: (i) => (i === 0 ? mime : null), namedItem: (n) => (n === 'application/pdf' ? mime : null)
+      });
+      mimes[Symbol.iterator] = function* () { yield mime; };
+      Object.defineProperty(Navigator.prototype, 'mimeTypes', { get: () => mimes, configurable: true });
+    }
+  } catch {}
+  try {
+    const chromeish = { csi: () => ({ startE: Date.now(), onloadT: Date.now(), pageT: 100, tran: 15 }),
+      loadTimes: () => ({ requestTime: Date.now() / 1000, startLoadTime: Date.now() / 1000, commitLoadTime: Date.now() / 1000,
+        finishDocumentLoadTime: Date.now() / 1000, finishLoadTime: Date.now() / 1000, firstPaintTime: Date.now() / 1000,
+        firstPaintAfterLoadTime: 0, navigationType: 'Other', wasFallbacked: false, wasNavigated: true,
+        wasNavigatedInDocument: false, wasServerDiff: false, wasFetchedViaSpdy: true, wasServiceWorkerBroughtUp: false }),
+      app: { isInstalled: false, InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+        RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+        getDetails: () => null, getIsInstalled: () => false, installState: () => 'not_installed', runningState: () => 'cannot_run' } };
+    let replaced = false;
+    try { Object.defineProperty(window, 'chrome', { get: () => chromeish, configurable: true }); replaced = true; } catch {}
+    if (!replaced) { window.chrome = window.chrome || {}; Object.assign(window.chrome, chromeish); }
   } catch {}
 })();`;
 

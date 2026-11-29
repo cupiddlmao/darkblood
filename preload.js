@@ -38,7 +38,7 @@ contextBridge.exposeInMainWorld('darkblood', {
   extTabCreated: (wcId) => ipcRenderer.send('ext-tab-created', wcId),
   extSelectTab: (wcId) => ipcRenderer.send('ext-select-tab', wcId),
   extRemoveTab: (wcId) => ipcRenderer.send('ext-remove-tab', wcId),
-  dlOpen: (p) => ipcRenderer.send('dl:open', p),
+    dlOpen: (p) => ipcRenderer.send('dl:open', p),
   dlCancel: (id) => ipcRenderer.send('dl:cancel', id),
   onDownload: (cb) => ipcRenderer.on('dl:update', (_e, d) => cb(d)),
   ctxShow: (info) => ipcRenderer.send('ctx:show', info),

@@ -100,6 +100,7 @@ function createWindow() {
   });
   win.loadURL('dbapp://browser/index.html');
   win.once('ready-to-show', () => win.show());
+
   rendererReady = false;   // fresh renderer: queue handoffs until it asks
   win.on('closed', () => { win = null; rendererReady = false; });
 
