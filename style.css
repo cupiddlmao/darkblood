@@ -43,7 +43,9 @@ button:hover { color: var(--fg); }
 .logo { color: var(--red); font-size: 14px; margin-right: 6px; }
 .spacer { flex: 1; }
 
-#tabs { display: flex; gap: 4px; overflow: hidden; max-width: calc(100% - 200px); }
+/* many tabs: the strip scrolls instead of squashing every title to nothing */
+#tabs { display: flex; gap: 4px; overflow-x: auto; overflow-y: hidden; max-width: calc(100% - 200px); scrollbar-width: none; }
+#tabs::-webkit-scrollbar { display: none; }
 
 .tab {
   display: flex;
@@ -89,6 +91,16 @@ button:hover { color: var(--fg); }
 }
 .tab:hover .close { visibility: visible; }
 .tab .close:hover { background: #483f63; color: var(--fg); }
+
+/* drag reorder: the strip kills FLIP/enter transitions on the tabs only while
+   a drag is live, so neighbours slot in instantly instead of fighting the ghost */
+#tabs.dragging .tab { transition: none !important; animation: none !important; }
+.tab.dragging { position: relative; z-index: 3; opacity: .92; }
+body.tab-dragging, body.tab-dragging .tab { cursor: grabbing; }
+
+/* pinned: small fixed slot at the front, icon only, closed from its menu */
+.tab.pinned { min-width: 34px; max-width: 34px; padding: 0; justify-content: center; }
+.tab.pinned .title, .tab.pinned .close { display: none; }
 
 #btn-new-tab {
   width: 26px; height: 26px; border-radius: 7px;

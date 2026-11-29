@@ -20,12 +20,19 @@ window.darkblood?.onExtCreateTab?.((url, handoff) => {
 
 /* ---------- tab lifecycle ---------- */
 
-function createTab(url = NEW_TAB) {
+function createTab(url = NEW_TAB, opts = {}) {
   const id = ++nextId;
-  const tab = { id, webview: null, title: 'New Tab', url: '', created: Date.now() };
-  tabs.push(tab);
+  const tab = { id, webview: null, title: opts.title || 'New Tab', url: '', created: Date.now(), pinned: !!opts.pinned };
+  // pinned tabs always live at the front of the strip; everything else goes
+  // where it was asked for (session restore, duplicate, reopen)
+  const pinnedCount = tabs.filter((t) => t.pinned).length;
+  const at = tab.pinned ? pinnedCount
+    : Number.isInteger(opts.index) ? Math.max(pinnedCount, Math.min(opts.index, tabs.length))
+    : tabs.length;
+  tabs.splice(at, 0, tab);
   tab.webview = attachWebview(tab, url);
-  activate(tab.id);
+  if (opts.background) { renderTabs(); scheduleSave(); }
+  else activate(tab.id);
   return tab;
 }
 
@@ -295,65 +302,117 @@ function buildTabEl(t) {
 }
 
 // ---------- drag to reorder tabs ----------
-// custom mouse drag: the strip is a -webkit-app-region drag zone, where HTML5
-// DnD events die. Reorders the data model live so renderTabs' FLIP glides the
-// neighbours while the grabbed node follows the cursor via its own transform.
-let dragT = null;   // { tab, grabX, startX, moved }
+// Pointer drag. The grabbed node follows the cursor with a transform; the DOM is
+// reordered live by comparing the pointer against each neighbour's midpoint
+// (getBoundingClientRect, so FLIP transforms and a scrolled strip can't skew it),
+// and the data model is only rewritten on drop. Pinned tabs sit at the front and
+// never drag.
+const DRAG_THRESHOLD = 5;
+let dragT = null;   // { tab, node, startX, startY, grabDX, active, order0, lastX }
+let dragEdge = 0;   // -1 left, 1 right: pointer parked on the strip's edge
+let dragRAF = 0;
 
-function dragLayoutLeft(node) {
-  // getBoundingClientRect includes our translate — strip it off
-  return node.getBoundingClientRect().left - (node._dx || 0);
-}
-
-$('tabs').addEventListener('mousedown', (e) => {
+$('tabs').addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || e.target.closest('.close')) return;
   const node = e.target.closest('.tab');
   if (!node) return;
   const tab = tabs.find((x) => x.el === node);
-  if (!tab) return;
-  dragT = { tab, grabX: e.clientX - node.getBoundingClientRect().left, startX: e.clientX, moved: false };
+  if (!tab || tab.pinned) return;
+  dragT = {
+    tab, node, startX: e.clientX, startY: e.clientY,
+    grabDX: e.clientX - node.getBoundingClientRect().left,
+    active: false, order0: tabs.map((t) => t.id)
+  };
+  try { node.setPointerCapture(e.pointerId); } catch {}
 });
 
-window.addEventListener('mousemove', (e) => {
-  if (!dragT) return;
-  const node = dragT.tab.el;
-  if (!dragT.moved) {
-    if (Math.abs(e.clientX - dragT.startX) < 6) return;   // leave clicks alone
-    dragT.moved = true;
-    if (tabs.length < 2) { dragT = null; return; }
-    node.classList.add('dragging');
-    document.body.classList.add('tab-dragging');
-  }
-  // find the rightmost tab whose center we have crossed → that slot + 1
-  // slot = how many OTHER tabs have their centre left of the cursor. Uses layout
-  // (offsetLeft), not rects, so neighbours' mid-flight FLIP transforms can't skew it.
-  const idx = tabs.indexOf(dragT.tab);
-  const base = node.getBoundingClientRect().left - (node._dx || 0) - node.offsetLeft;
-  let insert = 0;
-  for (const t of tabs) {
-    if (t === dragT.tab) continue;
-    if (e.clientX > base + t.el.offsetLeft + t.el.offsetWidth / 2) insert++;
-  }
-  if (insert !== idx) {
-    tabs.splice(idx, 1);
-    tabs.splice(insert, 0, dragT.tab);
-    renderTabs();   // FLIP glides the others; dragged node is skipped there
-  }
-  const dx = e.clientX - dragT.grabX - dragLayoutLeft(node);
-  node._dx = dx;
-  node.style.transform = `translateX(${dx}px)`;
-});
-
-window.addEventListener('mouseup', () => {
-  if (!dragT) return;
-  const node = dragT.tab.el;
-  node.style.transform = '';
-  node._dx = 0;
-  node.classList.remove('dragging');
-  document.body.classList.remove('tab-dragging');
-  const wasMoved = dragT.moved;
+function endDrag(commit) {
+  const d = dragT;
+  if (!d) return;
   dragT = null;
-  if (wasMoved) scheduleSave();
+  const strip = $('tabs');
+  strip.classList.remove('dragging');
+  document.body.classList.remove('tab-dragging');
+  d.node.style.transform = '';
+  d.node._dx = 0;
+  d.node.classList.remove('dragging');
+  dragEdge = 0;
+  if (dragRAF) { cancelAnimationFrame(dragRAF); dragRAF = 0; }
+  if (!d.active) return;                 // never crossed the threshold: a plain click
+  if (commit) {
+    // DOM order is the truth now; pinned nodes already sit at the front
+    const dom = [...strip.querySelectorAll('.tab')]
+      .map((n) => tabs.find((t) => t.el === n)).filter(Boolean);
+    const next = [...tabs.filter((t) => t.pinned), ...dom.filter((t) => !t.pinned)];
+    if (next.length === tabs.length) {
+      tabs.length = 0;
+      tabs.push(...next);
+    }
+    scheduleSave();
+  } else {
+    // Esc / pointercancel: put the order we started with back
+    const byId = new Map(tabs.map((t) => [t.id, t]));
+    const restored = d.order0.map((id) => byId.get(id)).filter(Boolean);
+    if (restored.length === tabs.length) {
+      tabs.length = 0;
+      tabs.push(...restored);
+    }
+  }
+  renderTabs();
+}
+
+// keep the grabbed node under the cursor and slot it between its neighbours
+function dragFollow(x) {
+  const strip = $('tabs'), node = dragT.node;
+  const layoutLeft = node.getBoundingClientRect().left - (node._dx || 0);
+  node._dx = (x - dragT.grabDX) - layoutLeft;
+  node.style.transform = `translateX(${node._dx}px)`;
+
+  // insert before the first unpinned tab whose midpoint the pointer has passed
+  let ref = null;
+  for (const n of strip.children) {
+    if (n === node || n.classList.contains('pinned') || n.classList.contains('closing')) continue;
+    const r = n.getBoundingClientRect();
+    if (x < r.left + r.width / 2) { ref = n; break; }
+  }
+  if (ref) {
+    if (node.nextElementSibling !== ref) strip.insertBefore(node, ref);
+  } else if (strip.lastElementChild !== node) {
+    strip.appendChild(node);
+  }
+}
+
+// overflowed strip: scroll while the pointer is parked on an edge, even if the
+// mouse is not moving — tabs keep sliding under it and the drop point follows
+function dragScrollTick() {
+  dragRAF = 0;
+  if (!dragT?.active) return;
+  const strip = $('tabs');
+  const max = strip.scrollWidth - strip.clientWidth;
+  const before = strip.scrollLeft;
+  strip.scrollLeft = Math.max(0, Math.min(max, before + dragEdge * 14));
+  if (strip.scrollLeft !== before) dragFollow(dragT.lastX);
+  if (dragEdge) dragRAF = requestAnimationFrame(dragScrollTick);
+}
+
+window.addEventListener('pointermove', (e) => {
+  if (!dragT) return;
+  const strip = $('tabs'), node = dragT.node;
+  if (!dragT.active) {
+    if (Math.hypot(e.clientX - dragT.startX, e.clientY - dragT.startY) < DRAG_THRESHOLD) return;
+    if (tabs.length < 2) { dragT = null; return; }
+    dragT.active = true;
+    node._dx = 0;
+    strip.classList.add('dragging');
+    document.body.classList.add('tab-dragging');
+    node.classList.add('dragging');
+  }
+  dragT.lastX = e.clientX;
+  dragFollow(e.clientX);
+  const sr = strip.getBoundingClientRect();
+  const edge = 26;
+  dragEdge = e.clientX < sr.left + edge ? -1 : e.clientX > sr.right - edge ? 1 : 0;
+  if (dragEdge && !dragRAF) dragRAF = requestAnimationFrame(dragScrollTick);
 });
 
 // tab already left the data model: collapse + fade its node, then drop it
@@ -379,6 +438,9 @@ function renderTabs() {
     let d = t.el;
     if (!d) d = t.el = buildTabEl(t);
     live.add(d);
+window.addEventListener('pointerup', () => { if (dragT) endDrag(true); });
+window.addEventListener('pointercancel', () => { if (dragT) endDrag(false); });
+
     if (!d.isConnected) el.appendChild(d);
     d.classList.toggle('active', t.id === active);
     const title = d.querySelector('.title');
@@ -404,6 +466,7 @@ function renderTabs() {
   for (const [t, left] of first) {
     if (t === dragT?.tab) continue;
     const dx = left - t.el.getBoundingClientRect().left;
+    d.classList.toggle('pinned', !!t.pinned);
     if (Math.abs(dx) > 0.5) {
       t.el.animate([{ transform: `translateX(${dx}px)` }, { transform: 'none' }],
         { duration: 160, easing: 'cubic-bezier(.2,.8,.2,1)' });
@@ -414,6 +477,8 @@ function renderTabs() {
 function updateNav() {
   const t = tabs.find((x) => x.id === active);
   if (!t) return;
+  // a live drag owns the DOM order until the drop commits it
+  if (dragT?.active) return;
   if (!t.webview) { $('btn-back').disabled = true; $('btn-forward').disabled = true; return; }
   const nav = t.webview.navigationHistory;
   $('btn-back').disabled = !nav?.canGoBack();
@@ -570,6 +635,13 @@ const CHROMEISH_HOOK = `(() => {
           description: { get: () => 'Portable Document Format' }, length: { get: () => 1 },
           item: { value: (i) => (i === 0 ? mime : null) }, namedItem: { value: () => mime }
         });
+  // Escape abandons a live tab drag and puts the original order back
+  if (e.key === 'Escape' && dragT) {
+    e.preventDefault();
+    e.stopPropagation();
+    endDrag(false);
+    return;
+  }
         p[0] = mime;
         return p;
       });
@@ -1293,7 +1365,7 @@ function scheduleSave() {
   saveT = setTimeout(() => {
     window.darkblood?.sessionSave?.(tabs
       .filter((t) => t.url && !isInternalUrl(t.url))
-      .map((t) => ({ url: t.url, title: t.title })));
+      .map((t) => ({ url: t.url, title: t.title, ...(t.pinned ? { pinned: true } : {}) })));
   }, 300);
 }
 window.addEventListener('beforeunload', scheduleSave);
@@ -1309,8 +1381,7 @@ window.addEventListener('beforeunload', scheduleSave);
   }
   if (saved.length) {
     for (const t of saved) {
-      const tab = createTab(t.url);
-      if (t.title) tab.title = t.title;
+      last = createTab(t.url, { pinned: !!t.pinned, title: t.title, background: true });
     }
     renderTabs();
   } else {
@@ -1420,10 +1491,14 @@ window.darkblood.onDownload((d) => {
 // "+" turns into a tiny inline id field (prompt() is unsupported in Electron)
 $('ext-add').addEventListener('click', () => {
   if ($('ext-id')) return;
+    // pinned tabs first, order preserved inside each group
+    saved = [...saved.filter((t) => t.pinned), ...saved.filter((t) => !t.pinned)];
+    let last = null;
   const inp = document.createElement('input');
   inp.id = 'ext-id'; inp.placeholder = 'Web Store id / URL'; inp.spellcheck = false;
   $('ext-add').before(inp); inp.focus();
   const done = () => inp.remove();
+    if (last) activate(last.id);
   inp.addEventListener('blur', done);
   inp.addEventListener('keydown', async (e) => {
     if (e.key === 'Escape') return done();
