@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard, safeStorage, nativeImage, ClipboardItem } = require('electron');
+const { app, BrowserWindow, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard, safeStorage, nativeImage, ClipboardItem, screen } = require('electron');
 
 const copyText = (text) => { try { clipboard.writeText(String(text || '')).catch(() => {}); } catch {} };
 
@@ -101,10 +101,53 @@ if (!app.requestSingleInstanceLock()) {
 // one shell, many windows. opts.detached opens a window for a tab that was
 // dragged out of a strip: same UI and persist:main partition, but it is not the
 // primary window, so it neither restores nor rewrites the saved session.
+// the last geometry the primary window was closed with. A saved window that
+// no longer fits the current display (unplugged monitor, resolution change)
+// must not open off-screen, so it is clamped onto the display it overlaps.
+function savedWindowBounds() {
+  const b = settings.windowBounds;
+  if (!b || !Number.isFinite(b.width) || !Number.isFinite(b.height)) return null;
+  try {
+    const area = screen.getDisplayMatching({
+      x: Number.isFinite(b.x) ? b.x : 0,
+      y: Number.isFinite(b.y) ? b.y : 0,
+      width: b.width,
+      height: b.height
+    }).workArea;
+    const width = Math.min(Math.max(720, Math.round(b.width)), area.width);
+    const height = Math.min(Math.max(480, Math.round(b.height)), area.height);
+    const x = Math.min(Math.max(Number.isFinite(b.x) ? Math.round(b.x) : area.x, area.x), area.x + area.width - width);
+    const y = Math.min(Math.max(Number.isFinite(b.y) ? Math.round(b.y) : area.y, area.y), area.y + area.height - height);
+    return { x, y, width, height };
+  } catch { return null; }
+}
+
+// persist the primary window's placement (debounced: a drag or a maximize
+// animation fires dozens of resize/move events). While maximized the normal
+// (restored) bounds are what gets stored, so unmaximizing later still lands
+// where the user left it.
+function trackWindowBounds(w) {
+  let timer = 0;
+  const save = () => {
+    // never record the pre-show frame: the window is still at the constructor's
+    // size then, and that value would clobber a saved maximized/geometry state
+    if (w.isDestroyed() || !w.isVisible() || w.isMinimized() || w.isFullScreen()) return;
+    const maximized = w.isMaximized();
+    const b = maximized ? w.getNormalBounds() : w.getBounds();
+    settings = { ...settings, windowBounds: { ...b, maximized } };
+    saveSettings();
+  };
+  const soon = () => { clearTimeout(timer); timer = setTimeout(save, 400); };
+  for (const ev of ['resize', 'move', 'maximize', 'unmaximize']) w.on(ev, soon);
+  w.on('close', () => { clearTimeout(timer); save(); });
+}
+
 function createWindow(opts = {}) {
+  const saved = opts.detached ? null : savedWindowBounds();
   const w = new BrowserWindow({
-    width: 1280,
-    height: 820,
+    width: saved ? saved.width : 1280,
+    height: saved ? saved.height : 820,
+    ...(saved ? { x: saved.x, y: saved.y } : {}),
     minWidth: 720,
     ...(opts.bounds || {}),
     frame: false,               // custom tab strip doubles as the titlebar
@@ -121,11 +164,18 @@ function createWindow(opts = {}) {
   if (!opts.detached) win = w;
   w.loadURL('dbapp://browser/index.html' +
     (opts.url ? '?url=' + encodeURIComponent(opts.url) : ''));
-  w.once('ready-to-show', () => w.show());
+  w.once('ready-to-show', () => {
+    // maximize before the first paint: opening at 1280 and maximizing after
+    // show made every page load lay out twice (and left the guest's masonry
+    // measuring the wrong width)
+    if (saved && settings.windowBounds.maximized) w.maximize();
+    w.show();
+  });
 
   if (!opts.detached) {
     rendererReady = false;   // fresh renderer: queue handoffs until it asks
     w.on('closed', () => { win = null; rendererReady = false; });
+    trackWindowBounds(w);
   }
   w.on('closed', () => detachedWins.delete(w));
 
@@ -413,7 +463,8 @@ const SETTINGS_DEFAULTS = {
   accent: '#eb6f92',         // UI accent color
   downloadsUseAbd: true,     // hand downloads to AB Download Manager
   downloadsPort: 15151,      // AB DM REST port
-  startup: 'resume'          // 'resume' saved session | 'fresh' new tab
+  startup: 'resume',         // 'resume' saved session | 'fresh' new tab
+  windowBounds: null         // last primary-window geometry + maximized flag
 };
 const SEARCH_ENGINES = {
   ddg:       { name: 'DuckDuckGo',   url: 'https://duckduckgo.com/?q=%s' },
