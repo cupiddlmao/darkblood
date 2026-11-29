@@ -962,6 +962,15 @@ app.on('web-contents-created', (_e, contents) => {
     const kind = rest.split(' ')[0];
     const rp = rest.slice(kind.length).trim();
     passkeyToast((kind === 'create' ? 'Passkey created for ' : 'Passkey used for ') + (rp || 'this site'));
+    // the new credential is in this tab's authenticator right now, and pages
+    // that finish in place (Google's "You're all set") never navigate, so the
+    // did-navigate harvest below would never reach it
+    if (kind === 'create') {
+      setTimeout(() => {
+        const state = authenticators.get(contents.id);
+        if (state) harvestPasskeys(state);
+      }, 1500);
+    }
   });
   // a login/signup page finishing a create() lands here: collect the new passkey
   contents.on('did-navigate', (_e, url) => {
