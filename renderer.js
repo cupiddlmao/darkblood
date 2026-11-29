@@ -191,6 +191,31 @@ function attachWebview(tab, url) {
   return webview;
 }
 
+/* ---------- guest viewport resync ---------- */
+
+// A maximize/snap is delivered to the window as a burst of sizes (KWin animates
+// through intermediate geometry), and Electron's <webview> can miss the last
+// one: the guest keeps laying out for an intermediate viewport while its
+// surface is stretched over the element's box. Width-responsive pages then pick
+// the wrong breakpoint — Pinterest's masonry renders fat, blurry columns with
+// the wrong gutters, YouTube's shelves overlap. One fresh bounds push per
+// settled resize repairs it: shrinking the element by a pixel for two frames
+// makes Chromium send the real size again.
+let guestSyncTimer = 0;
+function resyncGuestSizes() {
+  for (const tab of tabs) {
+    const webview = tab.webview;
+    if (!webview || tab.sleeping) continue;
+    const prev = webview.style.height;
+    webview.style.height = 'calc(100% - 1px)';
+    requestAnimationFrame(() => requestAnimationFrame(() => { webview.style.height = prev; }));
+  }
+}
+window.addEventListener('resize', () => {
+  clearTimeout(guestSyncTimer);
+  guestSyncTimer = setTimeout(resyncGuestSizes, 180);
+});
+
 /* ---------- tab sleeping ---------- */
 
 // park background tabs after the configured number of minutes
