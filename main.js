@@ -1,5 +1,13 @@
 const { app, BrowserWindow, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard, safeStorage, nativeImage, ClipboardItem, screen } = require('electron');
 
+// Startup tracing: silent unless DB_TRACE=1. Every line carries the process
+// clock (ms since spawn), so phases can be compared across runs.
+const TRACE_ON = !!process.env.DB_TRACE;
+const trace = (label) => {
+  if (TRACE_ON) console.log('[trace] ' + label + ' ' + (process.uptime() * 1000).toFixed(1));
+};
+trace('boot:electron-required');
+
 const copyText = (text) => { try { clipboard.writeText(String(text || '')).catch(() => {}); } catch {} };
 
 // UI is served from a privileged scheme: file:// is an opaque origin that
@@ -12,6 +20,7 @@ const { ElectronChromeExtensions } = require('electron-chrome-extensions');
 // identity hooks are shared with the renderer so tabs and popups present the
 // exact same page surface (see hooks.js)
 const { UA_HOOK, CHROMEISH_HOOK, PASSKEY_HOOK } = require('./hooks.js');
+trace('boot:requires-done');
 // electron-chrome-extensions touches guest webContents that may already be
 // destroyed (ExtensionStore.removeTab race): swallow only that, log the rest
 process.on('uncaughtException', (err) => {
@@ -179,13 +188,19 @@ function createWindow(opts = {}) {
   if (saved && settings.windowBounds.maximized) {
     q.push('max=1', 'w=' + saved.width);
   }
+  trace('win:constructed');
+  w.webContents.once('dom-ready', () => trace('shell:dom-ready'));
+  w.webContents.once('did-finish-load', () => trace('shell:did-finish-load'));
   w.loadURL('dbapp://browser/index.html' + (q.length ? '?' + q.join('&') : ''));
+  trace('win:loadurl-called');
   w.once('ready-to-show', () => {
+    trace('win:ready-to-show');
     // maximize before the first paint: opening at 1280 and maximizing after
     // show made every page load lay out twice (and left the guest's masonry
     // measuring the wrong width)
     if (saved && settings.windowBounds.maximized) w.maximize();
     w.show();
+    trace('win:shown');
   });
 
   if (!opts.detached) {
@@ -347,7 +362,11 @@ let saveTimer = null;
 const isPrimarySender = (e) => BrowserWindow.fromWebContents(e.sender) === win;
 ipcMain.handle('session:get', (e) => {
   if (!isPrimarySender(e)) return [];
-  try { return JSON.parse(fs.readFileSync(SESSION_FILE(), 'utf8')); } catch { return []; }
+  const t = process.uptime() * 1000;
+  let out = [];
+  try { out = JSON.parse(fs.readFileSync(SESSION_FILE(), 'utf8')); } catch { out = []; }
+  trace('io:session-get ' + (process.uptime() * 1000 - t).toFixed(1) + 'ms tabs=' + (Array.isArray(out) ? out.length : 0));
+  return out;
 });
 ipcMain.on('session:save', (e, tabs) => {
   if (!isPrimarySender(e)) return;
@@ -374,7 +393,7 @@ ipcMain.on('win', (e, action) => {
 });
 
 let blockedCount = 0;
-let blocker = null;
+let blocker = null;                // the engine; null until it is deserialized
 let shieldsOff = new Set();        // hostnames with shields disabled by the user
 const OFF_FILE = () => path.join(app.getPath('userData'), 'shields-off.json');
 
@@ -386,7 +405,80 @@ const shieldsOffFor = (url) => shieldsOff.has(hostOf(url));
 // shields: easylist + easyprivacy, engine cached in userData after first build.
 // Wired by hand instead of enableBlockingInSession() so we can gate EVERYTHING
 // (network + cosmetics) per-hostname: click the shield to toggle a site off.
-async function enableShields() {
+//
+// Startup order matters here. Deserializing the 6 MB engine is ~30 ms of main-
+// thread work, and the old code spent it before the window existed. It now runs
+// once the shell has loaded (and before the first tab can navigate), off the
+// path to the window appearing. Requests that arrive meanwhile are HELD, not
+// dropped: Electron keeps a request pending until its webRequest callback
+// fires, so shields still filter the first page. The hold is capped at
+// SHIELD_HOLD_MS — a first-run build fetches the lists from the network and
+// could take seconds; past the cap requests pass unfiltered, exactly as they
+// did before, when these handlers did not exist yet.
+const SHIELD_HOLD_MS = 1000;
+let shieldHold = [];          // [{kind, details, cb}] while the engine loads
+let shieldHoldTimer = 0;      // null once requests dispatch straight through
+
+function dispatchShield(kind, details, cb) {
+  try {
+    if (!blocker) return cb({});
+    if (kind === 'request') blocker.onBeforeRequest(details, cb);
+    else blocker.onHeadersReceived(details, cb);
+  } catch { cb({}); }
+}
+
+function flushShieldHold() {
+  clearTimeout(shieldHoldTimer);
+  shieldHoldTimer = 0;
+  if (!shieldHold) return;
+  const held = shieldHold;
+  shieldHold = null;            // from here requests dispatch straight through
+  if (TRACE_ON && held.length) trace('shields:held-flushed ' + held.length);
+  for (const h of held) dispatchShield(h.kind, h.details, h.cb);
+}
+
+// synchronous and engine-free: called before the window is created so no tab
+// can ever make a request that this session has no listener for
+function initShields(sess) {
+  try {
+    if (fs.existsSync(OFF_FILE())) {
+      shieldsOff = new Set(JSON.parse(fs.readFileSync(OFF_FILE(), 'utf8')));
+    }
+  } catch {}
+
+  // network filters, gated per-host and scheme — never touch extension,
+  // devtools or internal schemes (the blocker would cancel them)
+  const shiedlable = (u) => /^https?:\/\//.test(u);
+  const gate = (kind) => (details, cb) => {
+    if (!shiedlable(details.url) || shieldsOffFor(details.url)) return cb({});
+    if (blocker) return dispatchShield(kind, details, cb);
+    if (!shieldHold) return cb({});
+    shieldHold.push({ kind, details, cb });
+    if (!shieldHoldTimer) shieldHoldTimer = setTimeout(flushShieldHold, SHIELD_HOLD_MS);
+  };
+  sess.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, gate('request'));
+  sess.webRequest.onHeadersReceived({ urls: ['<all_urls>'] }, gate('headers'));
+
+  // per-site toggle API for the shield button. Registered here, not with the
+  // engine: the shell asks for the state of the first tab immediately.
+  ipcMain.handle('shields:toggle', (_e, url) => {
+    const host = hostOf(url);
+    if (!host) return true;
+    if (shieldsOff.has(host)) shieldsOff.delete(host);
+    else shieldsOff.add(host);
+    fs.writeFileSync(OFF_FILE(), JSON.stringify([...shieldsOff]));
+    console.log('[shields]', host, shieldsOff.has(host) ? 'OFF' : 'ON');
+    return !shieldsOff.has(host);
+  });
+  ipcMain.handle('shields:state', (_e, url) => !shieldsOffFor(url));
+  ipcMain.handle('shields:count', () => blockedCount);
+}
+
+// the engine itself: read/deserialize (or build on first run). Called once the
+// shell page has loaded, never before the window is created.
+async function startShieldEngine() {
+  const tShields = process.uptime() * 1000;
+  trace('shields:start');
   try {
     const ENGINE_FILE = path.join(app.getPath('userData'), 'adblocker-engine.bin');
     // filter lists are a moving target — rebuild if the cache is older than 7 days
@@ -394,7 +486,12 @@ async function enableShields() {
       (Date.now() - fs.statSync(ENGINE_FILE).mtimeMs) > 7 * 24 * 3600 * 1000;
     if (stale) console.log('[shields] cache is stale, rebuilding...');
     if (fs.existsSync(ENGINE_FILE) && !stale) {
-      blocker = await ElectronBlocker.deserialize(fs.readFileSync(ENGINE_FILE));
+      const tRead = process.uptime() * 1000;
+      const raw = fs.readFileSync(ENGINE_FILE);
+      trace('shields:engine-read ' + (process.uptime() * 1000 - tRead).toFixed(1) + 'ms');
+      const tDe = process.uptime() * 1000;
+      blocker = await ElectronBlocker.deserialize(raw);
+      trace('shields:engine-deserialize ' + (process.uptime() * 1000 - tDe).toFixed(1) + 'ms');
       console.log('[shields] engine loaded from cache');
     } else {
       console.log('[shields] building engine from lists (first run)...');
@@ -410,52 +507,30 @@ async function enableShields() {
       fs.writeFileSync(ENGINE_FILE, blocker.serialize());
       console.log('[shields] engine built and cached');
     }
-    if (fs.existsSync(OFF_FILE())) {
-      shieldsOff = new Set(JSON.parse(fs.readFileSync(OFF_FILE(), 'utf8')));
-    }
-
-    const sess = session.fromPartition('persist:main');
-
-    // network filters, gated per-host and scheme — never touch extension,
-    // devtools or internal schemes (the blocker would cancel them)
-    const shiedlable = (u) => /^https?:\/\//.test(u);
-    sess.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, cb) => {
-      if (!shiedlable(details.url) || shieldsOffFor(details.url)) return cb({});
-      blocker.onBeforeRequest(details, cb);
-    });
-    sess.webRequest.onHeadersReceived({ urls: ['<all_urls>'] }, (details, cb) => {
-      if (!shiedlable(details.url) || shieldsOffFor(details.url)) return cb({});
-      blocker.onHeadersReceived(details, cb);
-    });
 
     // NOTE: the library's cosmetic-filter preload (dist/commonjs/preload_path.js)
     // cannot run in a sandboxed webview — it requires node:path, which fails as
     // "module not found" on every page load. Element hiding is done by the
     // in-page kill-list in renderer.js instead, so the preload is not registered.
 
-    blocker.on('request-blocked', () => {
+    blocker.on('request-blocked', (request) => {
       blockedCount++;
+      if (TRACE_ON && blockedCount <= 3) {
+        trace('shields:blocked ' + String(request && request.url ? request.url : request).slice(0, 80));
+      }
       for (const w of BrowserWindow.getAllWindows()) {
         w.webContents.send('shields', blockedCount);
       }
     });
 
-    // per-site toggle API for the shield button
-    ipcMain.handle('shields:toggle', (_e, url) => {
-      const host = hostOf(url);
-      if (!host) return true;
-      if (shieldsOff.has(host)) shieldsOff.delete(host);
-      else shieldsOff.add(host);
-      fs.writeFileSync(OFF_FILE(), JSON.stringify([...shieldsOff]));
-      console.log('[shields]', host, shieldsOff.has(host) ? 'OFF' : 'ON');
-      return !shieldsOff.has(host);
-    });
-    ipcMain.handle('shields:state', (_e, url) => !shieldsOffFor(url));
-    ipcMain.handle('shields:count', () => blockedCount);
-
     console.log('[shields] enabled on persist:main');
+    trace('shields:ready ' + (process.uptime() * 1000 - tShields).toFixed(1) + 'ms');
   } catch (e) {
     console.log('[shields] failed:', e.message);
+  } finally {
+    // held requests go out either way: filtered when the engine is up,
+    // untouched when the build failed (never left hanging)
+    flushShieldHold();
   }
 }
 
@@ -489,7 +564,9 @@ const SEARCH_ENGINES = {
   brave:     { name: 'Brave Search', url: 'https://search.brave.com/search?q=%s' }
 };
 
+const tSettings = process.uptime() * 1000;
 let settings = { ...SETTINGS_DEFAULTS, ...readJson('settings.json', {}) };
+trace('io:settings-read ' + (process.uptime() * 1000 - tSettings).toFixed(1) + 'ms');
 const saveSettings = () => {
   try { fs.writeFileSync(DATA('settings.json'), JSON.stringify(settings, null, 2)); } catch {}
 };
@@ -711,6 +788,7 @@ async function restorePasskeys(state) {
 
 async function attachAuthenticator(wc) {
   if (authenticators.has(wc.id)) return authenticators.get(wc.id);
+  const tAttach = process.uptime() * 1000;
   try {
     wc.debugger.attach('1.3');
   } catch (e) {
@@ -732,6 +810,7 @@ async function attachAuthenticator(wc) {
     const state = { authenticatorId, wc };
     authenticators.set(wc.id, state);
     console.log('[passkey] attached', wc.id, authenticatorId);
+    trace('passkey:attach-core ' + (process.uptime() * 1000 - tAttach).toFixed(1) + 'ms');
     await restorePasskeys(state);
     return state;
   } catch (e) {
@@ -796,8 +875,10 @@ ipcMain.handle('passkey:delete', async (_e, id) => {
 
 // ---------- bookmarks + history ----------
 
+const tStore = process.uptime() * 1000;
 let bookmarks = readJson('bookmarks.json', []);   // [{url, title, ts, scrollY}]
 let history  = readJson('history.json', []);      // [{url, title, ts}], newest last
+trace('io:bookmarks+history-read ' + (process.uptime() * 1000 - tStore).toFixed(1) + 'ms b=' + bookmarks.length + ' h=' + history.length);
 
 const normUrl = (u) => u.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '');
 
@@ -1130,6 +1211,8 @@ const EXT_DIR = () => path.join(app.getPath('userData'), 'extensions');
 const extensions = new Map();   // id -> Extension
 
 async function loadAllExtensions() {
+  const tExt = process.uptime() * 1000;
+  trace('ext:start');
   const dir = EXT_DIR();
   fs.mkdirSync(dir, { recursive: true });
   const sess = session.fromPartition('persist:main');
@@ -1144,6 +1227,7 @@ async function loadAllExtensions() {
       console.log('[ext] failed to load', name + ':', e.message);
     }
   }
+  trace('ext:done ' + (process.uptime() * 1000 - tExt).toFixed(1) + 'ms');
 }
 
 // install from a Chrome Web Store extension id (or any string containing one)
@@ -1659,6 +1743,11 @@ function wireGuest(contents, opts = {}) {
 // zoom from the guest's own input stream
 app.on('web-contents-created', (_e, contents) => {
   if (contents.getType() !== 'webview') return;
+  trace('guest:created');
+  contents.once('did-start-loading', () => trace('guest:did-start-loading'));
+  contents.once('did-start-navigation', () => trace('guest:did-start-navigation'));
+  contents.once('dom-ready', () => trace('guest:dom-ready'));
+  contents.once('did-finish-load', () => trace('guest:did-finish-load'));
   wireGuest(contents);
 });
 
@@ -1676,11 +1765,14 @@ app.whenReady().then(() => {
     .replace(/Electron\/[\d.]+\s*/, '');
   console.log('[ua]', app.userAgentFallback);
 
-  enableShields();
+  trace('ready:begin');
+  // the session must exist (and its webRequest listeners must be registered)
+  // before any tab can navigate; creating it costs a few ms and is not optional
+  const mainSession = session.fromPartition('persist:main');
+  initShields(mainSession);
   loadAllExtensions();
-  migratePasskeyStore();
   wireDownloads(session.defaultSession);
-  wireDownloads(session.fromPartition('persist:main'));
+  wireDownloads(mainSession);
 
   // Google sign-in ("this browser or app may not be secure"): Chromium sends
   // its compiled-in Sec-CH-UA brands — never "Google Chrome" — so Google
@@ -1709,13 +1801,13 @@ app.whenReady().then(() => {
     });
   };
   chromeBrandHeaders(session.defaultSession);
-  chromeBrandHeaders(session.fromPartition('persist:main'));
-
+  chromeBrandHeaders(mainSession);
+  trace('ready:headers');
 
   // full chrome.* API layer: tabs, cookies, runtime, popups, context menus.
   // Registered BEFORE createWindow so no tab registration races the handlers.
   chromeExtensions = new ElectronChromeExtensions({
-    session: session.fromPartition('persist:main'),
+    session: mainSession,
     createTab: (details) => new Promise((resolve) => {
       pendingCreateTab = resolve;
       win?.webContents.send('ext-create-tab', details?.url || '');
@@ -1725,6 +1817,7 @@ app.whenReady().then(() => {
     createWindow: async () => { createWindow(); return win; },
     removeWindow: async (b) => b.close()
   });
+  trace('ready:ece-constructed');
   // lets <browser-action-list> render extension icons in our UI
   ElectronChromeExtensions.handleCRXProtocol(session.defaultSession);
   const serveDbapp = (request) => {
@@ -1748,7 +1841,7 @@ app.whenReady().then(() => {
   protocol.handle('dbapp', serveDbapp);
   // webviews run in persist:main, which keeps its own protocol registry —
   // without this the internal pages (newtab, scripts) never load inside a tab
-  session.fromPartition('persist:main').protocol.handle('dbapp', serveDbapp);
+  mainSession.protocol.handle('dbapp', serveDbapp);
   ipcMain.on('ext-add-tab', (e, wcId) => {
     const wc = wcFromId(wcId);
     const owner = BrowserWindow.fromWebContents(e.sender) || win;
@@ -1771,7 +1864,23 @@ app.whenReady().then(() => {
     try { if (wc && chromeExtensions) chromeExtensions.removeTab(wc, owner); } catch (err) { console.log('[main] removeTab:', err.message); }
   });
 
+  trace('ready:protocols');
   createWindow();
+  trace('ready:window-created');
+  // The adblocker engine is only needed once a page navigates; load it while
+  // the shell is already on screen and the first tab is still being built.
+  // dom-ready is too late for the *window*, early enough for the first page.
+  let shieldsStarted = false;
+  const startShieldsOnce = () => {
+    if (shieldsStarted) return;
+    shieldsStarted = true;
+    startShieldEngine();
+  };
+  if (win && !win.isDestroyed()) win.webContents.once('dom-ready', startShieldsOnce);
+  setTimeout(startShieldsOnce, 700);   // shell failed to load: still get shields up
+  // one-time plaintext -> keyring migration: reads and maybe rewrites the
+  // passkey store, so it waits until the window is up
+  win.once('ready-to-show', () => migratePasskeyStore());
   // cold start with a URL (OS handed one at launch): queued now, pulled by the
   // renderer once its startup tabs exist, so it lands as an extra tab
   if (!coldUrlsSent) {
