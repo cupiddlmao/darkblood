@@ -20,12 +20,6 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { ElectronBlocker } = require('@ghostery/adblocker-electron');
-// package "exports" hides subpaths; resolve by absolute path instead
-// (index.js sits next to preload_path.js in dist/commonjs)
-const PRELOAD_PATH = path.join(
-  path.dirname(require.resolve('@ghostery/adblocker-electron')),
-  'preload_path.js'
-);
 
 // NOTE: do not force ozone-platform=wayland — with the proprietary NVIDIA driver
 // Chromium's GPU process renders a black window. Default (XWayland) works.
@@ -194,15 +188,10 @@ async function enableShields() {
       blocker.onHeadersReceived(details, cb);
     });
 
-    // cosmetic filters (the CSS that can hide site UI) via the library's
-    // preload script, same per-host gate
-    sess.registerPreloadScript({ type: 'frame', filePath: PRELOAD_PATH });
-    ipcMain.handle('@ghostery/adblocker/inject-cosmetic-filters', (event, url, msg) => {
-      if (shieldsOffFor(url)) return { active: false, styles: '' };
-      return blocker.onInjectCosmeticFilters(event, url, msg);
-    });
-    ipcMain.handle('@ghostery/adblocker/is-mutation-observer-enabled', (event) =>
-      blocker.onIsMutationObserverEnabled(event));
+    // NOTE: the library's cosmetic-filter preload (dist/commonjs/preload_path.js)
+    // cannot run in a sandboxed webview — it requires node:path, which fails as
+    // "module not found" on every page load. Element hiding is done by the
+    // in-page kill-list in renderer.js instead, so the preload is not registered.
 
     blocker.on('request-blocked', () => {
       blockedCount++;
@@ -222,6 +211,7 @@ async function enableShields() {
       return !shieldsOff.has(host);
     });
     ipcMain.handle('shields:state', (_e, url) => !shieldsOffFor(url));
+    ipcMain.handle('shields:count', () => blockedCount);
 
     console.log('[shields] enabled on persist:main');
   } catch (e) {
@@ -521,7 +511,7 @@ function detachAuthenticator(wc) {
 }
 
 // the page hook reports each resolved get()/create(); reuse the toast channel
-const passkeyToast = (text) => {
+const hostNotify = (text) => {
   for (const b of BrowserWindow.getAllWindows()) {
     if (!b.isDestroyed()) b.webContents.send('dl:update', { kind: 'toast', text });
   }
@@ -703,10 +693,6 @@ ipcMain.handle('us:for-url', (_e, url) => {
 });
 
 // GM_* values live per script id; a null value deletes the key
-ipcMain.handle('us:gm-get', (_e, key, def, scriptId) => {
-  const bag = readJson('gmstore.json', {})[scriptId] || {};
-  return key in bag ? bag[key] : def;
-});
 ipcMain.on('us:gm-set', (_e, key, val, scriptId) => {
   const all = readJson('gmstore.json', {});
   const bag = all[scriptId] = all[scriptId] || {};
@@ -957,11 +943,17 @@ app.on('web-contents-created', (_e, contents) => {
   // the passkey hook announces every resolved get()/create() on the page
   contents.on('console-message', (e) => {
     const msg = e && e.message ? String(e.message) : '';
+    // guest pages ask for a toast by prefix (SponsorBlock skip notices, ...)
+    if (msg.indexOf('__db-toast') === 0) {
+      const text = msg.slice('__db-toast'.length).trim();
+      if (text) hostNotify(text);
+      return;
+    }
     if (msg.indexOf('__db-passkey-used') !== 0) return;
     const rest = msg.slice('__db-passkey-used'.length).trim();
     const kind = rest.split(' ')[0];
     const rp = rest.slice(kind.length).trim();
-    passkeyToast((kind === 'create' ? 'Passkey created for ' : 'Passkey used for ') + (rp || 'this site'));
+    hostNotify((kind === 'create' ? 'Passkey created for ' : 'Passkey used for ') + (rp || 'this site'));
     // the new credential is in this tab's authenticator right now, and pages
     // that finish in place (Google's "You're all set") never navigate, so the
     // did-navigate harvest below would never reach it
@@ -1068,7 +1060,12 @@ app.whenReady().then(() => {
     try {
       const data = fs.readFileSync(file);
       const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.png': 'image/png' };
-      return new Response(data, { headers: { 'content-type': types[path.extname(file)] || 'application/octet-stream' } });
+      // no-store: these are app files served from disk, and a cached copy means
+      // an updated renderer/style can keep running the previous release's code
+      return new Response(data, { headers: {
+        'content-type': types[path.extname(file)] || 'application/octet-stream',
+        'cache-control': 'no-store'
+      } });
     } catch {
       return new Response('Not found', { status: 404 });
     }
