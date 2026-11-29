@@ -609,7 +609,7 @@ const PASSKEY_HOOK = (mapJson) => `(() => {
     }
     return hits.sort((a, b) => b.length - a.length);
   };
-  const used = (rp) => { try { console.log('__db-passkey-used ' + (rp || location.hostname)); } catch (e) {} };
+  const used = (rp, kind) => { try { console.log('__db-passkey-used ' + (kind || 'get') + ' ' + (rp || location.hostname)); } catch (e) {} };
   const container = navigator.credentials;
   const origGet = container.get.bind(container);
   const origCreate = container.create.bind(container);
@@ -632,7 +632,7 @@ const PASSKEY_HOOK = (mapJson) => `(() => {
       }
     } catch (e) {}
     const p = origGet(opts);
-    return p && typeof p.then === 'function' ? p.then((r) => { used(label); return r; }) : p;
+    return p && typeof p.then === 'function' ? p.then((r) => { used(label, 'get'); return r; }) : p;
   };
   container.create = function (options) {
     let label = location.hostname;
@@ -640,7 +640,7 @@ const PASSKEY_HOOK = (mapJson) => `(() => {
       if (options && options.publicKey && options.publicKey.rp && options.publicKey.rp.id) label = options.publicKey.rp.id;
     } catch (e) {}
     const p = origCreate(options);
-    return p && typeof p.then === 'function' ? p.then((r) => { used('' + label); return r; }) : p;
+    return p && typeof p.then === 'function' ? p.then((r) => { used(label, 'create'); return r; }) : p;
   };
 })();`;
 

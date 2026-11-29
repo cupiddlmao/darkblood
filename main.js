@@ -958,8 +958,10 @@ app.on('web-contents-created', (_e, contents) => {
   contents.on('console-message', (e) => {
     const msg = e && e.message ? String(e.message) : '';
     if (msg.indexOf('__db-passkey-used') !== 0) return;
-    const rp = msg.slice('__db-passkey-used'.length).trim();
-    passkeyToast('Passkey used for ' + (rp || 'this site'));
+    const rest = msg.slice('__db-passkey-used'.length).trim();
+    const kind = rest.split(' ')[0];
+    const rp = rest.slice(kind.length).trim();
+    passkeyToast((kind === 'create' ? 'Passkey created for ' : 'Passkey used for ') + (rp || 'this site'));
   });
   // a login/signup page finishing a create() lands here: collect the new passkey
   contents.on('did-navigate', (_e, url) => {
