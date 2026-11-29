@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard, safeStorage } = require('electron');
 
 // UI is served from a privileged scheme: file:// is an opaque origin that
 // cannot even request custom schemes like crx:// (extension icons)
@@ -357,17 +357,64 @@ ipcMain.handle('cookies:import', (_e, file) => importCookies(file));
 // (no JS shims, no fake dialog). getCredentials exports the resident
 // credential — private key included — so passkeys survive a restart; we keep
 // them in userData/passkeys.json and re-add them on every attach.
+// The store holds private keys, so it is encrypted at rest with the OS keyring
+// (safeStorage: kwallet/gnome-keyring). Encrypted files start with the marker
+// byte 'E' followed by the base64 ciphertext; plaintext JSON starts with '[' so
+// the two are always distinguishable. Without a keyring it stays plaintext.
 const PASSKEYS_FILE = () => DATA('passkeys.json');
+const STORE_MARK = 0x45;               // 'E'
+let storeMode = '';                    // 'encrypted' | 'plain'
+const storeModeOnce = () => {
+  if (!storeMode) {
+    storeMode = safeStorage.isEncryptionAvailable() ? 'encrypted' : 'plain';
+    console.log('[passkey] store:', storeMode);
+  }
+  return storeMode;
+};
+const readStore = () => {
+  let buf;
+  try { buf = fs.readFileSync(PASSKEYS_FILE()); } catch { return []; }
+  let text;
+  if (buf.length && buf[0] === STORE_MARK) {
+    try { text = safeStorage.decryptString(Buffer.from(buf.slice(1).toString('utf8'), 'base64')); }
+    catch (e) { console.log('[passkey] decrypt:', e.message); return []; }
+  } else {
+    text = buf.toString('utf8');
+  }
+  try { return JSON.parse(text); } catch { return []; }
+};
+const writeStore = (list) => {
+  const json = JSON.stringify(list, null, 2);
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      const blob = safeStorage.encryptString(json).toString('base64');
+      fs.writeFileSync(PASSKEYS_FILE(), Buffer.concat([
+        Buffer.from([STORE_MARK]), Buffer.from(blob, 'utf8')
+      ]));
+    } else {
+      fs.writeFileSync(PASSKEYS_FILE(), json);
+    }
+  } catch (e) { console.log('[passkey] write:', e.message); }
+};
 const readPasskeys = () => {
-  const list = readJson('passkeys.json', []);
+  const list = readStore();
   return Array.isArray(list)
     ? list.filter((p) => p && p.id && p.rpId && p.privateKeyPkcs8B64)
     : [];
 };
-const writePasskeys = (list) => {
-  try { fs.writeFileSync(PASSKEYS_FILE(), JSON.stringify(list, null, 2)); }
-  catch (e) { console.log('[passkey] write:', e.message); }
-};
+const writePasskeys = (list) => writeStore(list);
+
+// a plaintext store from an earlier version is upgraded once, in place
+function migratePasskeyStore() {
+  if (storeModeOnce() !== 'encrypted') return;
+  let buf;
+  try { buf = fs.readFileSync(PASSKEYS_FILE()); } catch { return; }
+  if (!buf.length || buf[0] === STORE_MARK) return;
+  const list = (() => { try { return JSON.parse(buf.toString('utf8')); } catch { return null; } })();
+  if (!Array.isArray(list)) return;
+  writeStore(list);
+  console.log('[passkey] migrated plaintext store -> encrypted (' + list.length + ' passkey(s))');
+}
 const publicPasskey = (p) => ({ id: p.id, rpId: p.rpId, name: p.name, created: p.created });
 
 const authenticators = new Map();   // webContents.id -> { authenticatorId, wc }
@@ -939,6 +986,7 @@ app.whenReady().then(() => {
 
   enableShields();
   loadAllExtensions();
+  migratePasskeyStore();
   wireDownloads(session.defaultSession);
   wireDownloads(session.fromPartition('persist:main'));
 
