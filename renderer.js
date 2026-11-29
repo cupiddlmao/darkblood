@@ -656,12 +656,25 @@ async function injectPasskeyHook(webview) {
 const SB_HOOK = `(() => {
   if (window.__sbInstalled) return;
   window.__sbInstalled = true;
-  // youtube feed/masthead ads are cosmetic-only (served like normal content):
-  // hide the known ad containers outright, :has() also unwraps grid slots
-  if (/(^|\\.)youtube([.-])?com?$/.test(location.hostname) || location.hostname === 'youtube.com') {
+  // ads served through the same pipe as the content (the network engine can't
+  // separate them): hide the container outright. Every selector below is a
+  // container that only ever holds an ad-labelled slot — checked against the
+  // live page — so hiding it cannot take real content with it.
+  const KILL = [
+    { host: /(^|\\.)youtube\\.com$/, css: '#masthead-ad,#player-ads,ytd-display-ad-renderer,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-search-pyv-renderer,ytd-banner-promo-renderer,ytd-statement-banner-renderer,ytd-promoted-sparkles-text-search-renderer,ytd-promoted-sparkles-web-renderer,ytd-video-masthead-ad-v3-renderer,ytd-mealbar-promo-renderer,ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer),ytd-rich-item-renderer:has(> ytd-ad-slot-renderer) { display: none !important; }' },
+    // sponsored results ship inside the results list itself, marked [data-text-ad]
+    { host: /(^|\\.)google\\.[a-z.]{2,}$/, css: '#tads,#tadsb,#bottomads,[data-text-ad] { display: none !important; }' },
+    // promoted posts are labelled 'Advertisement:' by reddit itself
+    { host: /(^|\\.)reddit\\.com$/, css: 'shreddit-ad-post,shreddit-sidebar-ad { display: none !important; }' },
+    // an ad slot the engine already emptied still reserves its own height:
+    // collapse only the empty ones, so a slot that does get filled stays put
+    { host: /(^|\\.)theguardian\\.com$/, css: '.ad-slot:empty { display: none !important; }' }
+  ];
+  const kill = KILL.find((k) => k.host.test(location.hostname));
+  if (kill && !document.getElementById('db-ad-style')) {
     const st = document.createElement('style');
     st.id = 'db-ad-style';
-    st.textContent = '#masthead-ad,#player-ads,ytd-display-ad-renderer,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-statement-banner-renderer,ytd-promoted-sparkles-text-search-renderer,ytd-promoted-sparkles-web-renderer,ytd-video-masthead-ad-v3-renderer,ytd-mealbar-promo-renderer,ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer),ytd-rich-item-renderer:has(> ytd-ad-slot-renderer) { display: none !important; }';
+    st.textContent = kill.css;
     document.documentElement.appendChild(st);
   }
   const catLabel = { sponsor: 'sponsor', selfpromo: 'self-promo', interaction: 'subscribe nag',
