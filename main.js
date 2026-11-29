@@ -1146,23 +1146,89 @@ function sendCtxAction(a, host) {
   (host && !host.isDestroyed() ? host : win)?.webContents.send('ctx-action', a);
 }
 
-// "Copy image" for a page image: fetch it with the page as referer (hotlink
-// protection), then put the decoded bitmap on the clipboard. Chromium's srcURL
-// is the resolved source, so a srcset image gives the candidate it picked.
-async function copyImage(src, pageURL) {
+// "Copy image": the guest already holds the decoded bitmap, so the primary path
+// is Chromium's own copy-at-point — what Chrome's menu item does. That sidesteps
+// the session fetch (shields cancel it in the browser process:
+// net::ERR_BLOCKED_BY_CLIENT) and decodes every format the page can draw (webp,
+// avif, gif, svg), always at the image's natural size. The fetch path remains a
+// fallback for images the guest cannot locate (shadow DOM, cross-frame).
+
+// Runs in the guest: find the <img> the menu's srcURL came from (currentSrc is
+// the srcset candidate Chromium picked) and a point still over the image, so
+// copyImageAt targets the image and not a hover overlay.
+const guestImageAt = function (src) {
+  const abs = (u) => { try { return new URL(u, location.href).href; } catch { return String(u || ''); } };
+  const want = abs(src);
+  const imgs = [...document.images];
+  let el = imgs.find((i) => abs(i.currentSrc) === want || abs(i.src) === want);
+  if (!el) el = imgs.find((i) => abs(i.currentSrc).split('#')[0] === want.split('#')[0]);
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width < 2 || r.height < 2) return null;
+  const nw = el.naturalWidth || 0, nh = el.naturalHeight || 0;
+  const pts = [];
+  for (const fx of [0.5, 0.3, 0.7, 0.15, 0.85])
+    for (const fy of [0.5, 0.3, 0.7, 0.15, 0.85])
+      pts.push([Math.round(r.left + r.width * fx), Math.round(r.top + r.height * fy)]);
+  for (const [x, y] of pts) {
+    const hit = document.elementFromPoint(x, y);
+    if (hit === el || (hit && el.contains(hit))) return { x, y, nw, nh };
+  }
+  return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), nw, nh, covered: true };
+};
+
+// what the clipboard really holds — a format the platform advertises but with
+// no decodable bitmap counts as nothing (a write can otherwise no-op silently)
+async function clipboardBitmap() {
   try {
+    const items = await clipboard.read();
+    const it = items.find((i) => i.types.includes('image/png'));
+    if (!it) return null;
+    const buf = Buffer.from(await (await it.getType('image/png')).arrayBuffer());
+    if (!buf.length) return null;
+    const img = nativeImage.createFromBuffer(buf);
+    if (img.isEmpty()) return null;
+    return { bytes: buf.length, ...img.getSize() };
+  } catch { return null; }
+}
+
+async function copyImage(src, pageURL, wc) {
+  try {
+    if (wc && !wc.isDestroyed()) {
+      const pt = await wc.executeJavaScript(
+        '(' + guestImageAt.toString() + ')(' + JSON.stringify(src) + ')', true
+      ).catch(() => null);
+      if (pt && Number.isFinite(pt.x)) {
+        const before = await clipboardBitmap();
+        wc.copyImageAt(Math.round(pt.x), Math.round(pt.y));
+        // the write is posted asynchronously; poll until the new bitmap lands
+        for (let i = 0; i < 10; i++) {
+          await new Promise((r) => setTimeout(r, 120));
+          const cur = await clipboardBitmap();
+          if (!cur) continue;
+          const exact = pt.nw > 0 && pt.nh > 0 && cur.width === pt.nw && cur.height === pt.nh;
+          const changed = !before || cur.bytes !== before.bytes ||
+            cur.width !== before.width || cur.height !== before.height;
+          if (exact || (!pt.nw && changed)) { hostNotify('Image copied'); return; }
+        }
+      }
+    }
+
     const res = await session.fromPartition('persist:main').fetch(src, {
       headers: pageURL ? { referer: pageURL } : {}
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const buf = Buffer.from(await res.arrayBuffer());
-    if (nativeImage.createFromBuffer(buf).isEmpty()) throw new Error('not an image');
-    const mime = (res.headers.get('content-type') || 'image/png').split(';')[0].trim();
-    // Electron 45 dropped clipboard.writeImage in favour of ClipboardItem
+    const img = nativeImage.createFromBuffer(buf);
+    if (img.isEmpty()) throw new Error('unsupported image format');
+    // always write PNG: nativeImage only decodes PNG/JPEG, and the platform
+    // clipboard only stores bitmap images as PNG anyway
     const Item = ClipboardItem;
-    await clipboard.write([new Item({ [mime]: new Blob([buf], { type: mime }) })]);
+    await clipboard.write([new Item({ 'image/png': new Blob([img.toPNG()], { type: 'image/png' }) })]);
+    if (!(await clipboardBitmap())) throw new Error('clipboard rejected the image');
     hostNotify('Image copied');
-  } catch {
+  } catch (err) {
+    console.log('[ctx] copy image:', err && err.message);
     hostNotify('Could not copy image');
   }
 }
@@ -1222,7 +1288,7 @@ function contextMenuTemplate(info, host) {
   } else if (isImage) {
     items.push(
       { label: 'Open image in new tab', click: () => open(src) },
-      { label: 'Copy image', click: () => copyImage(src, p.pageURL || '') },
+      { label: 'Copy image', click: () => copyImage(src, p.pageURL || '', wc) },
       { label: 'Save image as…', click: () => session.fromPartition('persist:main').downloadURL(src) },
       { label: 'Search this image on Google', click: () => open('https://www.google.com/searchbyimage?image_url=' + encodeURIComponent(src)) },
       { label: 'Download image with AB Download Manager', click: () => abdAdd(src, {}, p.pageURL || '') }
@@ -1262,7 +1328,10 @@ function contextMenuTemplate(info, host) {
     items.push(
       { label: 'Back', enabled: wc.navigationHistory.canGoBack(), click: () => wc.navigationHistory.goBack() },
       { label: 'Forward', enabled: wc.navigationHistory.canGoForward(), click: () => wc.navigationHistory.goForward() },
-      { label: 'Reload', click: () => wc.reload() }
+      { label: 'Reload', click: () => wc.reload() },
+      // a right-click on a CSS background image (or any non-image target) has
+      // no image src to copy, but still needs a meaningful copy action
+      { label: 'Copy page address', enabled: !!(p.pageURL || wc.getURL()), click: () => copyText(p.pageURL || wc.getURL()) }
     );
   }
   sep();
