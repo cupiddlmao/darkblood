@@ -31,9 +31,12 @@ function createTab(url = NEW_TAB) {
 
 // build + wire a webview for a tab (also used to wake a sleeping tab)
 function attachWebview(tab, url) {
+  // a fresh guest has no window.__sbSegs; forget what the old one knew
+  tab.sbVideo = null;
+  tab.sbSegs = null;
+  tab.extRegistered = false;   // a new webview is a new webContents id
   const webview = document.createElement('webview');
   webview.partition = 'persist:main';   // must come before src
-  webview.src = url;
   webview.classList.add('hidden');
   $('views').appendChild(webview);
 
@@ -42,7 +45,9 @@ function attachWebview(tab, url) {
     // guest webContents id only resolves after dom-ready
     try {
       const id = webview.getWebContentsId();
-      window.darkblood?.extAddTab?.(id);
+      // dom-ready fires again on every reload; registering the same guest twice
+      // stacks a listener per load in the extensions bridge
+      if (!tab.extRegistered) { tab.extRegistered = true; window.darkblood?.extAddTab?.(id); }
       if (tab.id === active) window.darkblood?.extSelectTab?.(id);
       if (tab.pendingExtReply) {
         tab.pendingExtReply = false;
@@ -56,7 +61,7 @@ function attachWebview(tab, url) {
     if (e.url.startsWith('dbapp://')) return;   // internal pages: newtab, scripts
     if (e.url.startsWith('file://') && e.url.endsWith('newtab.html')) return;
     tab.url = e.url;
-    if (tab.id === active) { $('url').value = e.url; omniGen++; omniItems = []; hideOmni(); refreshShield(); refreshBookmark(); window.darkblood?.reportActive?.(e.url); }
+    if (tab.id === active) { $('url').value = e.url; omniGen++; omniItems = []; hideOmni(); refreshShield(); refreshBookmark(); }
     window.darkblood?.historyAdd?.(e.url, tab.title);
     loadSponsorBlock(tab);
     scheduleSave();
@@ -99,13 +104,14 @@ function attachWebview(tab, url) {
   // skipping — the hook guards itself, so re-running it is cheap and makes a
   // freshly edited hook take effect on SPA navigations too
   webview.addEventListener('dom-ready', () => {
-    webview.executeJavaScript(SB_HOOK, true).catch(() => {});
+    injectAdHook(webview);
+    pushSegments(tab);   // segments fetched before commit would have been wiped
   });
   // the hook can already be installed in an SPA page — refresh it so the
   // new hook code takes effect without a restart
   webview.addEventListener('did-navigate', () => {
     webview.executeJavaScript(CHROMEISH_HOOK + UA_HOOK, true).catch(() => {});
-    webview.executeJavaScript(SB_HOOK, true).catch(() => {});
+    injectAdHook(webview);
   });
   // passkeys: usernameless sign-in (see PASSKEY_HOOK) — baked per page load so a
   // passkey created in this session is usable on the next page
@@ -114,7 +120,8 @@ function attachWebview(tab, url) {
   // userscripts ride alongside SponsorBlock — separate listeners, same events
   webview.addEventListener('dom-ready', () => {
     try {
-      const u = webview.getURL();
+      // at dom-ready getURL is normally set; fall back to what we asked for
+      const u = webview.getURL() || webview.src || '';
       if (u.endsWith('scripts.html')) attachScriptsRelay(webview);
       else if (u.endsWith('newtab.html')) webview.executeJavaScript(newtabScript(), false).catch(() => {});
       else if (u.endsWith('settings.html')) attachPageRelay(webview, 'settings');
@@ -145,6 +152,11 @@ function attachWebview(tab, url) {
     if (!e.isMainFrame || e.errorCode === -3) return;   // -3 = aborted, ignore
     console.error('load failed:', e.errorCode, e.errorDescription, e.validatedURL);
   });
+
+  // start the load only once every listener above is in place: a dbapp:// or
+  // file:// page can finish before a src set earlier would have been observed
+  // and its dom-ready would then be missed (relay never injected)
+  webview.src = url;
 
   return webview;
 }
@@ -238,7 +250,6 @@ function activate(id) {
   $('url').value = t && t.url ? t.url : '';
   $('url').placeholder = t?.webview.src.startsWith('file://') ? 'Search or enter address' : '';
   if (t) t.lastActive = Date.now();
-  window.darkblood?.reportActive?.(t?.url || '');
   updateNav();
   refreshShield();
   refreshBookmark();
@@ -428,6 +439,7 @@ async function navigate(input) {
 /* ---------- wiring ---------- */
 
 $('btn-new-tab').addEventListener('click', () => createTab());
+$('btn-scripts').addEventListener('click', () => createTab(SCRIPTS_URL));
 $('btn-settings').addEventListener('click', () => createTab(SETTINGS_URL));
 $('btn-history')?.addEventListener('click', () => createTab(HISTORY_URL));
 $('btn-back').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.navigationHistory?.goBack());
@@ -471,11 +483,6 @@ if (window.darkblood?.onNewTab) window.darkblood.onNewTab((url) => createTab(url
 else console.error('preload API missing — window.darkblood is undefined');
 window.darkblood?.shieldsState && refreshShield();
 
-window.darkblood?.onNavigateActive?.((url) => {
-  const t = tabs.find((x) => x.id === active);
-  if (t && t.webview) t.webview.loadURL(url);
-});
-
 // Ctrl+0 pressed inside a guest page: main already reset that webContents,
 // this just mirrors it in the tab and shows the toast
 window.darkblood?.onZoomReset?.((url) => {
@@ -498,9 +505,19 @@ async function loadSponsorBlock(tab) {
   if (!id || tab.sbVideo === id) return;
   tab.sbVideo = id;
   const segs = await window.darkblood.sbSegments(id);
+  // the fetch outlived the navigation it was for: that page is gone and its
+  // document would take the segments with it
+  if (getVideoId(tab.url || '') !== id) return;
+  tab.sbSegs = segs;
+  pushSegments(tab);
+}
+
+// re-apply the segments for this tab to whatever document is current
+async function pushSegments(tab) {
+  if (!tab.webview || !Array.isArray(tab.sbSegs)) return;
   try {
     await tab.webview.executeJavaScript(
-      'window.__sbSegs = ' + JSON.stringify(segs) + ';', true);
+      'window.__sbSegs = ' + JSON.stringify(tab.sbSegs) + ';', true);
   } catch {}
 }
 
@@ -653,7 +670,7 @@ async function injectPasskeyHook(webview) {
   try { await webview.executeJavaScript(PASSKEY_HOOK(JSON.stringify(map)), false); } catch {}
 }
 
-const SB_HOOK = `(() => {
+const SB_HOOK = (cosmetics) => `(() => {
   if (window.__sbInstalled) return;
   window.__sbInstalled = true;
   // ads served through the same pipe as the content (the network engine can't
@@ -670,7 +687,7 @@ const SB_HOOK = `(() => {
     // collapse only the empty ones, so a slot that does get filled stays put
     { host: /(^|\\.)theguardian\\.com$/, css: '.ad-slot:empty { display: none !important; }' }
   ];
-  const kill = KILL.find((k) => k.host.test(location.hostname));
+  const kill = ${cosmetics ? 'true' : 'false'} && KILL.find((k) => k.host.test(location.hostname));
   if (kill && !document.getElementById('db-ad-style')) {
     const st = document.createElement('style');
     st.id = 'db-ad-style';
@@ -679,21 +696,13 @@ const SB_HOOK = `(() => {
   }
   const catLabel = { sponsor: 'sponsor', selfpromo: 'self-promo', interaction: 'subscribe nag',
     intro: 'intro', outro: 'outro', preview: 'recap' };
-  let toastT = null;
-  function showToast(seg) {
-    const old = document.getElementById('__sb_toast'); old && old.remove();
-    const toast = document.createElement('div');
-    toast.id = '__sb_toast';
-    toast.style.cssText = 'position:fixed;left:16px;bottom:16px;z-index:99999;' +
-      'background:#171321;border:1px solid #eb6f92;color:#e8def5;padding:8px 14px;' +
-      'border-radius:10px;font:12px Roboto,sans-serif;opacity:0;transition:opacity .25s;';
-    toast.textContent = '\\u23ED Skipped ' + (catLabel[seg.category] || seg.category) +
+  // the notice is drawn by the browser UI, not the page: an in-page element
+  // could be recreated faster than it faded and stayed on screen forever
+  const notify = (seg) => {
+    const text = 'Skipped ' + (catLabel[seg.category] || seg.category) +
       ' (' + Math.max(1, Math.round(seg.end - seg.start)) + 's)';
-    document.body.appendChild(toast);
-    requestAnimationFrame(() => { toast.style.opacity = '1'; });
-    clearTimeout(toastT);
-    toastT = setTimeout(() => { toast.style.opacity = '0'; }, 2200);
-  }
+    try { console.log('__db-toast ' + text); } catch (e) {}
+  };
   setInterval(() => {
     // youtube in-stream ads: network blocking can't always separate ad video
     // from content video, so force-finish the ad + hit the skip button
@@ -731,13 +740,31 @@ const SB_HOOK = `(() => {
     if (!v || !segs.length) return;
     for (const s of segs) {
       if (v.currentTime >= s.start && v.currentTime < s.end - 0.05) {
+        // at most one seek per second per segment: a page that refuses the
+        // seek (live streams) used to re-fire this every 300ms forever
+        window.__sbLast = window.__sbLast || {};
+        const key = s.start + ':' + s.end;
+        if (window.__sbLast[key] && Date.now() - window.__sbLast[key] < 1000) break;
+        window.__sbLast[key] = Date.now();
         v.currentTime = s.end;
-        showToast(s);
+        notify(s);
         break;
       }
     }
   }, 300);
 })();`;
+
+// one injection point for the ad hook. Cosmetics follow the per-site shield
+// toggle, so turning shields off now actually shows the site's own ads again
+// (the SponsorBlock skipper is not a shield feature and keeps running).
+async function injectAdHook(webview) {
+  let on = true;
+  try {
+    const u = webview.getURL();
+    if (u && !u.startsWith('file://')) on = await window.darkblood.shieldsState(u);
+  } catch {}
+  try { await webview.executeJavaScript(SB_HOOK(!!on), true); } catch {}
+}
 
 /* ---------- settings ---------- */
 
@@ -1064,11 +1091,13 @@ async function answerScriptsRequest(webview, req) {
 }
 
 // shields badge
-if (window.darkblood?.onShields) window.darkblood.onShields((count) => {
-  const badge = $('shield-count');
-  badge.textContent = count > 999 ? '1k+' : count;
-  $('btn-shield').title = `Shields on — ${count} request${count === 1 ? '' : 's'} blocked this session`;
-});
+function paintShieldCount(count) {
+  const n = Number(count) || 0;
+  $('shield-count').textContent = n > 999 ? '1k+' : n || '';
+  $('btn-shield').title = `Shields on — ${n} request${n === 1 ? '' : 's'} blocked this session`;
+}
+if (window.darkblood?.onShields) window.darkblood.onShields(paintShieldCount);
+window.darkblood?.shieldsCount?.().then(paintShieldCount).catch(() => {});
 
 // ---------- bookmarks ----------
 
@@ -1120,7 +1149,7 @@ async function refreshBookmark() {
   const t = tabs.find((x) => x.id === active);
   const url = t && (t.url || t.webview.src);
   let marked = false;
-  if (url && !url.startsWith('file://')) {
+  if (url && !url.startsWith('file://') && !url.startsWith('dbapp://')) {
     try { marked = await window.darkblood.bookmarkState(url); } catch {}
   }
   $('btn-star').classList.toggle('marked', marked);
@@ -1129,7 +1158,7 @@ async function refreshBookmark() {
 async function toggleBookmark() {
   const t = tabs.find((x) => x.id === active);
   const url = t && (t.url || t.webview.src);
-  if (!url || url.startsWith('file://')) return;
+  if (!url || url.startsWith('file://') || url.startsWith('dbapp://')) return;
   const y = t.webview ? await scrollYOf(t.webview) : 0;
   const marked = await window.darkblood.bookmarkToggle(url, t.title, y);
   $('btn-star').classList.toggle('marked', marked);
@@ -1169,7 +1198,7 @@ function openFind() {
 }
 
 function closeFind() {
-  findTab?.webview.stopFindInPage('clearSelection');
+  try { findTab?.webview?.stopFindInPage('clearSelection'); } catch {}
   $('findbar').classList.remove('open');
   $('find-count').textContent = '';
 }
@@ -1179,14 +1208,15 @@ $('find-input').addEventListener('input', () => {
   clearTimeout(findT);
   findT = setTimeout(() => {
     const q = $('find-input').value;
-    if (!q) { findTab?.webview.stopFindInPage('clearSelection'); $('find-count').textContent = ''; return; }
-    findTab?.webview.findInPage(q);
+    if (!findTab?.webview) { $('find-count').textContent = ''; return; }
+    if (!q) { findTab.webview.stopFindInPage('clearSelection'); $('find-count').textContent = ''; return; }
+    try { findTab.webview.findInPage(q); } catch {}
   }, 120);
 });
 $('find-input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
-    findTab?.webview.findInPage($('find-input').value, { findNext: true, forward: !e.shiftKey });
+    try { findTab?.webview?.findInPage($('find-input').value, { findNext: true, forward: !e.shiftKey }); } catch {}
   } else if (e.key === 'Escape') {
     closeFind();
     findTab?.webview.focus();
@@ -1295,12 +1325,39 @@ window.addEventListener('beforeunload', scheduleSave);
 })();
 
 // ---------- downloads bar (built-in downloads; AB DM handoff shows a toast) ----------
+// One element and one queue: messages can never stack on top of each other, and
+// each one leaves on its own timer (a source that re-fires cannot pin it open).
+const toastQueue = [];
+let toastEl = null, toastBusy = false, toastShown = '';
+
 function hostToast(text) {
-  const t = document.createElement('div');
-  t.className = 'host-toast'; t.textContent = text;
-  document.body.append(t);
-  requestAnimationFrame(() => t.classList.add('show'));
-  setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 350); }, 2600);
+  const msg = String(text || '').trim();
+  // the same notice re-firing (a page that keeps reporting the same skip) must
+  // not queue behind itself and keep the toast on screen
+  if (!msg || msg === toastShown || msg === toastQueue[toastQueue.length - 1]) return;
+  toastQueue.push(msg);
+  if (toastQueue.length > 4) toastQueue.splice(0, toastQueue.length - 4);
+  pumpToast();
+}
+
+function pumpToast() {
+  if (toastBusy || !toastQueue.length) return;
+  toastBusy = true;
+  if (!toastEl) {
+    toastEl = document.createElement('div');
+    toastEl.className = 'host-toast';
+    toastEl.setAttribute('role', 'status');
+    toastEl.setAttribute('aria-live', 'polite');
+    document.body.append(toastEl);
+  }
+  toastShown = toastQueue.shift();
+  toastEl.textContent = toastShown;
+  toastEl.classList.add('show');
+  setTimeout(() => {
+    toastEl.classList.remove('show');
+    // the fade is 200ms; with reduced motion transitions are off entirely
+    setTimeout(() => { toastBusy = false; toastShown = ''; pumpToast(); }, REDUCED.matches ? 0 : 260);
+  }, 4000);
 }
 
 const dlRows = new Map(); // id -> { row, fill, meta, btn }
