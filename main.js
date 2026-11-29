@@ -702,10 +702,15 @@ app.on('web-contents-created', (_e, contents) => {
 
 app.whenReady().then(() => {
   if (!app.hasSingleInstanceLock()) return;   // losing second launch: quit pending
-  // present as plain Chrome — sites (notably YouTube) serve broken/experimental
-  // layouts to unknown Electron user-agents
+  // present as Chrome — sites (notably YouTube) serve broken/experimental
+  // layouts to unknown Electron user-agents — but keep the app product token.
+  // A byte-identical stock Chrome UA is itself what Google's sign-in refuses:
+  // it then expects Chrome's private signals (X-Client-Data, X-Browser-*
+  // validation, DICE) and rejects the imitation. Measured in this app against
+  // accounts.google.com: stock-shaped UA -> /v3/signin/rejected (rrk=46),
+  // same UA plus this product token -> normal account lookup. The Chrome
+  // version token stays, so Chrome-targeted layouts are unaffected.
   app.userAgentFallback = app.userAgentFallback
-    .replace(/darkblood-browser\/[\d.]+\s*/, '')
     .replace(/Electron\/[\d.]+\s*/, '');
   console.log('[ua]', app.userAgentFallback);
 
