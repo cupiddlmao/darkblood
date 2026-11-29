@@ -1375,6 +1375,132 @@ function gmShim(script) {
   window.GM_setValue = (k, v) => { store[k] = v; window.__dbGmOutbox.push({ s: sid, k, v }); };
   window.GM_deleteValue = (k) => { delete store[k]; window.__dbGmOutbox.push({ s: sid, k, v: null }); };
   window.GM_listValues = () => Object.keys(store);
+
+  // ---- GM_xmlhttpRequest ------------------------------------------------
+  // The page's own XHR/fetch is bound by CORS, so a request is queued in
+  // window.__dbGm and the host pump (startGmXhrPump) carries it over IPC to the
+  // main process, which owns the network and the @connect policy. The answer
+  // arrives through __dbGmResult(id, result). One shared state per page: every
+  // script's shim reuses it, so ids stay unique across scripts.
+  const gm = window.__dbGm = window.__dbGm || { seq: 0, q: [], aborts: [], cb: {} };
+  const gmFire = (d, name, ev) => {
+    if (d && d.context !== undefined) ev.context = d.context;
+    if (d && typeof d[name] === 'function') {
+      try { d[name](ev); } catch (e) { console.log('[userscript GM_xmlhttpRequest]', e && e.message); }
+    }
+  };
+  const gmEvent = (d, r) => ({
+    readyState: 4,
+    status: (r && r.status) || 0,
+    statusText: (r && r.statusText) || '',
+    responseHeaders: (r && r.headersText) || '',
+    responseHeadersObject: (r && r.headers) || {},
+    finalUrl: (r && r.finalUrl) || String((d && d.url) || ''),
+    responseText: '',
+    response: null
+  });
+  const gmDone = (id, r) => {
+    const h = gm.cb[id];
+    if (!h || h.done) return;
+    h.done = true;
+    delete gm.cb[id];
+    const d = h.d;
+    r = r || { error: 'no response' };
+    if (h.aborted || r.aborted) return gmFire(d, 'onabort', gmEvent(d, {}));
+    if (r.timeout) return gmFire(d, 'ontimeout', gmEvent(d, {}));
+    if (r.error) {
+      const ev = gmEvent(d, {});
+      ev.error = String(r.error);
+      return gmFire(d, 'onerror', ev);
+    }
+    const res = gmEvent(d, r);
+    const text = typeof r.body === 'string' ? r.body : '';
+    const hh = res.responseHeadersObject;
+    let u8 = null;
+    if (typeof r.bodyB64 === 'string') {
+      const bin = atob(r.bodyB64);
+      u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    }
+    const rt = String((d && d.responseType) || (d && d.binary ? 'arraybuffer' : 'text')).toLowerCase();
+    if (rt === 'arraybuffer') {
+      res.response = u8 ? u8.buffer : new ArrayBuffer(0);
+    } else if (rt === 'blob') {
+      res.response = new Blob(u8 ? [u8] : [], { type: String(hh['content-type'] || '') });
+    } else if (rt === 'json') {
+      res.responseText = text;
+      try { res.response = JSON.parse(text); } catch (e) { res.response = null; }
+    } else if (rt === 'document') {
+      res.responseText = text;
+      try {
+        const ct = String((d && d.overrideMimeType) || hh['content-type'] || 'text/html').toLowerCase();
+        res.response = new DOMParser().parseFromString(text, ct.indexOf('xml') >= 0 ? 'application/xml' : 'text/html');
+      } catch (e) { res.response = null; }
+    } else {
+      res.responseText = text;
+      res.response = text;
+    }
+    gmFire(d, 'onreadystatechange', res);
+    const len = u8 ? u8.length : text.length;
+    const pev = gmEvent(d, r);
+    pev.response = res.response;
+    pev.responseText = res.responseText;
+    pev.loaded = len;
+    pev.total = len;
+    pev.lengthComputable = true;
+    gmFire(d, 'onprogress', pev);
+    gmFire(d, 'onload', res);
+  };
+  window.__dbGmResult = gmDone;
+  window.GM_xmlhttpRequest = (details) => {
+    const d = details || {};
+    const id = ++gm.seq;
+    const h = { d, done: false, aborted: false };
+    gm.cb[id] = h;
+    const hdrs = {};
+    if (d.headers && typeof d.headers === 'object') {
+      for (const k of Object.keys(d.headers)) hdrs[k] = String(d.headers[k]);
+    }
+    const raw = d.data !== undefined && d.data !== null ? d.data : d.body;
+    let body = null;
+    if (raw !== undefined && raw !== null) {
+      if (typeof raw === 'string') body = raw;
+      else if (typeof URLSearchParams !== 'undefined' && raw instanceof URLSearchParams) body = raw.toString();
+      else if (typeof FormData !== 'undefined' && raw instanceof FormData) {
+        const p = new URLSearchParams();
+        raw.forEach((v, k) => { p.append(k, typeof v === 'string' ? v : String(v)); });
+        body = p.toString();
+        if (!Object.keys(hdrs).some((k) => k.toLowerCase() === 'content-type')) {
+          hdrs['Content-Type'] = 'application/x-www-form-urlencoded';
+        }
+      } else { try { body = JSON.stringify(raw); } catch (e) { body = String(raw); } }
+    }
+    gm.q.push({
+      id, sid,
+      method: String(d.method || 'GET').toUpperCase(),
+      url: String(d.url || ''),
+      headers: hdrs,
+      data: body,
+      responseType: String(d.responseType || ''),
+      timeout: Math.max(0, Number(d.timeout) || 0),
+      binary: !!d.binary,
+      anonymous: !!d.anonymous,
+      user: d.user == null ? '' : String(d.user),
+      pass: d.password == null ? '' : String(d.password),
+      overrideMimeType: d.overrideMimeType == null ? null : String(d.overrideMimeType)
+    });
+    gmFire(d, 'onreadystatechange', {
+      readyState: 1, status: 0, statusText: '', responseHeaders: '',
+      finalUrl: String(d.url || ''), responseText: '', response: null
+    });
+    return {
+      abort: () => {
+        if (h.done || h.aborted) return;
+        h.aborted = true;
+        gm.aborts.push(id);
+      }
+    };
+  };
 })();`;
 }
 
@@ -1387,6 +1513,7 @@ async function injectUserScripts(webview) {
   try { scripts = (await window.darkblood.usForUrl(url)) || []; } catch { return; }
   if (!scripts.length) return;
   startGmFlush(webview);
+  startGmXhrPump(webview);
   for (const s of scripts) {
     // one run per script per URL, even across SPA navigations to the same URL
     let fresh = false;
@@ -1417,6 +1544,62 @@ function startGmFlush(webview) {
       .catch(() => { clearInterval(t); gmTimers.delete(webview); });
   }, 3000);
   gmTimers.set(webview, t);
+}
+
+// GM_xmlhttpRequest pump: guests have no preload, so the page queues requests and
+// this reads them (like the GM value outbox above) and hands each one to main
+// over IPC. 100ms is enough to feel immediate for a script's first call while
+// costing almost nothing when idle (the probe returns null without work).
+//   page: GM_xmlhttpRequest() -> __dbGm.q -> [host pump] -> us:gmxhr -> main
+//   main -> invoke result -> __dbGmResult(id, result) -> onload/onerror/onabort
+const gmXhrPumps = new WeakMap();
+let gmXhrSeq = 0;
+function startGmXhrPump(webview) {
+  if (gmXhrPumps.has(webview)) return;
+  const ids = new Map();          // page request id -> host request id
+  const t = setInterval(async () => {
+    if (!webview.isConnected) { clearInterval(t); gmXhrPumps.delete(webview); return; }
+    let q = null;
+    try {
+      q = await webview.executeJavaScript(
+        '(() => { const s = window.__dbGm; if (!s) return null;' +
+        ' const out = { reqs: s.q.splice(0, s.q.length), aborts: s.aborts.splice(0, s.aborts.length) };' +
+        ' return (out.reqs.length || out.aborts.length) ? out : null; })()', false);
+    } catch { clearInterval(t); gmXhrPumps.delete(webview); return; }
+    if (!q) return;
+    const aborted = new Set((q.aborts || []).map(Number));
+    for (const pid of aborted) {
+      const hid = ids.get(pid);
+      if (!hid) continue;
+      ids.delete(pid);
+      window.darkblood?.usGmXhrAbort?.(hid);
+    }
+    let pageUrl = '';
+    try { pageUrl = webview.getURL(); } catch {}
+    const post = (pid, res) => {
+      if (!webview.isConnected) return;
+      webview.executeJavaScript(
+        'window.__dbGmResult && window.__dbGmResult(' + Number(pid) + ', ' +
+        JSON.stringify(res || { error: 'no response' }) + ')', false).catch(() => {});
+    };
+    for (const req of q.reqs || []) {
+      const pid = Number(req.id);
+      if (ids.has(pid)) continue;
+      // queued and aborted between two ticks: the request must never go out
+      if (aborted.has(pid)) { post(pid, { aborted: true, error: 'aborted' }); continue; }
+      if (!window.darkblood?.usGmXhr) { post(pid, { error: 'GM_xmlhttpRequest is unavailable' }); continue; }
+      const hid = 'h' + (++gmXhrSeq);
+      ids.set(pid, hid);
+      window.darkblood.usGmXhr({ ...req, hostId: hid, pageUrl }).then((res) => {
+        ids.delete(pid);
+        post(pid, res);
+      }, (e) => {
+        ids.delete(pid);
+        post(pid, { error: String((e && e.message) || e) });
+      });
+    }
+  }, 100);
+  gmXhrPumps.set(webview, t);
 }
 
 // scripts.html lives in a <webview>: no preload, no IPC. The host injects this

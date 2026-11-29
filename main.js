@@ -942,6 +942,189 @@ ipcMain.on('us:gm-set', (_e, key, val, scriptId) => {
   try { fs.writeFileSync(DATA('gmstore.json'), JSON.stringify(all)); } catch {}
 });
 
+// ---------- GM_xmlhttpRequest --------------------------------------------
+// Page-context XHR is bound by CORS, so the shim's requests are carried here:
+// guest queue -> host pump (renderer.js) -> ipcMain 'us:gmxhr' -> this session's
+// network stack, which is not subject to CORS. The page only ever names a URL;
+// every trust decision (@match, @connect, scheme) is made in this process, so a
+// forged request from a compromised page cannot reach a host it is not allowed.
+const GMXHR_LIVE = new Map();       // host request id -> AbortController
+const GMXHR_PRE_ABORT = new Set();  // aborted before the invoke reached us
+const GMXHR_MAX_BYTES = 25 * 1024 * 1024;
+
+// @connect / @match / @grant out of the ==UserScript== block
+function parseScriptMeta(code) {
+  const meta = { connect: [], matches: [], grants: [] };
+  const m = /\/\/\s*==UserScript==([\s\S]*?)==\/UserScript==/.exec(String(code || ''));
+  if (!m) return meta;
+  for (const line of m[1].split('\n')) {
+    const mm = /^[\s/*]*@([A-Za-z:_-]+)\s+(.+?)\s*$/.exec(line);
+    if (!mm) continue;
+    const k = mm[1].toLowerCase();
+    const v = mm[2].trim();
+    if (k === 'connect') meta.connect.push(v);
+    else if (k === 'match' || k === 'include') meta.matches.push(v);
+    else if (k === 'grant') meta.grants.push(v);
+  }
+  return meta;
+}
+
+// host part of an @match glob ("*://*.example.com/*" -> "example.com"); an
+// @include-style glob carries no host, so it contributes none
+function matchPatternHost(p) {
+  let s = String(p || '').trim().toLowerCase();
+  const i = s.indexOf('://');
+  if (i < 0) return '';
+  s = s.slice(i + 3);
+  let j = s.length;
+  for (const c of ['/', '?', '#']) {
+    const k = s.indexOf(c);
+    if (k >= 0 && k < j) j = k;
+  }
+  s = s.slice(0, j);
+  if (s.startsWith('*.')) s = s.slice(2);
+  const ci = s.lastIndexOf(':');
+  if (ci > 0) s = s.slice(0, ci);
+  return s;
+}
+
+// One @connect entry against a URL. Tampermonkey semantics: "*" is everything,
+// a bare domain covers its subdomains, "*.example.com" is the same thing, and
+// an explicit ":port" narrows it to that port (a bare host allows any port).
+function connectEntryAllows(entry, u) {
+  let e = String(entry || '').trim().toLowerCase();
+  if (!e) return false;
+  if (e === '*') return true;
+  const si = e.indexOf('://');
+  if (si >= 0) e = e.slice(si + 3);
+  const slash = e.indexOf('/');
+  if (slash >= 0) e = e.slice(0, slash);
+  let port = '';
+  const ci = e.lastIndexOf(':');
+  if (ci > 0 && e.indexOf(']') < ci) { port = e.slice(ci + 1); e = e.slice(0, ci); }
+  const at = u.port || (u.protocol === 'https:' ? '443' : '80');
+  if (port && port !== at) return false;
+  const host = u.hostname.toLowerCase();
+  if (e.startsWith('*.')) e = e.slice(2);
+  if (!e) return false;
+  return host === e || host.endsWith('.' + e);
+}
+
+// The rule: with @connect, only those entries (plus "self") are reachable.
+// Without @connect, the strict default applies — only the hosts the script's own
+// @match patterns point at. A script that wants a third-party API must say so
+// with @connect; nothing is silently allowed just because it granted GM_xmlhttpRequest.
+function gmPermission(script, url, pageUrl) {
+  const meta = parseScriptMeta(script.code);
+  if (!meta.matches.length) return { ok: false, reason: 'script has no @match' };
+  if (!meta.matches.some((p) => urlMatches(p, pageUrl))) {
+    return { ok: false, reason: 'page is not one the script runs on' };
+  }
+  const pu = new URL(pageUrl);
+  if (meta.connect.length) {
+    for (const e of meta.connect) {
+      if (String(e).trim().toLowerCase() === 'self') {
+        if (connectEntryAllows(pu.hostname, url)) return { ok: true };
+      } else if (connectEntryAllows(e, url)) return { ok: true };
+    }
+    return { ok: false, reason: '@connect does not allow ' + url.host };
+  }
+  const hosts = meta.matches.map(matchPatternHost).filter(Boolean);
+  if (hosts.includes('*')) return { ok: true };
+  const host = url.hostname.toLowerCase();
+  if (hosts.some((h) => host === h || host.endsWith('.' + h))) return { ok: true };
+  return { ok: false, reason: 'no @connect for ' + url.host + ' (default allows only its own @match hosts)' };
+}
+
+async function gmXhrRun(req) {
+  const hostId = String((req && req.hostId) || '');
+  if (!hostId) return { error: 'bad request id' };
+  if (GMXHR_PRE_ABORT.has(hostId)) { GMXHR_PRE_ABORT.delete(hostId); return { aborted: true, error: 'aborted' }; }
+  const ctl = new AbortController();
+  GMXHR_LIVE.set(hostId, ctl);
+  let timer = null;
+  let timedOut = false;
+  try {
+    const script = usScripts().find((s) => s && s.id === req.sid);
+    if (!script || !script.enabled) return { error: 'unknown or disabled userscript' };
+    let u;
+    try { u = new URL(String(req.url || '')); } catch { return { error: 'invalid URL' }; }
+    // whitelist: the shim must never become a file:// / data: / ftp: reader
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      return { error: 'only http(s) URLs are allowed (' + u.protocol + ')' };
+    }
+    const pageUrl = String(req.pageUrl || '');
+    if (!/^https?:\/\//i.test(pageUrl)) return { error: 'no http(s) page context' };
+    const perm = gmPermission(script, u, pageUrl);
+    if (!perm.ok) return { error: 'GM_xmlhttpRequest blocked: ' + perm.reason };
+
+    const method = String(req.method || 'GET').toUpperCase();
+    const headers = {};
+    const raw = req.headers && typeof req.headers === 'object' ? req.headers : {};
+    for (const k of Object.keys(raw)) {
+      const name = String(k).replace(/[\r\n]/g, '');
+      const val = String(raw[k]).replace(/[\r\n]/g, ' ');
+      if (name) headers[name] = val;
+    }
+    if (req.user && !Object.keys(headers).some((k) => k.toLowerCase() === 'authorization')) {
+      headers.Authorization = 'Basic ' +
+        Buffer.from(String(req.user) + ':' + String(req.pass || ''), 'utf8').toString('base64');
+    }
+    const opts = {
+      method,
+      headers,
+      redirect: 'follow',
+      // cookies for the target origin come from the session's jar (this is a
+      // main-process request, so the page's origin plays no part); anonymous
+      // requests opt out of them entirely
+      credentials: req.anonymous ? 'omit' : 'include',
+      signal: ctl.signal
+    };
+    if (method !== 'GET' && method !== 'HEAD' && req.data != null) opts.body = String(req.data);
+    const to = Math.min(Math.max(Number(req.timeout) || 0, 0), 120000);
+    if (to > 0) timer = setTimeout(() => { timedOut = true; ctl.abort(); }, to);
+
+    const r = await session.fromPartition('persist:main').fetch(u.href, opts);
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length > GMXHR_MAX_BYTES) return { error: 'response too large (' + buf.length + ' bytes)' };
+    const outHeaders = {};
+    let headersText = '';
+    r.headers.forEach((v, k) => {
+      outHeaders[String(k).toLowerCase()] = v;
+      headersText += k + ': ' + v + '\r\n';
+    });
+    const rt = String(req.responseType || (req.binary ? 'arraybuffer' : '')).toLowerCase();
+    const out = {
+      status: r.status,
+      statusText: r.statusText || '',
+      finalUrl: r.url || u.href,
+      headers: outHeaders,
+      headersText
+    };
+    if (rt === 'arraybuffer' || rt === 'blob') out.bodyB64 = buf.toString('base64');
+    else out.body = buf.toString('utf8');
+    return out;
+  } catch (e) {
+    if (ctl.signal.aborted) {
+      return timedOut ? { timeout: true, error: 'timeout' } : { aborted: true, error: 'aborted' };
+    }
+    return { error: String((e && e.message) || e) };
+  } finally {
+    if (timer) clearTimeout(timer);
+    GMXHR_LIVE.delete(hostId);
+  }
+}
+
+ipcMain.handle('us:gmxhr', (_e, req) => gmXhrRun(req || {}));
+ipcMain.on('us:gmxhr-abort', (_e, hostId) => {
+  const id = String(hostId || '');
+  const ctl = GMXHR_LIVE.get(id);
+  if (ctl) { try { ctl.abort(); } catch {} return; }
+  // abort raced ahead of the invoke: remember it so the request never starts
+  GMXHR_PRE_ABORT.add(id);
+  if (GMXHR_PRE_ABORT.size > 64) GMXHR_PRE_ABORT.clear();
+});
+
 // ---------- extensions (Chrome Web Store compatible) ----------
 const EXT_DIR = () => path.join(app.getPath('userData'), 'extensions');
 const extensions = new Map();   // id -> Extension

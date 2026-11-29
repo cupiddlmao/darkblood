@@ -35,6 +35,8 @@ contextBridge.exposeInMainWorld('darkblood', {
   usSave: (scripts) => ipcRenderer.invoke('us:save', scripts),
   usForUrl: (url) => ipcRenderer.invoke('us:for-url', url),
   usGmSet: (key, val, scriptId) => ipcRenderer.send('us:gm-set', key, val, scriptId),
+  usGmXhr: (req) => ipcRenderer.invoke('us:gmxhr', req),
+  usGmXhrAbort: (id) => ipcRenderer.send('us:gmxhr-abort', id),
   onExtCreateTab: (cb) => ipcRenderer.on('ext-create-tab', (_e, url, handoff) => cb(url, handoff)),
   extPendingUrls: () => ipcRenderer.invoke('ext:pending-urls'),
   extAddTab: (wcId) => ipcRenderer.send('ext-add-tab', wcId),
