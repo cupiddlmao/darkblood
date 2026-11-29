@@ -162,8 +162,15 @@ function createWindow(opts = {}) {
     }
   });
   if (!opts.detached) win = w;
-  w.loadURL('dbapp://browser/index.html' +
-    (opts.url ? '?url=' + encodeURIComponent(opts.url) : ''));
+  const q = [];
+  if (opts.url) q.push('url=' + encodeURIComponent(opts.url));
+  // tell the shell the restored width so it can hold its first guest until the
+  // saved-maximized window has actually reached the work area (see
+  // waitForStartWidth in renderer.js).
+  if (saved && settings.windowBounds.maximized) {
+    q.push('max=1', 'w=' + saved.width);
+  }
+  w.loadURL('dbapp://browser/index.html' + (q.length ? '?' + q.join('&') : ''));
   w.once('ready-to-show', () => {
     // maximize before the first paint: opening at 1280 and maximizing after
     // show made every page load lay out twice (and left the guest's masonry

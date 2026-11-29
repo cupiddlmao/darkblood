@@ -4,6 +4,10 @@ const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)');
 const NEW_TAB = new URL('newtab.html', window.location.href).href;
 // set when main opened this window for a tab dragged out of another strip
 const DETACHED_URL = new URLSearchParams(window.location.search).get('url');
+// a saved-maximized window opens at its restored size and maximizes a beat
+// later; ?max=1&w=<restored width> lets startup wait for the final geometry
+const START_MAX = new URLSearchParams(window.location.search).get('max') === '1';
+const START_W = Number(new URLSearchParams(window.location.search).get('w')) || 0;
 
 let nextId = 0;
 let tabs = [];          // { id, webview, title, url }
@@ -175,9 +179,15 @@ function attachWebview(tab, url) {
   webview.addEventListener('did-navigate-in-page', (e) => {
     if (e.isMainFrame) injectUserScripts(webview);   // SPA route change
   });
-  // the page has finished loading: push the settled size so a guest that
-  // measured an intermediate viewport re-lays-out (see nudgeGuestSoon)
-  webview.addEventListener('did-stop-loading', () => nudgeGuestSoon(webview));
+  // every navigation or reload is a fresh viewport measurement, not just the
+  // src set in attachWebview
+  webview.addEventListener('did-start-loading', () => markGuestLoad(webview));
+  // the page has finished loading: if the window changed width while it was
+  // loading, its first layout measured a viewport it no longer has
+  webview.addEventListener('did-stop-loading', () => {
+    const t = tabs.find((x) => x.webview === webview);
+    if (t) repairGuestWidth(t);
+  });
   webview.addEventListener('found-in-page', (e) => {
     if (tab.id === active) {
       const r = e.result;
@@ -189,6 +199,9 @@ function attachWebview(tab, url) {
     console.error('load failed:', e.errorCode, e.errorDescription, e.validatedURL);
   });
 
+  // the page measures this width when it starts loading; a later change means
+  // it planned its layout against a viewport it no longer has (see resync)
+  markGuestLoad(webview);
   // start the load only once every listener above is in place: a dbapp:// or
   // file:// page can finish before a src set earlier would have been observed
   // and its dom-ready would then be missed (relay never injected)
@@ -199,46 +212,90 @@ function attachWebview(tab, url) {
 
 /* ---------- guest viewport resync ---------- */
 
-// force the guest to take its element's real box. Shrinking by a pixel for two
-// frames makes Chromium send the final size again; a page that laid out for an
-// intermediate (or hidden-tab) viewport then re-measures.
-function nudgeGuestSize(webview) {
-  if (!webview) return;
-  const prev = webview.style.height;
-  webview.style.height = 'calc(100% - 1px)';
-  requestAnimationFrame(() => requestAnimationFrame(() => { webview.style.height = prev; }));
+// A guest inherits its element's width when it attaches, and its page measures
+// that width when it starts loading. On a saved-maximized launch the shell is
+// still at its restored size for the first ~200ms, so a page that boots in that
+// gap plans a narrow layout (Pinterest: 4-5 fat columns) and a width-driven
+// masonry never re-measures — the wide empty bands. A height-only jiggle can
+// never repair that. This is a real WIDTH change, held while the element is on
+// screen and then released, so the page measures its true size again.
+const WIDTH_NUDGE = 96;   // wider than a column gutter: crosses a breakpoint
+const WIDTH_HOLD = 400;   // long enough for a debounced resize handler to run
+const BOOT_MS = 5000;     // a page can still be hydrating after did-stop-loading
+const widthNudgeTimers = new WeakMap();
+
+function nudgeGuestWidth(webview) {
+  if (!webview || !webview.isConnected) return;
+  if (!webview.clientWidth) return;   // no box: the guest cannot re-measure
+  const prev = webview.style.width;
+  webview.style.width = 'calc(100% - ' + WIDTH_NUDGE + 'px)';
+  clearTimeout(widthNudgeTimers.get(webview));
+  widthNudgeTimers.set(webview, setTimeout(() => {
+    webview.style.width = prev;
+    widthNudgeTimers.delete(webview);
+  }, WIDTH_HOLD));
 }
 
-// once the page has settled, push the real size one last time: a guest that
-// finished loading while the window was still being resized (or while its tab
-// was hidden) keeps its first measurement, and width-responsive masonry
-// (Pinterest) then reserves column heights for a layout it no longer uses —
-// blank slots between pins until the page is reloaded.
-const guestSettleTimers = new WeakMap();
-function nudgeGuestSoon(webview) {
-  clearTimeout(guestSettleTimers.get(webview));
-  guestSettleTimers.set(webview, setTimeout(() => nudgeGuestSize(webview), 220));
+// the width the page saw when it started loading; a later difference means it
+// planned against a viewport it no longer has. did-start-loading can fire more
+// than once per navigation, so the first width of a load is the one that counts
+function markGuestLoad(webview) {
+  if (!webview._loading) webview._loadW = webview.clientWidth;
+  webview._loading = true;
+  webview._stale = false;
+  clearTimeout(webview._bootTimer);
+  webview._bootTimer = setTimeout(() => { webview._loading = false; }, BOOT_MS);
 }
 
-// A maximize/snap is delivered to the window as a burst of sizes (KWin animates
-// through intermediate geometry), and Electron's <webview> can miss the last
-// one: the guest keeps laying out for an intermediate viewport while its
-// surface is stretched over the element's box. Width-responsive pages then pick
-// the wrong breakpoint — Pinterest's masonry renders fat, blurry columns with
-// the wrong gutters, YouTube's shelves overlap. One fresh bounds push per
-// settled resize repairs it: shrinking the element by a pixel for two frames
-// makes Chromium send the real size again.
+// repair a guest that loaded at a different width, but only while its tab is
+// visible: a hidden element gives its guest no box to re-measure into, so the
+// tab is repaired when it is activated instead
+function repairGuestWidth(tab) {
+  const webview = tab?.webview;
+  if (!webview || tab.sleeping || !webview._stale) return;
+  if (!webview.clientWidth || webview.classList.contains('hidden')) return;
+  webview._stale = false;
+  nudgeGuestWidth(webview);
+}
+
+// only a load that straddled a resize can be stuck on the old width; a page
+// that already finished loading handles later resizes itself (verified on
+// maximize/unmaximize), so it is never squeezed again
 let guestSyncTimer = 0;
 function resyncGuestSizes() {
   for (const tab of tabs) {
-    if (!tab.webview || tab.sleeping) continue;
-    nudgeGuestSize(tab.webview);
+    const webview = tab.webview;
+    if (!webview || tab.sleeping) continue;
+    if (webview._loading && Math.abs(webview.clientWidth - webview._loadW) >= 80) {
+      webview._loadW = webview.clientWidth;
+      webview._stale = true;
+    }
+    repairGuestWidth(tab);
   }
 }
 window.addEventListener('resize', () => {
   clearTimeout(guestSyncTimer);
   guestSyncTimer = setTimeout(resyncGuestSizes, 180);
 });
+
+// hold the first guest until a saved-maximized shell has actually reached its
+// final width. Creating it earlier makes its page measure the 1280 restore size
+// and keeps that plan for the whole session.
+async function waitForStartWidth() {
+  if (!START_MAX) return;
+  const t0 = Date.now();
+  // a slow renderer can start after the window is already maximized: then
+  // there is nothing to wait for
+  while (Date.now() - t0 < 1200 && START_W && window.innerWidth < START_W + 80) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  // let the maximize burst finish before the page is allowed to measure
+  let w = window.innerWidth, since = Date.now();
+  while (Date.now() - since < 120) {
+    await new Promise((r) => setTimeout(r, 20));
+    if (window.innerWidth !== w) { w = window.innerWidth; since = Date.now(); }
+  }
+}
 
 /* ---------- tab sleeping ---------- */
 
@@ -328,7 +385,7 @@ function activate(id) {
   }
   // a tab that was hidden laid out for a zero/wrong box; give it its real size
   // back as it comes to the front
-  if (switched && t && t.webview) nudgeGuestSoon(t.webview);
+  if (switched && t && t.webview) repairGuestWidth(t);
   $('url').value = t && t.url ? t.url : '';
   $('url').placeholder = t?.webview.src.startsWith('file://') ? 'Search or enter address' : '';
   if (t) t.lastActive = Date.now();
@@ -1644,6 +1701,8 @@ window.addEventListener('beforeunload', scheduleSave);
     renderBookmarkBar();
     return;
   }
+  // never let the first guest measure the pre-maximize window
+  await waitForStartWidth();
   let saved = [];
   if (prefs.startup !== 'fresh') {
     try { saved = (await window.darkblood?.sessionGet?.()) || []; } catch {}
