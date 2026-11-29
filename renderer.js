@@ -175,6 +175,9 @@ function attachWebview(tab, url) {
   webview.addEventListener('did-navigate-in-page', (e) => {
     if (e.isMainFrame) injectUserScripts(webview);   // SPA route change
   });
+  // the page has finished loading: push the settled size so a guest that
+  // measured an intermediate viewport re-lays-out (see nudgeGuestSoon)
+  webview.addEventListener('did-stop-loading', () => nudgeGuestSoon(webview));
   webview.addEventListener('found-in-page', (e) => {
     if (tab.id === active) {
       const r = e.result;
@@ -196,6 +199,27 @@ function attachWebview(tab, url) {
 
 /* ---------- guest viewport resync ---------- */
 
+// force the guest to take its element's real box. Shrinking by a pixel for two
+// frames makes Chromium send the final size again; a page that laid out for an
+// intermediate (or hidden-tab) viewport then re-measures.
+function nudgeGuestSize(webview) {
+  if (!webview) return;
+  const prev = webview.style.height;
+  webview.style.height = 'calc(100% - 1px)';
+  requestAnimationFrame(() => requestAnimationFrame(() => { webview.style.height = prev; }));
+}
+
+// once the page has settled, push the real size one last time: a guest that
+// finished loading while the window was still being resized (or while its tab
+// was hidden) keeps its first measurement, and width-responsive masonry
+// (Pinterest) then reserves column heights for a layout it no longer uses —
+// blank slots between pins until the page is reloaded.
+const guestSettleTimers = new WeakMap();
+function nudgeGuestSoon(webview) {
+  clearTimeout(guestSettleTimers.get(webview));
+  guestSettleTimers.set(webview, setTimeout(() => nudgeGuestSize(webview), 220));
+}
+
 // A maximize/snap is delivered to the window as a burst of sizes (KWin animates
 // through intermediate geometry), and Electron's <webview> can miss the last
 // one: the guest keeps laying out for an intermediate viewport while its
@@ -207,11 +231,8 @@ function attachWebview(tab, url) {
 let guestSyncTimer = 0;
 function resyncGuestSizes() {
   for (const tab of tabs) {
-    const webview = tab.webview;
-    if (!webview || tab.sleeping) continue;
-    const prev = webview.style.height;
-    webview.style.height = 'calc(100% - 1px)';
-    requestAnimationFrame(() => requestAnimationFrame(() => { webview.style.height = prev; }));
+    if (!tab.webview || tab.sleeping) continue;
+    nudgeGuestSize(tab.webview);
   }
 }
 window.addEventListener('resize', () => {
@@ -305,6 +326,9 @@ function activate(id) {
     x.webview?.classList.toggle('hidden', x.id !== id);
     x.placeholder?.classList.toggle('hidden', x.id !== id);
   }
+  // a tab that was hidden laid out for a zero/wrong box; give it its real size
+  // back as it comes to the front
+  if (switched && t && t.webview) nudgeGuestSoon(t.webview);
   $('url').value = t && t.url ? t.url : '';
   $('url').placeholder = t?.webview.src.startsWith('file://') ? 'Search or enter address' : '';
   if (t) t.lastActive = Date.now();
