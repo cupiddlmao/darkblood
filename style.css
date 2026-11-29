@@ -1,5 +1,9 @@
 /* darkblood — brave-shaped, kitty palette */
 :root {
+  /* the shell is dark by design: native scrollbars, form controls and the
+     canvas stay dark whatever the desktop reports (this box's XDG portal says
+     prefer-light while GTK says forced dark, so the signal can flip under us) */
+  color-scheme: dark;
   --bg: #171321;
   --surface: #262032;
   --surface-2: #2f2842;

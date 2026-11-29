@@ -30,6 +30,12 @@ const { ElectronBlocker } = require('@ghostery/adblocker-electron');
 // Chromium's GPU process renders a black window. Default (XWayland) works.
 // background tabs shouldn't get throttled into uselessness
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
+// Colour scheme: pages must see exactly what Brave/Chromium sees on this box,
+// so nativeTheme.themeSource is deliberately left at 'system' and no guest gets
+// a prefers-color-scheme override. Measured here: Electron 45 and Brave 158 both
+// report prefers-color-scheme: dark (GTK's forced-dark wins; the XDG portal's
+// prefer-light is not what Chromium uses), and both render pinterest.com light /
+// youtube.com dark. A themeSource override would also repaint our own chrome.
 // Google Identity Services (Pinterest's "Continue with Google", many others)
 // uses FedCM whenever Chromium advertises it. Electron ships the API but no
 // FedCM account-chooser UI, so the click dies with a NetworkError and no window
@@ -151,6 +157,9 @@ function createWindow(opts = {}) {
     minWidth: 720,
     ...(opts.bounds || {}),
     frame: false,               // custom tab strip doubles as the titlebar
+    // guests inherit this as their compositor base colour (WebContents has no
+    // setBackgroundColor in 45), so a page that leaves html/body transparent
+    // shows the palette --bg instead of the UA's own white/black canvas.
     backgroundColor: '#171321',
     show: false,                // paint once, then appear — no white/blank flash
     webPreferences: {
