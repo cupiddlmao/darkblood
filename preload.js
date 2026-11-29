@@ -25,6 +25,7 @@ contextBridge.exposeInMainWorld('darkblood', {
   extInstall: (idOrUrl) => ipcRenderer.invoke('ext:install', idOrUrl),
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   settingsSet: (patch) => ipcRenderer.invoke('settings:set', patch),
+  settingsImportCookies: (file) => ipcRenderer.invoke('cookies:import', file),
   usGet: () => ipcRenderer.invoke('us:get'),
   usSave: (scripts) => ipcRenderer.invoke('us:save', scripts),
   usForUrl: (url) => ipcRenderer.invoke('us:for-url', url),

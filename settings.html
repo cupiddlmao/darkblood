@@ -46,6 +46,11 @@
   #f-port { width: 96px; }
   .inline { display: flex; align-items: center; gap: 10px; }
   #msg { color: var(--muted); font-size: 12px; margin-top: 14px; min-height: 18px; }
+  .btn {
+    background: var(--surface-2); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 13px; cursor: pointer; font: inherit; white-space: nowrap;
+  }
+  .btn:hover { border-color: var(--red); color: var(--red); }
 </style>
 </head>
 <body>
@@ -92,6 +97,15 @@
     <button id="us-edit" style="background: var(--surface-2); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 7px 13px; cursor: pointer; font: inherit">Open editor</button>
   </div>
   <div id="us-list"></div>
+
+  <div class="field">
+    <div class="lbl"><b>Import cookies</b><small>Netscape cookies.txt exported from another browser (e.g. Brave)</small></div>
+    <div class="inline">
+      <input id="f-cookies" type="text" spellcheck="false" autocomplete="off"
+        style="width: 250px" placeholder="path to cookies.txt (e.g. ~/Downloads/cookies.txt)" />
+      <button id="btn-cookies" class="btn">Import</button>
+    </div>
+  </div>
 
   <div class="field">
     <div class="lbl"><b>Startup</b><small>What to show when the browser launches</small></div>
@@ -172,6 +186,22 @@
   $('f-abd').addEventListener('change', () => save({ downloadsUseAbd: $('f-abd').checked }));
   $('f-port').addEventListener('change', () => save({ downloadsPort: $('f-port').value }));
   $('f-startup').addEventListener('change', () => save({ startup: $('f-startup').value }));
+
+  $('btn-cookies').addEventListener('click', async () => {
+    const path = $('f-cookies').value.trim();
+    if (!path) { say('Give the path to a cookies.txt file first'); return; }
+    $('btn-cookies').disabled = true;
+    try {
+      const r = await api.call('import-cookies', path);
+      if (r && r.error && !r.imported) say('Import failed: ' + r.error);
+      else say('Imported ' + (r?.imported || 0) + ' cookies' + (r?.failed ? ' (' + r.failed + ' skipped)' : ''));
+      if (r?.imported) $('f-cookies').value = '';
+    } catch (e) {
+      say('Import failed: ' + e.message);
+    } finally {
+      $('btn-cookies').disabled = false;
+    }
+  });
 
   async function renderScripts() {
     let scripts = [];

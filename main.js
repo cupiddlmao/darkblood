@@ -82,6 +82,41 @@ if (!app.requestSingleInstanceLock()) {
   });
 }
 
+// DB_SELFTEST: temporary verification harness, removed before shipping
+async function runSelfTest() {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const mode = process.env.DB_SELFTEST;
+  try {
+    if (mode === 'cookies') {
+      const file = '/tmp/db-test-cookies.txt';
+      fs.writeFileSync(file, [
+        '# Netscape HTTP Cookie File',
+        '.example.com\tTRUE\t/\tFALSE\t1960000000\tdb_a\tvalueA',
+        '#HttpOnly_example.com\tTRUE\t/\tTRUE\t1960000000\tdb_b\tvalueB',
+        'garbage line without tabs'
+      ].join('\n'));
+      const res = await win.webContents.executeJavaScript(
+        'window.darkblood.settingsImportCookies(' + JSON.stringify(file) + ')');
+      console.log('[selftest] import =', JSON.stringify(res));
+      const all = await session.fromPartition('persist:main').cookies.get({});
+      const mine = all.filter((c) => c.name.startsWith('db_'));
+      console.log('[selftest] readback =', JSON.stringify(mine.map((c) => ({
+        name: c.name, value: c.value, domain: c.domain, path: c.path,
+        secure: c.secure, httpOnly: c.httpOnly, exp: c.expirationDate
+      }))));
+      for (const c of mine) {
+        await session.fromPartition('persist:main').cookies.remove(
+          (c.secure ? 'https' : 'http') + '://' + c.domain.replace(/^\./, '') + c.path, c.name);
+      }
+      console.log('[selftest] cleaned =', (await session.fromPartition('persist:main').cookies.get({})).filter((c) => c.name.startsWith('db_')).length);
+    }
+  } catch (e) {
+    console.log('[selftest] error =', e && e.stack || e);
+  }
+  console.log('[selftest] done');
+  setTimeout(() => app.quit(), 300);
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1280,
@@ -100,6 +135,7 @@ function createWindow() {
   });
   win.loadURL('dbapp://browser/index.html');
   win.once('ready-to-show', () => win.show());
+  win.once('ready-to-show', () => { if (process.env.DB_SELFTEST) runSelfTest(); });
 
   rendererReady = false;   // fresh renderer: queue handoffs until it asks
   win.on('closed', () => { win = null; rendererReady = false; });
@@ -303,6 +339,52 @@ ipcMain.handle('zoom:set', (_e, host, factor) => {
   saveSettings();
   return f;
 });
+
+// ---------- cookies import (bootstrap a session from another browser) ----------
+// Netscape cookies.txt, the format every "export cookies" extension writes:
+//   domain \t includeSubdomains \t path \t secure \t expiry \t name \t value
+// Lines starting with '#' are comments EXCEPT '#HttpOnly_<domain>' — those are
+// real cookies (Google's auth cookies are httpOnly), so they are imported too.
+async function importCookies(file) {
+  const out = { imported: 0, failed: 0, error: '' };
+  let text;
+  try {
+    const p = String(file || '').trim().replace(/^~(?=\/)/, os.homedir());
+    if (!p) { out.error = 'No file path given'; return out; }
+    text = fs.readFileSync(p, 'utf8');
+  } catch (e) {
+    out.error = e.message;
+    return out;
+  }
+  const sess = session.fromPartition('persist:main');
+  for (const raw of text.split(/\r?\n/)) {
+    let line = raw.trim();
+    if (!line) continue;
+    let httpOnly = false;
+    if (/^#HttpOnly_/i.test(line)) { httpOnly = true; line = line.replace(/^#HttpOnly_/i, ''); }
+    else if (line.startsWith('#')) continue;
+    const f = line.split('\t');
+    if (f.length < 7) { if (f.length > 1) out.failed++; continue; }
+    const [domain, , cpath, secureFlag, expiry, name, ...rest] = f;
+    const value = rest.join('\t');
+    if (!domain || !name) { out.failed++; continue; }
+    const secure = String(secureFlag).trim().toUpperCase() === 'TRUE';
+    // a leading dot marks a domain cookie: keep it in `domain`, the url host must not have it
+    const host = domain.replace(/^\./, '');
+    const cookie = {
+      url: (secure ? 'https' : 'http') + '://' + host + (cpath || '/'),
+      name, value, domain, path: cpath || '/', httpOnly
+    };
+    if (secure) cookie.secure = true;
+    const exp = Number(expiry);
+    if (Number.isFinite(exp) && exp > 0) cookie.expirationDate = exp;
+    try { await sess.cookies.set(cookie); out.imported++; }
+    catch (e) { out.failed++; if (!out.error) out.error = e.message; }
+  }
+  console.log('[cookies] imported', out.imported, 'failed', out.failed, out.error || '');
+  return out;
+}
+ipcMain.handle('cookies:import', (_e, file) => importCookies(file));
 
 // ---------- bookmarks + history ----------
 
