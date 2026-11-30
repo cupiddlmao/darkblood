@@ -713,40 +713,78 @@ const storeModeOnce = () => {
   }
   return storeMode;
 };
+// A vault that exists but cannot be read is NOT an empty vault. When readStore
+// answered [] here (as it used to), a later harvest/import merged fresh entries
+// into "nothing" and wrote that back over the only copy — losing every stored
+// passkey. Missing file = empty; anything else = throw.
+class StoreError extends Error {}
+
 const readStore = (file) => {
   let buf;
-  try { buf = fs.readFileSync(file); } catch { return []; }
+  try {
+    buf = fs.readFileSync(file);
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw new StoreError('cannot read ' + path.basename(file) + ': ' + e.message);
+  }
+  if (!buf.length) return [];
   let text;
-  if (buf.length && buf[0] === STORE_MARK) {
-    try { text = safeStorage.decryptString(Buffer.from(buf.slice(1).toString('utf8'), 'base64')); }
-    catch (e) { console.log('[store] decrypt:', e.message); return []; }
+  if (buf[0] === STORE_MARK) {
+    try {
+      text = safeStorage.decryptString(Buffer.from(buf.slice(1).toString('utf8'), 'base64'));
+    } catch (e) {
+      throw new StoreError(path.basename(file) +
+        ' is encrypted but the OS keyring could not decrypt it (' + (e.message || e) + ')');
+    }
   } else {
     text = buf.toString('utf8');
   }
-  try { return JSON.parse(text); } catch { return []; }
-};
-const writeStore = (file, list) => {
-  const json = JSON.stringify(list, null, 2);
   try {
-    if (safeStorage.isEncryptionAvailable()) {
-      const blob = safeStorage.encryptString(json).toString('base64');
-      writeFileAtomic(file, Buffer.concat([
-        Buffer.from([STORE_MARK]), Buffer.from(blob, 'utf8')
-      ]));
-      fs.chmodSync(file, 0o600);
-    } else {
-      writeFileAtomic(file, json);
-      fs.chmodSync(file, 0o600);
-    }
-  } catch (e) { console.log('[store] write:', e.message); }
+    return JSON.parse(text);
+  } catch (e) {
+    throw new StoreError(path.basename(file) + ' is corrupt: ' + e.message);
+  }
 };
+
+// Writes must not be able to destroy the vault either:
+//  * an encrypted file is never rewritten while the keyring is unavailable;
+//    that would replace the ciphertext with plaintext private keys on disk
+//  * a passkey write may not empty a non-empty vault unless the caller owns
+//    that decision (deleting the last passkey passes allowEmpty)
+//  * the previous copy is kept as .bak beside the atomically replaced file
+const writeStore = (file, list, opts = {}) => {
+  const { isPasskeys = false, allowEmpty = true } = opts;
+  const json = JSON.stringify(list, null, 2);
+  let existing = null;
+  try { existing = fs.readFileSync(file); } catch {}
+  const encrypted = !!(existing && existing.length && existing[0] === STORE_MARK);
+  if (encrypted && !safeStorage.isEncryptionAvailable()) {
+    throw new StoreError('refusing to rewrite ' + path.basename(file) +
+      ' in plaintext: it is encrypted and the OS keyring is unavailable');
+  }
+  if (isPasskeys && !allowEmpty && Array.isArray(list) && !list.length &&
+      existing && existing.length > 2) {
+    throw new StoreError('refusing to empty the passkey vault');
+  }
+  if (safeStorage.isEncryptionAvailable()) {
+    const blob = safeStorage.encryptString(json).toString('base64');
+    writeFileAtomicKeepBackup(file, Buffer.concat([
+      Buffer.from([STORE_MARK]), Buffer.from(blob, 'utf8')
+    ]));
+  } else {
+    writeFileAtomicKeepBackup(file, json);
+  }
+  fs.chmodSync(file, 0o600);
+  try { fs.chmodSync(file + '.bak', 0o600); } catch {}
+};
+
 const readPasskeys = () => {
   const list = readStore(PASSKEYS_FILE());
-  return Array.isArray(list)
-    ? list.filter((p) => p && p.id && p.rpId && p.privateKeyPkcs8B64)
-    : [];
+  if (!Array.isArray(list)) throw new StoreError('passkeys.json is not a list');
+  return list.filter((p) => p && p.id && p.rpId && p.privateKeyPkcs8B64);
 };
-const writePasskeys = (list) => writeStore(PASSKEYS_FILE(), list);
+const writePasskeys = (list, opts = {}) =>
+  writeStore(PASSKEYS_FILE(), list, { isPasskeys: true, allowEmpty: !!opts.allowEmpty });
 
 // a plaintext store from an earlier version is upgraded once, in place
 function migratePasskeyStore() {
@@ -756,8 +794,10 @@ function migratePasskeyStore() {
   if (!buf.length || buf[0] === STORE_MARK) return;
   const list = (() => { try { return JSON.parse(buf.toString('utf8')); } catch { return null; } })();
   if (!Array.isArray(list)) return;
-  writeStore(PASSKEYS_FILE(), list);
-  console.log('[passkey] migrated plaintext store -> encrypted (' + list.length + ' passkey(s))');
+  try {
+    writeStore(PASSKEYS_FILE(), list);
+    console.log('[passkey] migrated plaintext store -> encrypted (' + list.length + ' passkey(s))');
+  } catch (e) { console.log('[passkey] migration skipped:', e.message); }
 }
 const publicPasskey = (p) => ({ id: p.id, rpId: p.rpId, name: p.name, created: p.created });
 
@@ -827,7 +867,14 @@ async function harvestPasskeys(state) {
     ({ credentials } = await wc.debugger.sendCommand(
       'WebAuthn.getCredentials', { authenticatorId: state.authenticatorId }));
   } catch (e) { console.log('[passkey] getCredentials:', e.message); return []; }
-  const stored = readPasskeys();
+  let stored;
+  try { stored = readPasskeys(); }
+  catch (e) {
+    // never merge into a vault that could not be read: the write would replace
+    // the encrypted file with only the freshly harvested entries
+    console.log('[passkey] harvest skipped, vault unreadable:', e.message);
+    return [];
+  }
   const known = new Set(stored.map((p) => p.id));
   const fresh = [];
   for (const c of credentials || []) {
@@ -842,7 +889,8 @@ async function harvestPasskeys(state) {
     });
   }
   if (fresh.length) {
-    writePasskeys(stored.concat(fresh));
+    try { writePasskeys(stored.concat(fresh)); }
+    catch (e) { console.log('[passkey] harvest write failed:', e.message); return []; }
     console.log('[passkey] stored', fresh.length, 'new passkey(s):',
       fresh.map((p) => p.rpId).join(', '));
   }
@@ -890,7 +938,9 @@ async function addCredentialTo(state, p) {
 
 // a fresh authenticator has no credentials: replay the ones we saved
 async function restorePasskeys(state) {
-  const list = readPasskeys();
+  let list;
+  try { list = readPasskeys(); }
+  catch (e) { console.log('[passkey] restore skipped, vault unreadable:', e.message); return; }
   // newest first, so the credential a site would offer by default is the most
   // recent one for that account
   const ordered = list.slice().sort((a, b) => (b.created || 0) - (a.created || 0));
@@ -957,7 +1007,12 @@ const toB64u = (b64) => String(b64 || '')
   .split('+').join('-').split('/').join('_').replace(/=+$/, '');
 const passkeyMap = () => {
   const map = {};
-  for (const p of readPasskeys()) {
+  let list;
+  // runs for every page that is about to load: a vault problem must not break
+  // identity injection, but it must be visible in the log
+  try { list = readPasskeys(); }
+  catch (e) { console.log('[passkey] map skipped, vault unreadable:', e.message); return map; }
+  for (const p of list) {
     (map[p.rpId] = map[p.rpId] || []).push({
       id: toB64u(p.id),
       userHandle: toB64u(p.userHandleB64)
@@ -975,7 +1030,9 @@ ipcMain.handle('passkey:refresh', async () => {
 ipcMain.handle('passkey:delete', async (_e, id) => {
   const list = readPasskeys();
   const next = list.filter((p) => p.id !== id);
-  if (next.length !== list.length) writePasskeys(next);
+  // deleting the last passkey is a legitimate way to empty the vault, so this
+  // path owns that decision (see the empty-list guard in writeStore)
+  if (next.length !== list.length) writePasskeys(next, { allowEmpty: true });
   for (const state of [...authenticators.values()]) {
     try {
       await state.wc.debugger.sendCommand('WebAuthn.removeCredential', {
@@ -1226,7 +1283,9 @@ async function importPasskeys(file) {
   out.total = found.length;
   if (!found.length) { out.error = 'no passkeys in that export'; return out; }
 
-  const stored = readPasskeys();
+  let stored;
+  try { stored = readPasskeys(); }
+  catch (e) { out.error = 'passkey vault is unreadable: ' + e.message; return out; }
   const seen = new Set(stored.map((p) => p.id));
   const fresh = [];
   for (const { pk, name } of found) {
@@ -1239,7 +1298,8 @@ async function importPasskeys(file) {
     out.entries.push({ rpId: conv.entry.rpId, name: conv.entry.name });
   }
   if (fresh.length) {
-    writePasskeys(stored.concat(fresh));   // encrypted at rest, same path as a harvest
+    try { writePasskeys(stored.concat(fresh)); }   // encrypted at rest, same path as a harvest
+    catch (e) { out.error = 'could not save passkeys: ' + e.message; return out; }
     for (const state of [...authenticators.values()]) {
       for (const p of fresh) await addCredentialTo(state, p);
     }
