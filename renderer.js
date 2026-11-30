@@ -1514,24 +1514,29 @@ const SCRIPTS_URL = new URL('scripts.html', window.location.href).href;
 
 // GM values are preloaded as a JSON blob so GM_getValue can stay synchronous;
 // writes queue in the page and the host flushes them to main (see startGmFlush).
-// The globals are re-bound before each script's code runs, so a script that only
-// touches GM_* while it loads sees its own namespace.
+//
+// The script's code runs INSIDE this closure (see the end of gmShim), so its
+// bare GM_* names resolve to these per-script bindings instead of page globals:
+// a script that calls GM_setValue after an await still writes to its own bucket.
+// window.GM_* stays defined only for crude scripts that spell out
+// `window.GM_*`; those still see whichever script ran last.
 function gmShim(script) {
   return `(() => {
   const sid = ${JSON.stringify(script.id)};
   const store = ${JSON.stringify(script.values || {})};
   window.__dbGmOutbox = window.__dbGmOutbox || [];
   window.unsafeWindow = window.unsafeWindow || window;
-  window.GM_addStyle = (css) => {
+  const unsafeWindow = window;
+  const GM_addStyle = (css) => {
     const s = document.createElement('style');
     s.textContent = css;
     (document.head || document.documentElement).appendChild(s);
     return s;
   };
-  window.GM_getValue = (k, d) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : d);
-  window.GM_setValue = (k, v) => { store[k] = v; window.__dbGmOutbox.push({ s: sid, k, v }); };
-  window.GM_deleteValue = (k) => { delete store[k]; window.__dbGmOutbox.push({ s: sid, k, v: null }); };
-  window.GM_listValues = () => Object.keys(store);
+  const GM_getValue = (k, d) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : d);
+  const GM_setValue = (k, v) => { store[k] = v; window.__dbGmOutbox.push({ s: sid, k, v }); };
+  const GM_deleteValue = (k) => { delete store[k]; window.__dbGmOutbox.push({ s: sid, k, v: null }); };
+  const GM_listValues = () => Object.keys(store);
 
   // ---- GM_xmlhttpRequest ------------------------------------------------
   // The page's own XHR/fetch is bound by CORS, so a request is queued in
@@ -1609,7 +1614,7 @@ function gmShim(script) {
     gmFire(d, 'onload', res);
   };
   window.__dbGmResult = gmDone;
-  window.GM_xmlhttpRequest = (details) => {
+  const GM_xmlhttpRequest = (details) => {
     const d = details || {};
     const id = ++gm.seq;
     const h = { d, done: false, aborted: false };
@@ -1658,6 +1663,17 @@ function gmShim(script) {
       }
     };
   };
+
+  // page globals for crude scripts only — the code below binds GM_* lexically
+  window.GM_addStyle = GM_addStyle;
+  window.GM_getValue = GM_getValue;
+  window.GM_setValue = GM_setValue;
+  window.GM_deleteValue = GM_deleteValue;
+  window.GM_listValues = GM_listValues;
+  window.GM_xmlhttpRequest = GM_xmlhttpRequest;
+
+  // ---- the script itself: same closure, so GM_* cannot change under it ----
+  ${String(script.code || '')}
 })();`;
 }
 
@@ -1682,8 +1698,8 @@ async function injectUserScripts(webview) {
         ' window.__dbScriptsInjected[k] = 1; return true; })()', false);
     } catch { continue; }
     if (!fresh) continue;
-    try { await webview.executeJavaScript(gmShim(s), false); } catch {}
-    try { await webview.executeJavaScript(s.code, false); }
+    // shim and code are one script: the code must run inside the shim closure
+    try { await webview.executeJavaScript(gmShim(s), false); }
     catch (e) { console.log('[userscript]', s.name, e.message); }
   }
 }
