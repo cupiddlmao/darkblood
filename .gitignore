@@ -22,3 +22,5 @@ Thumbs.db
 .env
 .env.local
 *.pem
+__pycache__/
+*.pyc
