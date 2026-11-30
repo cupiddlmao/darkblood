@@ -705,10 +705,20 @@ ipcMain.handle('cookies:import', (_e, file) => importCookies(file));
 // the two are always distinguishable. Without a keyring it stays plaintext.
 const PASSKEYS_FILE = () => DATA('passkeys.json');
 const STORE_MARK = 0x45;               // 'E'
+// safeStorage.isEncryptionAvailable() is deprecated in Electron 45: every
+// store write consulted it and earned a deprecation notice. There is no
+// non-async replacement (isAsyncEncryptionAvailable() would make every store
+// read/write async), and availability cannot change during a process
+// lifetime — so consult it exactly once.
+let encryptionAvailable = null;
+const canEncrypt = () => {
+  if (encryptionAvailable === null) encryptionAvailable = safeStorage.isEncryptionAvailable();
+  return encryptionAvailable;
+};
 let storeMode = '';                    // 'encrypted' | 'plain'
 const storeModeOnce = () => {
   if (!storeMode) {
-    storeMode = safeStorage.isEncryptionAvailable() ? 'encrypted' : 'plain';
+    storeMode = canEncrypt() ? 'encrypted' : 'plain';
     console.log('[passkey] store:', storeMode);
   }
   return storeMode;
@@ -758,7 +768,7 @@ const writeStore = (file, list, opts = {}) => {
   let existing = null;
   try { existing = fs.readFileSync(file); } catch {}
   const encrypted = !!(existing && existing.length && existing[0] === STORE_MARK);
-  if (encrypted && !safeStorage.isEncryptionAvailable()) {
+  if (encrypted && !canEncrypt()) {
     throw new StoreError('refusing to rewrite ' + path.basename(file) +
       ' in plaintext: it is encrypted and the OS keyring is unavailable');
   }
@@ -766,7 +776,7 @@ const writeStore = (file, list, opts = {}) => {
       existing && existing.length > 2) {
     throw new StoreError('refusing to empty the passkey vault');
   }
-  if (safeStorage.isEncryptionAvailable()) {
+  if (canEncrypt()) {
     const blob = safeStorage.encryptString(json).toString('base64');
     writeFileAtomicKeepBackup(file, Buffer.concat([
       Buffer.from([STORE_MARK]), Buffer.from(blob, 'utf8')
