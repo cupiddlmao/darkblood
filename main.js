@@ -35,6 +35,21 @@ const fs = require('fs');
 const os = require('os');
 const { ElectronBlocker } = require('@ghostery/adblocker-electron');
 
+// The profile has always lived in <config>/darkblood-browser: every file the app
+// saves, the README and scripts/import-brave.py all point there. package.json was
+// renamed to "darkblood" for the project metadata, and Electron derives its
+// default userData from that name — so the next start quietly opened a brand-new
+// empty profile and left history, session, bookmarks and the encrypted passkey
+// vault behind. Pin the established directory so a metadata rename can never move
+// the profile (and orphan the vault) again.
+const PROFILE_DIR = path.join(app.getPath('appData'), 'darkblood-browser');
+try {
+  fs.mkdirSync(PROFILE_DIR, { recursive: true });
+  app.setPath('userData', PROFILE_DIR);
+} catch (e) {
+  console.log('[profile] could not pin userData:', e.message);
+}
+
 // NOTE: do not force ozone-platform=wayland — with the proprietary NVIDIA driver
 // Chromium's GPU process renders a black window. Default (XWayland) works.
 // background tabs shouldn't get throttled into uselessness
