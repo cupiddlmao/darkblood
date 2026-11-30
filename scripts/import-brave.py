@@ -4,6 +4,11 @@
 Reads ~/.config/BraveSoftware/Brave-Browser/Default/{Bookmarks,History}.
 Safe to re-run: existing darkblood entries are kept and duplicates skipped.
 History is copied to /tmp first because Brave locks its SQLite while running.
+
+Usage:
+  import-brave.py              bookmarks and history
+  import-brave.py bookmarks    bookmarks only
+  import-brave.py history      history only
 """
 import json, os, shutil, sqlite3, time, sys
 
@@ -32,47 +37,54 @@ def walk(node, out):
     for c in node.get('children', []) or []:
         walk(c, out)
 
-bookmarks = load('bookmarks.json')
-have = {norm(b['url']) for b in bookmarks}
-src = os.path.join(BRAVE, 'Bookmarks')
-added_b = 0
-if os.path.exists(src):
-    with open(src) as f:
-        tree = json.load(f)['roots']
-    flat = []
-    for root in tree.values():
-        if isinstance(root, dict):
-            walk(root, flat)
-    for e in flat:
-        if norm(e['url']) not in have:
-            bookmarks.append({'url': e['url'], 'title': e['name'], 'ts': int(time.time() * 1000), 'scrollY': 0})
-            have.add(norm(e['url']))
-            added_b += 1
-    save('bookmarks.json', bookmarks)
-print(f'bookmarks: +{added_b} imported, {len(bookmarks)} total')
+what = sys.argv[1].lower() if len(sys.argv) > 1 else 'all'
+if what not in ('all', 'bookmarks', 'history'):
+    print(__doc__)
+    sys.exit(1)
+
+if what in ('all', 'bookmarks'):
+    bookmarks = load('bookmarks.json')
+    have = {norm(b['url']) for b in bookmarks}
+    src = os.path.join(BRAVE, 'Bookmarks')
+    added_b = 0
+    if os.path.exists(src):
+        with open(src) as f:
+            tree = json.load(f)['roots']
+        flat = []
+        for root in tree.values():
+            if isinstance(root, dict):
+                walk(root, flat)
+        for e in flat:
+            if norm(e['url']) not in have:
+                bookmarks.append({'url': e['url'], 'title': e['name'], 'ts': int(time.time() * 1000), 'scrollY': 0})
+                have.add(norm(e['url']))
+                added_b += 1
+        save('bookmarks.json', bookmarks)
+    print(f'bookmarks: +{added_b} imported, {len(bookmarks)} total')
 
 # ---------- history ----------
-have_h = {norm(h['url']) for h in load('history.json')}
-history = load('history.json')
-added_h = 0
-src = os.path.join(BRAVE, 'History')
-if os.path.exists(src):
-    tmp = '/tmp/darkblood-brave-history'
-    shutil.copy(src, tmp)  # brave keeps the file locked; read the copy
-    con = sqlite3.connect(tmp)
-    rows = con.execute('SELECT url, title, last_visit_time FROM urls WHERE url LIKE "http%"').fetchall()
-    con.close()
-    os.remove(tmp)
-    # chrome epoch: microseconds since 1601
-    CHROME_EPOCH = 11644473600
-    for url, title, lvt in rows:
-        if norm(url) in have_h:
-            continue
-        ts = int((lvt / 1_000_000 - CHROME_EPOCH) * 1000) if lvt else int(time.time() * 1000)
-        history.append({'url': url, 'title': title or url, 'ts': max(0, ts)})
-        have_h.add(norm(url))
-        added_h += 1
-    history.sort(key=lambda h: h['ts'])
-    history = history[-HISTORY_MAX:]
-    save('history.json', history)
-print(f'history: +{added_h} imported, {len(history)} total')
+if what in ('all', 'history'):
+    have_h = {norm(h['url']) for h in load('history.json')}
+    history = load('history.json')
+    added_h = 0
+    src = os.path.join(BRAVE, 'History')
+    if os.path.exists(src):
+        tmp = '/tmp/darkblood-brave-history'
+        shutil.copy(src, tmp)  # brave keeps the file locked; read the copy
+        con = sqlite3.connect(tmp)
+        rows = con.execute('SELECT url, title, last_visit_time FROM urls WHERE url LIKE "http%"').fetchall()
+        con.close()
+        os.remove(tmp)
+        # chrome epoch: microseconds since 1601
+        CHROME_EPOCH = 11644473600
+        for url, title, lvt in rows:
+            if norm(url) in have_h:
+                continue
+            ts = int((lvt / 1_000_000 - CHROME_EPOCH) * 1000) if lvt else int(time.time() * 1000)
+            history.append({'url': url, 'title': title or url, 'ts': max(0, ts)})
+            have_h.add(norm(url))
+            added_h += 1
+        history.sort(key=lambda h: h['ts'])
+        history = history[-HISTORY_MAX:]
+        save('history.json', history)
+    print(f'history: +{added_h} imported, {len(history)} total')

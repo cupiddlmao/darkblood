@@ -80,11 +80,13 @@ main.js      browser process — windows, shields, menus, passkeys, downloads
 preload.js   the contextBridge the UI talks to
 renderer.js  the shell UI: tab strip, omnibox, toasts, webview wiring
 hooks.js     code injected into pages (identity surface, shared by tabs and popups)
+lib/store.js atomic writes for the files that hold your state
 index.html   the shell
 newtab.html  start page
 settings.html  settings, userscripts, passkeys, import
 history.html browsing history
 scripts.html userscript editor
+tests/       storage tests (npm test)
 ```
 
 Pages are served over a privileged `dbapp://` scheme instead of `file://`, so

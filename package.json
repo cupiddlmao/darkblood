@@ -4,7 +4,8 @@
   "description": "A small, opinionated Electron browser for Linux \u2014 real ad blocking, built-in passkeys, userscripts",
   "main": "main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "test": "node tests/store.test.js"
   },
   "devDependencies": {
     "electron": "45.5.0"

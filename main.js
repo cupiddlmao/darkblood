@@ -360,19 +360,33 @@ let saveTimer = null;
 // duplicate nor corrupt the saved session (documented limitation: a detached
 // tab is not part of session restore until it is closed in its own window).
 const isPrimarySender = (e) => BrowserWindow.fromWebContents(e.sender) === win;
+// The renderer reads the session once at startup and then owns the file.
+// Until that read happened, a save would be the shell reporting the tabs it
+// has *so far* (usually none) and would wipe the session we are about to
+// restore - so saves are ignored until the session has been read.
+let sessionRead = false;
 ipcMain.handle('session:get', (e) => {
   if (!isPrimarySender(e)) return [];
   const t = process.uptime() * 1000;
   let out = [];
   try { out = JSON.parse(fs.readFileSync(SESSION_FILE(), 'utf8')); } catch { out = []; }
-  trace('io:session-get ' + (process.uptime() * 1000 - t).toFixed(1) + 'ms tabs=' + (Array.isArray(out) ? out.length : 0));
+  if (!Array.isArray(out)) out = [];
+  if (!out.length) {
+    try {
+      const bak = JSON.parse(fs.readFileSync(SESSION_FILE() + '.bak', 'utf8'));
+      if (Array.isArray(bak) && bak.length) out = bak;
+    } catch {}
+  }
+  sessionRead = true;
+  trace('io:session-get ' + (process.uptime() * 1000 - t).toFixed(1) + 'ms tabs=' + out.length);
   return out;
 });
 ipcMain.on('session:save', (e, tabs) => {
   if (!isPrimarySender(e)) return;
+  if (!sessionRead) return;   // still starting up: would overwrite the session
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    try { fs.writeFileSync(SESSION_FILE(), JSON.stringify(tabs)); } catch {}
+    try { writeFileAtomicKeepBackup(SESSION_FILE(), JSON.stringify(tabs)); } catch {}
   }, 300);
 });
 
@@ -536,7 +550,12 @@ async function startShieldEngine() {
 
 // ---------- settings ----------
 const DATA = (f) => path.join(app.getPath('userData'), f);
-const readJson = (f, fallback) => { try { return JSON.parse(fs.readFileSync(DATA(f), 'utf8')); } catch { return fallback; } };
+// A plain write can be cut in half by a crash or a full disk, and a
+// truncated file reads back as "no bookmarks", "no session", "no settings" -
+// the browser looks like it forgot everything. The helpers in lib/store.js
+// write atomically and keep the previous good copy as a fallback.
+const { writeFileAtomic, writeFileAtomicKeepBackup, readJsonFile } = require('./lib/store.js');
+const readJson = (f, fallback) => readJsonFile(DATA(f), fallback);
 // one debounce per file — a single shared timer let a history write cancel a
 // pending bookmarks write (losing saved scroll positions)
 const saveTimers = new Map();
@@ -544,7 +563,7 @@ const writeJsonSoon = (f, data) => {
   clearTimeout(saveTimers.get(f));
   saveTimers.set(f, setTimeout(() => {
     saveTimers.delete(f);
-    try { fs.writeFileSync(DATA(f), JSON.stringify(data)); } catch {}
+    try { writeFileAtomicKeepBackup(DATA(f), JSON.stringify(data)); } catch {}
   }, 500));
 };
 
@@ -568,7 +587,7 @@ const tSettings = process.uptime() * 1000;
 let settings = { ...SETTINGS_DEFAULTS, ...readJson('settings.json', {}) };
 trace('io:settings-read ' + (process.uptime() * 1000 - tSettings).toFixed(1) + 'ms');
 const saveSettings = () => {
-  try { fs.writeFileSync(DATA('settings.json'), JSON.stringify(settings, null, 2)); } catch {}
+  try { writeFileAtomicKeepBackup(DATA('settings.json'), JSON.stringify(settings, null, 2)); } catch {}
 };
 // what the settings page and the host renderer see: the stored values plus
 // the derived search template, so only main.js knows the engine URLs
@@ -696,11 +715,13 @@ const writeStore = (file, list) => {
   try {
     if (safeStorage.isEncryptionAvailable()) {
       const blob = safeStorage.encryptString(json).toString('base64');
-      fs.writeFileSync(file, Buffer.concat([
+      writeFileAtomic(file, Buffer.concat([
         Buffer.from([STORE_MARK]), Buffer.from(blob, 'utf8')
-      ]), { mode: 0o600 });
+      ]));
+      fs.chmodSync(file, 0o600);
     } else {
-      fs.writeFileSync(file, json, { mode: 0o600 });
+      writeFileAtomic(file, json);
+      fs.chmodSync(file, 0o600);
     }
   } catch (e) { console.log('[store] write:', e.message); }
 };
@@ -1344,7 +1365,7 @@ const urlMatches = (pattern, url) => {
 ipcMain.handle('us:get', () => usScripts());
 ipcMain.handle('us:save', (_e, scripts) => {
   if (!Array.isArray(scripts)) return false;
-  try { fs.writeFileSync(DATA('userscripts.json'), JSON.stringify(scripts, null, 2)); }
+  try { writeFileAtomicKeepBackup(DATA('userscripts.json'), JSON.stringify(scripts, null, 2)); }
   catch { return false; }
   return true;
 });
@@ -1362,7 +1383,7 @@ ipcMain.on('us:gm-set', (_e, key, val, scriptId) => {
   const all = readJson('gmstore.json', {});
   const bag = all[scriptId] = all[scriptId] || {};
   if (val === null) delete bag[key]; else bag[key] = val;
-  try { fs.writeFileSync(DATA('gmstore.json'), JSON.stringify(all)); } catch {}
+  try { writeFileAtomicKeepBackup(DATA('gmstore.json'), JSON.stringify(all)); } catch {}
 });
 
 // ---------- GM_xmlhttpRequest --------------------------------------------

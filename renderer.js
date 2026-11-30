@@ -2044,9 +2044,14 @@ window.addEventListener('beforeunload', scheduleSave);
   // never let the first guest measure the pre-maximize window
   await waitForStartWidth();
   let saved = [];
+  // always read the session file, even when we are told to start fresh: the
+  // read is what tells the browser we are past startup, and until then it
+  // refuses to overwrite the saved session with our half-built tab list
+  try { saved = (await window.darkblood?.sessionGet?.()) || []; } catch {}
   if (prefs.startup !== 'fresh') {
-    try { saved = (await window.darkblood?.sessionGet?.()) || []; } catch {}
     saved = saved.filter((t) => t.url && !isInternalUrl(t.url)).slice(0, 20);
+  } else {
+    saved = [];
   }
   if (saved.length) {
     // pinned tabs first, order preserved inside each group
