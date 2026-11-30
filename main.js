@@ -762,33 +762,49 @@ async function harvestPasskeys(state) {
 async function addCredentialTo(state, p) {
   const wc = state?.wc;
   if (!wc || wc.isDestroyed() || !wc.debugger.isAttached()) return false;
+  const add = (resident) => wc.debugger.sendCommand('WebAuthn.addCredential', {
+    authenticatorId: state.authenticatorId,
+    credential: {
+      credentialId: p.id,
+      // NOTE: the protocol's Credential type spells this isResidentCredential
+      // (not isResidentKey); sending the wrong name is rejected as
+      // "Invalid parameters" for the missing required field
+      isResidentCredential: resident,
+      rpId: p.rpId,
+      userHandle: p.userHandleB64 || '',
+      privateKey: p.privateKeyPkcs8B64,
+      signCount: 0
+    }
+  });
   try {
-    await wc.debugger.sendCommand('WebAuthn.addCredential', {
-      authenticatorId: state.authenticatorId,
-      credential: {
-        credentialId: p.id,
-        // NOTE: the protocol's Credential type spells this isResidentCredential
-        // (not isResidentKey); sending the wrong name is rejected as
-        // "Invalid parameters" for the missing required field
-        isResidentCredential: true,
-        rpId: p.rpId,
-        userHandle: p.userHandleB64 || '',
-        privateKey: p.privateKeyPkcs8B64,
-        signCount: 0
-      }
-    });
+    await add(true);
     return true;
   } catch (e) {
-    console.log('[passkey] addCredential failed:', p.rpId || p.id, e.message);
-    return false;
+    // Chromium keeps a single discoverable credential per (rpId, userHandle),
+    // so a second passkey for the same account is rejected. It still works as
+    // a non-discoverable credential, which is enough: the page hook always
+    // sends an explicit allow-list, so the intended credential is the one the
+    // authenticator signs with.
+    try {
+      await add(false);
+      console.log('[passkey] added non-discoverable (duplicate account):', p.rpId, p.name);
+      return true;
+    } catch (e2) {
+      console.log('[passkey] addCredential failed:', p.rpId || p.id,
+        '| resident:', e.message, '| non-resident:', e2.message);
+      return false;
+    }
   }
 }
 
 // a fresh authenticator has no credentials: replay the ones we saved
 async function restorePasskeys(state) {
   const list = readPasskeys();
+  // newest first, so the credential a site would offer by default is the most
+  // recent one for that account
+  const ordered = list.slice().sort((a, b) => (b.created || 0) - (a.created || 0));
   let ok = 0;
-  for (const p of list) if (await addCredentialTo(state, p)) ok++;
+  for (const p of ordered) if (await addCredentialTo(state, p)) ok++;
   if (list.length) console.log('[passkey] restored', ok + '/' + list.length, 'passkey(s)');
 }
 
@@ -1987,13 +2003,22 @@ function wireGuest(contents, opts = {}) {
       }, 1500);
     }
   });
-  // a login/signup page finishing a create() lands here: collect the new passkey
-  contents.on('did-navigate', (_e, url) => {
-    if (!/(accounts\.google\.com|signin|login)/i.test(url || '')) return;
+  // A page that finished a create() lands here: collect the new passkey. The
+  // page hook reports most creates, but a page whose script runs before
+  // dom-ready (an inline script, for example) creates the credential before
+  // the hook is installed - harvesting on navigation catches those too, on
+  // any site, not only on the login pages.
+  contents.on('did-navigate', () => {
     setTimeout(() => {
       const state = authenticators.get(contents.id);
       if (state) harvestPasskeys(state);
-    }, 4000);
+    }, 1500);
+  });
+  contents.on('did-stop-loading', () => {
+    setTimeout(() => {
+      const state = authenticators.get(contents.id);
+      if (state) harvestPasskeys(state);
+    }, 800);
   });
   contents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown' || !input.control || input.key !== '0') return;
