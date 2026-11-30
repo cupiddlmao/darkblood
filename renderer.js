@@ -43,11 +43,15 @@ function createTab(url = NEW_TAB, opts = {}) {
 }
 
 // build + wire a webview for a tab (also used to wake a sleeping tab)
-function attachWebview(tab, url) {
-  // a fresh guest has no window.__sbSegs; forget what the old one knew
-  tab.sbVideo = null;
-  tab.sbSegs = null;
+function attachWebview(tab, url, opts = {}) {
+  // a fresh guest has no window.__sbSegs; a wake keeps the segments it already
+  // fetched, because the tab's url did not change while it was asleep
+  if (!opts.keepSegs) {
+    tab.sbVideo = null;
+    tab.sbSegs = null;
+  }
   tab.extRegistered = false;   // a new webview is a new webContents id
+  tab.audio = false;           // a new guest starts silent; media events update this
   const webview = document.createElement('webview');
   // without this Chromium blocks window.open() before any handler runs, so
   // OAuth/passkey popups silently returned null; main.js routes every request
@@ -76,6 +80,15 @@ function attachWebview(tab, url) {
   });
   webview.addEventListener('page-title-updated', (e) => { tab.title = e.title; renderTabs(); });
   webview.addEventListener('page-favicon-updated', (e) => { tab.favicon = e.favUrl; renderTabs(); });
+  // media events are the cheap playback signal for sleeping: a tab making sound
+  // must never be parked, and a background tab that starts making sound gets a
+  // click-to-focus notice instead of being parked silently (maybeAnnounceAudio)
+  webview.addEventListener('media-started-playing', () => {
+    noteAudio(tab, webview);
+    // audibility can lag the event by a tick on some pages
+    setTimeout(() => { if (tab.webview === webview) noteAudio(tab, webview); }, 400);
+  });
+  webview.addEventListener('media-paused', () => { tab.audio = false; });
   webview.addEventListener('did-navigate', (e) => {
     if (e.url.startsWith('dbapp://')) return;   // internal pages: newtab, scripts
     if (e.url.startsWith('file://') && e.url.endsWith('newtab.html')) return;
@@ -299,12 +312,73 @@ async function waitForStartWidth() {
 
 /* ---------- tab sleeping ---------- */
 
-// park background tabs after the configured number of minutes
-const sleepAfterMs = () => (prefs.sleepMinutes || 15) * 60 * 1000;
+// park background tabs after the configured number of minutes.
+//   unset / invalid -> the 15-minute default
+//   0               -> never sleep
+//   -1 (any < 0)    -> sleep as soon as the tab is inactive
+// Only the existing prefs.sleepMinutes key is consumed: the settings page and
+// the IPC clamp belong to main/settings.html and are not touched here.
+function sleepThresholdMs() {
+  const raw = prefs.sleepMinutes;
+  if (raw === undefined || raw === null || raw === '') return 15 * 60 * 1000;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 15 * 60 * 1000;
+  if (n === 0) return Infinity;
+  if (n < 0) return 0;
+  return n * 60 * 1000;
+}
+
+function isAudible(webview) {
+  try { return !!webview.isCurrentlyAudible(); } catch { return false; }
+}
+
+// the event is the cheap signal, isCurrentlyAudible() is the authority used
+// again just before a guest is taken away (see sleepTab)
+function noteAudio(tab, webview) {
+  const audible = isAudible(webview);
+  tab.audio = audible;
+  if (audible) maybeAnnounceAudio(tab);
+}
+
+// browsers show a speaker mark; this is the host-side version: a toast with a
+// click that brings the tab forward. Throttled: one notice per tab per 15s, so
+// an autoplaying ad or a YouTube preview cannot spam the queue.
+function maybeAnnounceAudio(tab) {
+  if (tab.id === active) return;              // the user is already looking at it
+  const now = Date.now();
+  if (now - (tab.audioNotifiedAt || 0) < 15000) return;
+  tab.audioNotifiedAt = now;
+  const name = String(tab.title || 'a background tab').slice(0, 48);
+  hostToast('Audio playing in ' + name, () => {
+    if (tabs.includes(tab)) activate(tab.id);
+  });
+}
+
+// host timers that belong to one guest die with its element; clearing them here
+// makes a sleeping tab free immediately instead of on each timer's next tick
+function stopHostTimers(webview) {
+  for (const map of [pageTimers, relayTimers, gmTimers, gmXhrPumps]) {
+    const t = map.get(webview);
+    if (t) { clearInterval(t); map.delete(webview); }
+  }
+  if (webview._bootTimer) { clearTimeout(webview._bootTimer); webview._bootTimer = 0; }
+  clearTimeout(widthNudgeTimers.get(webview));
+  widthNudgeTimers.delete(webview);
+}
 
 function sleepTab(tab) {
-  if (tab.sleeping || !tab.webview) return;
+  if (!tab || tab.sleeping || !tab.webview) return;
+  // never park the tab in front of the user, a pinned tab, or one making sound
+  if (tab.id === active || tab.pinned || tab.audio) return;
+  // a page can start audio between the sweep's check and this call; the guest
+  // itself is the only authority at the moment its element goes away
+  if (isAudible(tab.webview)) return;
+  // freeze the last known page state first: the session, the strip and a later
+  // wake all read tab.url / tab.title / tab.favicon
+  try { const u = tab.webview.getURL(); if (u && !u.startsWith('dbapp://')) tab.url = u; } catch {}
   tab.sleeping = true;
+  clearTimeout(tab.scrollT);
+  stopHostTimers(tab.webview);
   tab.webview.remove();
   tab.webview = null;
   const ph = document.createElement('div');
@@ -315,6 +389,8 @@ function sleepTab(tab) {
   ph.addEventListener('click', () => wakeTab(tab));
   $('views').appendChild(ph);
   tab.placeholder = ph;
+  syncScrollSampler();
+  scheduleSave();          // the saved session keeps this tab's url + title
   renderTabs();
 }
 
@@ -323,7 +399,9 @@ function wakeTab(tab) {
   tab.sleeping = false;
   tab.placeholder?.remove();
   tab.placeholder = null;
-  tab.webview = attachWebview(tab, tab.url || NEW_TAB);
+  // keep the SponsorBlock cache: same url, so the segments already fetched for
+  // it are still the right ones (dom-ready re-applies them via pushSegments)
+  tab.webview = attachWebview(tab, tab.url || NEW_TAB, { keepSegs: true });
   activate(tab.id);
 }
 
@@ -334,14 +412,42 @@ function isPlayingMedia(tab) {
     .catch(() => false);
 }
 
-setInterval(async () => {
+// 0 means never: leave every tab awake and cheap (the sweep returns at once)
+async function sweepSleepingTabs() {
+  const now = Date.now();
   for (const t of tabs) {
-    if (t.id === active || t.sleeping || !t.webview) continue;
-    if (Date.now() - Math.max(t.lastActive || 0, t.created) < sleepAfterMs()) continue;
+    // re-read per tab: a live change to 0 (never) must also stop a sweep that
+    // was already mid-flight when the user changed the setting
+    const after = sleepThresholdMs();
+    if (!Number.isFinite(after)) return;
+    if (t.id === active || t.sleeping || !t.webview || t.pinned || t.audio) continue;
+    if (now - Math.max(t.lastActive || 0, t.created || 0) < after) continue;
+    // never park a tab that is playing media; the event flag can lag a guest
+    // that just started, so ask the guest before taking its element away
     if (await isPlayingMedia(t)) continue;
+    // the user may have switched to / pinned / woken it while we were asking
+    if (t.id === active || t.sleeping || !t.webview || t.pinned) continue;
     sleepTab(t);
   }
-}, 60000);
+}
+
+setInterval(sweepSleepingTabs, 15000);
+
+// -1 means "as soon as inactive": sweep when a switch settles instead of
+// waiting for the next interval tick. One timer, replaced on every switch.
+let quickSleepT = 0;
+function armQuickSleep() {
+  clearTimeout(quickSleepT);
+  if (sleepThresholdMs() !== 0) return;
+  quickSleepT = setTimeout(sweepSleepingTabs, 1000);
+}
+
+// a live sleepMinutes change (including 0 -> a real threshold) takes effect
+// without waiting for the next sweep interval
+function rearmSleeping() {
+  armQuickSleep();
+  if (sleepThresholdMs() !== Infinity) setTimeout(sweepSleepingTabs, 1500);
+}
 
 async function closeTab(id) {
   const i = tabs.findIndex((t) => t.id === id);
@@ -356,13 +462,41 @@ async function closeTab(id) {
   activate(tabs[Math.max(0, i - 1)].id);
 }
 
+// closeTab is the tab-close hang fix (the 300ms withTimeout in saveScroll) and
+// stays byte-identical. A sleeping tab has no webview for its unguarded
+// .remove(), so its close is mirrored here without touching closeTab.
+function closeSleepingTab(id) {
+  const i = tabs.findIndex((t) => t.id === id);
+  if (i === -1) return;
+  const tab = tabs[i];
+  tab.placeholder?.remove();
+  tab.placeholder = null;
+  tabs.splice(i, 1);
+  scheduleSave();
+  if (tabs.length === 0) { window.darkblood.win('close'); return; }
+  activate(tabs[Math.max(0, i - 1)].id);
+}
+
 // cheap sampler: remembers where the visible page is scrolled, so a click on a
-// link can still persist the reading position after Chromium resets scroll
-setInterval(() => {
+// link can still persist the reading position after Chromium resets scroll.
+// One host timer, and it exists only while an awake tab is in front: a sleeping
+// tab has no guest to ask and must not keep a sampler running for it.
+let scrollSamplerT = 0;
+
+function scrollSample() {
   const t = tabs.find((x) => x.id === active);
-  if (!t?.webview) return;
+  if (!t?.webview || t.sleeping) { syncScrollSampler(); return; }
   scrollYOf(t.webview).then((y) => { t.lastScrollY = y; }).catch(() => {});
-}, 400);
+}
+
+function syncScrollSampler() {
+  const t = tabs.find((x) => x.id === active);
+  const wanted = !!t?.webview && !t.sleeping;
+  if (wanted && !scrollSamplerT) scrollSamplerT = setInterval(scrollSample, 400);
+  else if (!wanted && scrollSamplerT) { clearInterval(scrollSamplerT); scrollSamplerT = 0; }
+}
+
+syncScrollSampler();
 
 // host-side veil fades out over the views on tab switch (webviews ignore opacity)
 function veilViews() {
@@ -387,12 +521,14 @@ function activate(id) {
   // back as it comes to the front
   if (switched && t && t.webview) repairGuestWidth(t);
   $('url').value = t && t.url ? t.url : '';
-  $('url').placeholder = t?.webview.src.startsWith('file://') ? 'Search or enter address' : '';
+  $('url').placeholder = t?.webview?.src?.startsWith('file://') ? 'Search or enter address' : '';
   if (t) t.lastActive = Date.now();
   updateNav();
   refreshShield();
   refreshBookmark();
   renderTabs();
+  syncScrollSampler();
+  armQuickSleep();
 }
 
 /* ---------- shields ---------- */
@@ -404,7 +540,7 @@ function styleShield(on) {
 }
 async function refreshShield() {
   const t = tabs.find((x) => x.id === active);
-  const url = t && (t.url || t.webview.src);
+  const url = t && (t.url || t.webview?.src);
   if (!url || url.startsWith('file://')) { styleShield(true); return; }
   try { styleShield(await window.darkblood.shieldsState(url)); }
   catch { styleShield(true); }
@@ -412,11 +548,11 @@ async function refreshShield() {
 
 $('btn-shield').addEventListener('click', async () => {
   const t = tabs.find((x) => x.id === active);
-  const url = t && (t.url || t.webview.src);
+  const url = t && (t.url || t.webview?.src);
   if (!url || url.startsWith('file://')) return;
   const on = await window.darkblood.shieldsToggle(url);
   styleShield(on);
-  t.webview.reload();     // blocking applies to new requests
+  t.webview?.reload();     // blocking applies to new requests
 });
 
 /* ---------- rendering ---------- */
@@ -587,7 +723,9 @@ function endDrag(commit) {
     node.classList.remove('dragging');
     node.style.transform = '';
     window.darkblood?.detachTab?.(url);
-    closeTab(d.tab.id);
+    // a sleeping tab has no guest for closeTab's unguarded .remove()
+    if (d.tab.sleeping) closeSleepingTab(d.tab.id);
+    else closeTab(d.tab.id);
     return;
   }
   node.style.visibility = '';         // back in the strip for the settle glide
@@ -789,6 +927,20 @@ function renderTabs() {
       else { fav = new DOMParser().parseFromString(FAV_SVG, 'text/html').body.firstChild; }
       d.querySelector('.favicon').replaceWith(fav);
     }
+    // persistent speaker mark for a tab that is making sound; the toast that
+    // announced it is transient. Pinned tabs are too narrow to carry it.
+    let aud = d.querySelector('.tab-audio');
+    if (t.audio && !t.pinned) {
+      if (!aud) {
+        aud = document.createElement('span');
+        aud.className = 'tab-audio';
+        aud.textContent = '♪';
+        aud.style.cssText = 'flex:0 0 auto;color:var(--red);font-size:11px;line-height:1;';
+        d.querySelector('.close').before(aud);
+      }
+    } else if (aud) {
+      aud.remove();
+    }
   }
   // a live drag owns the DOM order until the drop commits it
   if (dragT?.active) return;
@@ -842,6 +994,7 @@ function requestClose(id) {
     closedTabs.push({ url, title: t.title, index: i, pinned: !!t.pinned });
     if (closedTabs.length > 10) closedTabs.shift();
   }
+  if (t.sleeping) { closeSleepingTab(id); return; }
   closeTab(id);
 }
 
@@ -1176,6 +1329,8 @@ function applyPrefs(view) {
   prefs = { ...prefs, ...view };
   applyAccent();
   syncNewtabPages();
+  // a live sleepMinutes change takes effect without waiting a sweep tick
+  if ('sleepMinutes' in view) rearmSleeping();
 }
 
 async function loadPrefs() {
@@ -1719,7 +1874,7 @@ function restoreScroll(tab, url) {
 
 async function refreshBookmark() {
   const t = tabs.find((x) => x.id === active);
-  const url = t && (t.url || t.webview.src);
+  const url = t && (t.url || t.webview?.src);
   let marked = false;
   if (url && !url.startsWith('file://') && !url.startsWith('dbapp://')) {
     try { marked = await window.darkblood.bookmarkState(url); } catch {}
@@ -1728,7 +1883,7 @@ async function refreshBookmark() {
 }
 
 async function bookmarkTab(t) {
-  const url = t && (t.url || t.webview.src);
+  const url = t && (t.url || t.webview?.src);
   if (!url || url.startsWith('file://') || url.startsWith('dbapp://')) return;
   const y = t.webview ? await scrollYOf(t.webview) : 0;
   const marked = await window.darkblood.bookmarkToggle(url, t.title, y);
@@ -1915,14 +2070,17 @@ window.addEventListener('beforeunload', scheduleSave);
 // One element and one queue: messages can never stack on top of each other, and
 // each one leaves on its own timer (a source that re-fires cannot pin it open).
 const toastQueue = [];
-let toastEl = null, toastBusy = false, toastShown = '';
+let toastEl = null, toastBusy = false, toastShown = '', toastAction = null;
 
-function hostToast(text) {
+// text stays the public shape; the optional action makes a notice clickable
+// (the background-audio notice focuses its tab). CSS keeps the toast
+// pointer-events off, so a clickable notice opts itself back in below.
+function hostToast(text, action) {
   const msg = String(text || '').trim();
   // the same notice re-firing (a page that keeps reporting the same skip) must
   // not queue behind itself and keep the toast on screen
-  if (!msg || msg === toastShown || msg === toastQueue[toastQueue.length - 1]) return;
-  toastQueue.push(msg);
+  if (!msg || msg === toastShown || toastQueue.some((q) => q.text === msg)) return;
+  toastQueue.push({ text: msg, action: typeof action === 'function' ? action : null });
   if (toastQueue.length > 4) toastQueue.splice(0, toastQueue.length - 4);
   pumpToast();
 }
@@ -1935,13 +2093,27 @@ function pumpToast() {
     toastEl.className = 'host-toast';
     toastEl.setAttribute('role', 'status');
     toastEl.setAttribute('aria-live', 'polite');
+    toastEl.addEventListener('click', () => {
+      const run = toastAction;
+      if (!run) return;
+      toastAction = null;
+      try { run(); } catch {}
+    });
     document.body.append(toastEl);
   }
-  toastShown = toastQueue.shift();
-  toastEl.textContent = toastShown;
+  const item = toastQueue.shift();
+  toastShown = item.text;
+  toastAction = item.action;
+  toastEl.textContent = item.text;
+  toastEl.classList.toggle('actionable', !!item.action);
+  toastEl.style.pointerEvents = item.action ? 'auto' : '';
+  toastEl.style.cursor = item.action ? 'pointer' : '';
   toastEl.classList.add('show');
   setTimeout(() => {
     toastEl.classList.remove('show');
+    // an invisible toast must not keep swallowing clicks at the corner
+    toastEl.style.pointerEvents = 'none';
+    toastAction = null;
     // the fade is 200ms; with reduced motion transitions are off entirely
     setTimeout(() => { toastBusy = false; toastShown = ''; pumpToast(); }, REDUCED.matches ? 0 : 260);
   }, 4000);
