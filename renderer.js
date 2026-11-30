@@ -13,6 +13,9 @@ let nextId = 0;
 let tabs = [];          // { id, webview, title, url }
 let active = null;
 let bookmarkedUrls = new Set();   // for the will-navigate scroll save (sync check)
+// Deliberately fixed (not a setting): a runaway session file must not open
+// hundreds of tabs at once when the browser restores.
+const RESTORE_TAB_LIMIT = 20;
 
 /* ---------- extensions: tab plumbing for electron-chrome-extensions ---------- */
 
@@ -2072,7 +2075,7 @@ window.addEventListener('beforeunload', () => {
   // refuses to overwrite the saved session with our half-built tab list
   try { saved = (await window.darkblood?.sessionGet?.()) || []; } catch {}
   if (prefs.startup !== 'fresh') {
-    saved = saved.filter((t) => t.url && !isInternalUrl(t.url)).slice(0, 20);
+    saved = saved.filter((t) => t.url && !isInternalUrl(t.url)).slice(0, RESTORE_TAB_LIMIT);
   } else {
     saved = [];
   }
