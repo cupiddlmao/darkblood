@@ -1,7 +1,7 @@
 {
-  "name": "darkblood-browser",
+  "name": "darkblood",
   "version": "0.1.0",
-  "description": "A terminal-flavored browser shell for kitty's Vague-ish palette",
+  "description": "A small, opinionated Electron browser for Linux \u2014 real ad blocking, built-in passkeys, userscripts",
   "main": "main.js",
   "scripts": {
     "start": "electron ."
@@ -9,12 +9,29 @@
   "devDependencies": {
     "electron": "45.5.0"
   },
-  "allowScripts": {
-    "electron@37.10.3": true
-  },
   "dependencies": {
     "@ghostery/adblocker-electron": "^2.20.3",
     "adm-zip": "^0.6.1",
     "electron-chrome-extensions": "^4.10.0"
-  }
+  },
+  "license": "MIT",
+  "author": "cupiddlmao",
+  "homepage": "https://github.com/cupiddlmao/darkblood#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cupiddlmao/darkblood.git"
+  },
+  "bugs": {
+    "url": "https://github.com/cupiddlmao/darkblood/issues"
+  },
+  "keywords": [
+    "electron",
+    "browser",
+    "privacy",
+    "adblocker",
+    "passkeys",
+    "webauthn",
+    "userscripts",
+    "linux"
+  ]
 }
