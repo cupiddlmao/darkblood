@@ -8,6 +8,8 @@ The UI uses the terminal palette I live in (`#171321` background, `#e8def5`
 foreground, `#eb6f92` accents) — it looks like a terminal and acts like a
 browser.
 
+A [cuckcoded](https://cuckcoding.pages.dev) project.
+
 ```
 git clone https://github.com/cupiddlmao/darkblood
 cd darkblood

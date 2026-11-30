@@ -16,7 +16,10 @@
     "electron-chrome-extensions": "^4.10.0"
   },
   "license": "MIT",
-  "author": "cupiddlmao",
+  "author": {
+    "name": "cuckcoded",
+    "url": "https://cuckcoding.pages.dev"
+  },
   "homepage": "https://github.com/cupiddlmao/darkblood#readme",
   "repository": {
     "type": "git",
