@@ -897,42 +897,87 @@ async function harvestPasskeys(state) {
   return fresh;
 }
 
-// install one stored passkey into a live virtual authenticator
-async function addCredentialTo(state, p) {
+// ---------- restore: several stored passkeys for the same account ----------
+// Chromium's virtual authenticator holds at most ONE discoverable credential
+// per (rpId, userHandle) pair. device/fido/virtual_fido_device.cc
+// State::InjectResidentKey() walks the existing registrations and returns
+// false for a second one with the same RP ID hash and user id; the protocol
+// reports that as "An error occurred trying to create the credential". A second
+// internal (platform) authenticator does not get around it either: the CDP
+// handler's AddVirtualAuthenticator() answers "Chrome only supports one
+// internal authenticator per environment". Both were verified against this
+// build (Electron 45.5.0 / Chromium 156) and read in the Chromium sources.
+//
+// A credential does not have to be discoverable to be usable here. The page
+// hook (hooks.js, PASSKEY_HOOK) always hands the site an explicit allow-list,
+// because Electron's WebAuthn delegate refuses an empty one, and a
+// non-discoverable registration answers an allow-list get() with a normal
+// assertion signed by its own key (verified end to end against a local relying
+// party). Non-discoverable registrations have no per-account limit, so the
+// second and later passkeys of an account are restored that way.
+//
+// Exactly one credential per account stays discoverable: the newest, so a site
+// that asks without a list still gets the account's most recent credential.
+const passkeyAccountKey = (p) => String(p.rpId) + '\u0000' + String(p.userHandleB64 || '');
+
+// credential id -> true when that credential is the discoverable one for its
+// account (the newest one; the vault is newest-first)
+function passkeyPlan(list) {
+  const seen = new Set();
+  const plan = new Map();
+  for (const p of list.slice().sort((a, b) => (b.created || 0) - (a.created || 0))) {
+    const key = passkeyAccountKey(p);
+    plan.set(p.id, !seen.has(key));
+    seen.add(key);
+  }
+  return plan;
+}
+
+// install one stored passkey into a live virtual authenticator. Returns
+// 'discoverable' for a resident (discoverable) registration, 'usable' when it
+// had to be restored as an allow-list-only one, null when it could not be
+// added at all.
+async function addCredentialTo(state, p, opts = {}) {
   const wc = state?.wc;
-  if (!wc || wc.isDestroyed() || !wc.debugger.isAttached()) return false;
-  const add = (resident) => wc.debugger.sendCommand('WebAuthn.addCredential', {
+  if (!wc || wc.isDestroyed() || !wc.debugger.isAttached()) return null;
+  const add = (resident, extra) => wc.debugger.sendCommand('WebAuthn.addCredential', {
     authenticatorId: state.authenticatorId,
     credential: {
       credentialId: p.id,
       // NOTE: the protocol's Credential type spells this isResidentCredential
-      // (not isResidentKey); sending the wrong name is rejected as
-      // "Invalid parameters" for the missing required field
+      // (not isResidentKey); credentialId, isResidentCredential, privateKey and
+      // signCount are required, and a missing or misspelled one is rejected as
+      // "Invalid parameters" before Chromium ever sees the credential.
       isResidentCredential: resident,
       rpId: p.rpId,
-      userHandle: p.userHandleB64 || '',
       privateKey: p.privateKeyPkcs8B64,
-      signCount: 0
+      signCount: 0,
+      ...extra
     }
   });
-  try {
-    await add(true);
-    return true;
-  } catch (e) {
-    // Chromium keeps a single discoverable credential per (rpId, userHandle),
-    // so a second passkey for the same account is rejected. It still works as
-    // a non-discoverable credential, which is enough: the page hook always
-    // sends an explicit allow-list, so the intended credential is the one the
-    // authenticator signs with.
+  let residentError = '';
+  if (opts.discoverable !== false) {
     try {
-      await add(false);
-      console.log('[passkey] added non-discoverable (duplicate account):', p.rpId, p.name);
-      return true;
-    } catch (e2) {
-      console.log('[passkey] addCredential failed:', p.rpId || p.id,
-        '| resident:', e.message, '| non-resident:', e2.message);
-      return false;
+      await add(true, { userHandle: p.userHandleB64 || '' });
+      return 'discoverable';
+    } catch (e) {
+      // the account already has a discoverable credential in this authenticator
+      residentError = e.message;
     }
+  }
+  try {
+    // No user handle: a non-discoverable credential is not attached to one
+    // (Chromium's AddRegistration() ignores the field), and leaving it out
+    // keeps a corrupt handle from being rejected as "Invalid parameters"
+    // instead of installing the credential.
+    await add(false);
+    if (residentError) console.log('[passkey] second passkey for account restored by allow-list:',
+      p.rpId, p.name, '|', residentError);
+    return 'usable';
+  } catch (e) {
+    console.log('[passkey] addCredential failed:', p.rpId || p.id,
+      '| discoverable:', residentError || 'not attempted', '| allow-list only:', e.message);
+    return null;
   }
 }
 
@@ -944,9 +989,20 @@ async function restorePasskeys(state) {
   // newest first, so the credential a site would offer by default is the most
   // recent one for that account
   const ordered = list.slice().sort((a, b) => (b.created || 0) - (a.created || 0));
+  const plan = passkeyPlan(ordered);
   let ok = 0;
-  for (const p of ordered) if (await addCredentialTo(state, p)) ok++;
-  if (list.length) console.log('[passkey] restored', ok + '/' + list.length, 'passkey(s)');
+  let discoverable = 0;
+  let allowListOnly = 0;
+  for (const p of ordered) {
+    const how = await addCredentialTo(state, p, { discoverable: plan.get(p.id) });
+    if (!how) continue;
+    ok++;
+    if (how === 'discoverable') discoverable++; else allowListOnly++;
+  }
+  if (list.length) {
+    console.log('[passkey] restored', ok + '/' + list.length, 'passkey(s) —',
+      discoverable, 'discoverable,', allowListOnly, 'by allow-list');
+  }
 }
 
 async function attachAuthenticator(wc) {
@@ -1012,7 +1068,13 @@ const passkeyMap = () => {
   // identity injection, but it must be visible in the log
   try { list = readPasskeys(); }
   catch (e) { console.log('[passkey] map skipped, vault unreadable:', e.message); return map; }
-  for (const p of list) {
+  // Discoverable credentials first: an assertion from one carries the account's
+  // user handle, while an allow-list-only registration has none. Chromium uses
+  // the first matching allow-list entry, so a usernameless get() (the hook
+  // fills the list) still identifies the account.
+  const plan = passkeyPlan(list);
+  const ordered = list.slice().sort((a, b) => (plan.get(b.id) ? 1 : 0) - (plan.get(a.id) ? 1 : 0));
+  for (const p of ordered) {
     (map[p.rpId] = map[p.rpId] || []).push({
       id: toB64u(p.id),
       userHandle: toB64u(p.userHandleB64)
@@ -2361,4 +2423,11 @@ app.on('before-quit', (e) => {
   }
   saveSessionCookies().finally(() => { cookieSaveDone = true; app.quit(); });
 });
+
+// The passkey provider's entry points are exported so it can be exercised
+// headlessly (a harness requires this module with a throwaway profile and
+// drives a real WebContents); nothing below runs at load time.
+module.exports = {
+  attachAuthenticator, restorePasskeys, addCredentialTo, readPasskeys, passkeyPlan, passkeyMap
+};
 
