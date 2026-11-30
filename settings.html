@@ -261,8 +261,21 @@
   async function renderPasskeys(list) {
     let items = list;
     if (!items) {
-      try { items = await api.call('passkey-list'); } catch { return; }
+      try {
+        items = await api.call('passkey-list');
+      } catch (e) {
+        // an unreadable vault must not look like an empty one ("None yet"):
+        // say what failed so the next breakage is visible here
+        const why = String((e && e.message) || e)
+          .replace(/^Error invoking remote method '[^']+':\s*/, '')
+          .replace(/^Error:\s*/, '');
+        $('pk-list').innerHTML = '';
+        $('pk-count').textContent = 'Passkey vault unreadable — ' + why;
+        $('msg').textContent = 'Passkey list failed: ' + why;
+        return;
+      }
     }
+    if (!Array.isArray(items)) items = [];
     const box = $('pk-list');
     box.innerHTML = '';
     $('pk-count').textContent = items.length
