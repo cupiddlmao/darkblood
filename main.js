@@ -971,8 +971,7 @@ async function addCredentialTo(state, p, opts = {}) {
     // keeps a corrupt handle from being rejected as "Invalid parameters"
     // instead of installing the credential.
     await add(false);
-    if (residentError) console.log('[passkey] second passkey for account restored by allow-list:',
-      p.rpId, p.name, '|', residentError);
+    if (residentError) console.log('[passkey] restored by allow-list only:', p.rpId, p.name, '|', residentError);
     return 'usable';
   } catch (e) {
     console.log('[passkey] addCredential failed:', p.rpId || p.id,
@@ -1068,13 +1067,20 @@ const passkeyMap = () => {
   // identity injection, but it must be visible in the log
   try { list = readPasskeys(); }
   catch (e) { console.log('[passkey] map skipped, vault unreadable:', e.message); return map; }
-  // Discoverable credentials first: an assertion from one carries the account's
-  // user handle, while an allow-list-only registration has none. Chromium uses
-  // the first matching allow-list entry, so a usernameless get() (the hook
-  // fills the list) still identifies the account.
+  // Only the discoverable credential of each account is offered here. The hook
+  // uses this map for exactly one thing: a get() whose allowCredentials is
+  // EMPTY (the site's usernameless flow). An assertion from a discoverable
+  // credential carries the account's user handle — how the site knows who
+  // signed in — while an allow-list-only registration carries none. We cannot
+  // steer that choice either: measured on this build, Chromium ranks the
+  // candidates by credential id (the smaller id won with the allow list in both
+  // orders), not by the order we send, so a non-discoverable entry here would
+  // sometimes win and break usernameless sign-in. A site that names a
+  // credential explicitly still reaches them: the hook only fills an empty
+  // list, and an explicit id is passed through untouched.
   const plan = passkeyPlan(list);
-  const ordered = list.slice().sort((a, b) => (plan.get(b.id) ? 1 : 0) - (plan.get(a.id) ? 1 : 0));
-  for (const p of ordered) {
+  for (const p of list) {
+    if (!plan.get(p.id)) continue;
     (map[p.rpId] = map[p.rpId] || []).push({
       id: toB64u(p.id),
       userHandle: toB64u(p.userHandleB64)
