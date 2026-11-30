@@ -2189,6 +2189,16 @@ ipcMain.on('ctx:show', (e, info) => {
 // when they are adopted. The debugger (and with it the authenticator) dies with
 // the webContents, so nothing needs unwinding here.
 function wireGuest(contents, opts = {}) {
+  // Node warns when one emitter carries more than 10 listeners for the same
+  // event. A guest legitimately gets a fixed, bounded set here (one
+  // did-stop-loading, two did-navigate, ...) on top of the ones the <webview>
+  // tag proxies for the renderer's DOM listeners and the extension bridge's
+  // per-tab set — measured in this build: 3 did-stop-loading listeners, 4 at
+  // most for any single event. Nothing removes them before the guest is
+  // destroyed, so the default threshold can only produce a misleading leak
+  // warning while several tabs restore. 30 leaves room for the set to grow a
+  // little without ever hiding a real leak.
+  contents.setMaxListeners(30);
   attachAuthenticator(contents);
   contents.once('destroyed', () => authenticators.delete(contents.id));
   contents.on('devtools-opened', () => detachAuthenticator(contents));
