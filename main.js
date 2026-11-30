@@ -354,7 +354,6 @@ function openDetachedWindow(url, from) {
 
 // ---------- session restore ----------
 const SESSION_FILE = () => path.join(app.getPath('userData'), 'session.json');
-let saveTimer = null;
 // session.json belongs to the primary window. A torn-out window restores its one
 // tab from the URL and its saves are dropped here, so detaching can neither
 // duplicate nor corrupt the saved session (documented limitation: a detached
@@ -365,6 +364,7 @@ const isPrimarySender = (e) => BrowserWindow.fromWebContents(e.sender) === win;
 // has *so far* (usually none) and would wipe the session we are about to
 // restore - so saves are ignored until the session has been read.
 let sessionRead = false;
+let lastSessionTabs = null;
 ipcMain.handle('session:get', (e) => {
   if (!isPrimarySender(e)) return [];
   const t = process.uptime() * 1000;
@@ -384,10 +384,10 @@ ipcMain.handle('session:get', (e) => {
 ipcMain.on('session:save', (e, tabs) => {
   if (!isPrimarySender(e)) return;
   if (!sessionRead) return;   // still starting up: would overwrite the session
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    try { writeFileAtomicKeepBackup(SESSION_FILE(), JSON.stringify(tabs)); } catch {}
-  }, 300);
+  lastSessionTabs = tabs;
+  // written right away: the renderer already throttles how often it sends,
+  // and a delayed write can be lost when the browser quits
+  try { writeFileAtomicKeepBackup(SESSION_FILE(), JSON.stringify(tabs)); } catch {}
 });
 
 ipcMain.handle('tab:detach', (e, url) => {
@@ -2279,6 +2279,11 @@ let cookieSaveDone = false;
 app.on('before-quit', (e) => {
   if (cookieSaveDone) return;
   e.preventDefault();
+  // the session is written on every change, so the copy on disk is current;
+  // write it once more in case the last change happened moments ago
+  if (lastSessionTabs) {
+    try { writeFileAtomicKeepBackup(SESSION_FILE(), JSON.stringify(lastSessionTabs)); } catch {}
+  }
   saveSessionCookies().finally(() => { cookieSaveDone = true; app.quit(); });
 });
 

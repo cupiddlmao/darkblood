@@ -2020,15 +2020,22 @@ let saveT = null;
 // internal pages (newtab, manager UIs) are never restored or saved to history
 const isInternalUrl = (u) =>
   /(newtab|scripts|settings|history)\.html$/.test(u);
+function sessionTabs() {
+  return tabs
+    .filter((t) => t.url && !isInternalUrl(t.url))
+    .map((t) => ({ url: t.url, title: t.title, ...(t.pinned ? { pinned: true } : {}) }));
+}
 function scheduleSave() {
   clearTimeout(saveT);
   saveT = setTimeout(() => {
-    window.darkblood?.sessionSave?.(tabs
-      .filter((t) => t.url && !isInternalUrl(t.url))
-      .map((t) => ({ url: t.url, title: t.title, ...(t.pinned ? { pinned: true } : {}) })));
+    window.darkblood?.sessionSave?.(sessionTabs());
   }, 300);
 }
-window.addEventListener('beforeunload', scheduleSave);
+// On quit the debounce timer never gets to run, so the last tab list is sent
+// straight away - a pending timer in an unloading renderer is never a timer.
+window.addEventListener('beforeunload', () => {
+  try { window.darkblood?.sessionSave?.(sessionTabs()); } catch {}
+});
 
 // ---------- startup: restore session or start fresh ----------
 
