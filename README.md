@@ -1,12 +1,12 @@
 # darkblood
 
-A small, opinionated desktop browser for Linux, built on Electron. No Chromium
-chrome, no sync account, no telemetry — just a fast shell with the parts people
-actually miss when they move off a mainstream browser: real ad blocking, a
-built-in passkey manager, userscripts, and a tab strip that behaves.
+A small Electron browser I built for Linux because I wanted ad blocking that
+actually lands, passkeys that don't need an extension, and a tab strip that
+behaves. No sync account, no telemetry, no Chromium chrome around the content.
 
-Darkblood's UI follows the terminal palette it grew up in (`#171321` ink,
-`#e8def5` paper, `#eb6f92` accents) rather than a generic browser theme.
+The UI uses the terminal palette I live in (`#171321` background, `#e8def5`
+foreground, `#eb6f92` accents) — it looks like a terminal and acts like a
+browser.
 
 ```
 git clone https://github.com/cupiddlmao/darkblood
@@ -17,44 +17,45 @@ npm start
 
 ## What it does
 
-**Blocking that is actually on.** EasyList, EasyPrivacy and uBlock Origin's
-filter sets are compiled once into a single cached engine and applied to every
-request. The first page load is filtered too — requests that arrive while the
-engine is still warming up are held, not let through.
+**Blocking that actually lands.** EasyList, EasyPrivacy and uBlock Origin's filter
+sets get compiled once into a single cached engine that every request goes
+through. The first page load is filtered too — requests arriving while the
+engine is still warming up are held rather than let through.
 
-**Cosmetic filtering.** Sites that serve ads inside their own payload (Google
-search results, Reddit promoted posts, Guardian ad slots) get per-host rules so
-the slots collapse instead of leaving holes in the layout.
+**Cosmetic filtering.** Some sites serve ads inside their own payload (Google
+search results, Reddit promoted posts, Guardian ad slots), where a network
+blocker can't touch them. Those get per-host rules so the slot collapses
+instead of leaving a hole in the page.
 
-**YouTube without the ads.** In-stream ads are force-finished: playback rate is
-raised while an ad is showing, the skip button is clicked when it appears, and
+**YouTube without the ads.** In-stream ads get force-finished: playback rate
+climbs while an ad is showing, the skip button is clicked when it appears, and
 overlay close buttons are pressed. SponsorBlock cuts known segments. Normal
-playback runs at 1× — the speed-up only ever applies to ads.
+playback stays at 1× — the speed-up only ever applies to ads.
 
 **Passkeys, built in.** The browser ships a software authenticator (Chromium's
-virtual authenticator over the DevTools protocol), so you can create a passkey
-in a site and use it later without a password manager extension. The vault is
-encrypted with the OS keyring. Passkeys exported from Proton Pass can be
-imported. Google sign-in works with a passkey alone — no password fallback
-needed.
+virtual authenticator over the DevTools protocol), so a passkey created on a
+site can be used later without a password manager extension. The vault is
+encrypted with the OS keyring, and passkeys exported from Proton Pass import
+straight in. Google sign-in works with a passkey alone — no password fallback
+required.
 
-**Userscripts.** A userscript manager with `@match` globs, `GM_setValue` /
-`GM_getValue` / `GM_listValues` / `GM_addStyle`, and a `GM_xmlhttpRequest`
-shim that bypasses page CORS by routing requests through the browser process,
-gated by each script's `@connect` permissions.
+**Userscripts.** A manager with `@match` globs, `GM_setValue` / `GM_getValue` /
+`GM_listValues` / `GM_addStyle`, and a `GM_xmlhttpRequest` shim that gets
+around page CORS by routing requests through the browser process — gated on
+each script's `@connect` permissions, like Tampermonkey does.
 
-**Tabs that keep up.** The tab strip reorders by live pointer drag with
-one-to-one tracking under the cursor, eased neighbour slides, and a drag-out
-gesture that detaches a tab into its own window. Tabs sleep when idle to free
-memory — but never the active tab, a pinned tab, or one that is playing audio.
+**Tabs that keep up.** The strip reorders by live pointer drag, tracking the
+cursor 1:1 with eased neighbour slides, and a tab can be dragged out into its
+own window. Idle tabs sleep to free memory, but never the active tab, a pinned
+tab, or one that's playing audio.
 
 **Windows that come back.** Position, size and maximized state persist between
-launches. Sessions restore, including reading position on bookmarked pages.
+launches, and sessions restore including reading position on bookmarked pages.
 
 **Context menus that know what you clicked.** Right-click a tab for duplicate,
 pin, mute, reopen-closed. Right-click a page and the menu adapts: links,
-images (including copy-image for webp/avif/svg), media, and text selections all
-get their own actions.
+images (copy-image works for webp/avif/svg, not just jpg), media and text
+selections each get their own actions.
 
 ## Keyboard
 
@@ -67,11 +68,10 @@ get their own actions.
 | `Ctrl`/`Cmd`+`+` / `-` | Zoom |
 | `Ctrl`/`Cmd`+`0` | Reset zoom |
 
-## Keyboard-free navigation
+## Everything is reachable by mouse
 
-Every control is reachable with the mouse alone: settings, history, the
-userscript editor and the passkey vault all live in internal pages served from
-the app itself.
+Settings, history, the userscript editor and the passkey vault are internal
+pages served by the app itself. Nothing important hides behind a shortcut.
 
 ## Layout
 
@@ -87,23 +87,23 @@ history.html browsing history
 scripts.html userscript editor
 ```
 
-Pages are served over a privileged `dbapp://` scheme rather than `file://`,
-so extensions and pages share one security model.
+Pages are served over a privileged `dbapp://` scheme instead of `file://`, so
+extensions and pages end up in the same security model.
 
 ## Requirements
 
-Linux, Node 18+, and a desktop session. Tested on CachyOS with KDE Plasma on
-Wayland.
+Linux, Node 18+, and a desktop session. Built and used on CachyOS with KDE
+Plasma on Wayland.
 
-## Limitations
+## Known limitations
 
-- macOS and Windows are untested; the Linux-specific bits (secret storage,
+- macOS and Windows are untested. The Linux-specific bits (secret storage,
   window restore) assume a desktop portal.
-- Some ad formats are stitched into the media stream itself and cannot be
-  filtered at the network layer.
-- The software authenticator cannot satisfy sites that require hardware
+- Ads stitched into the media stream itself can't be filtered at the network
+  layer — only skipped client-side.
+- The software authenticator can't satisfy sites that require hardware
   attestation.
-- Only one passkey per account can be restored per browser process.
+- One passkey per account can be restored per browser process.
 
 ## License
 
