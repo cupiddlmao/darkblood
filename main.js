@@ -181,9 +181,11 @@ function createWindow(opts = {}) {
     minWidth: 720,
     ...(opts.bounds || {}),
     frame: false,               // custom tab strip doubles as the titlebar
-    // guests inherit this as their compositor base colour (WebContents has no
-    // setBackgroundColor in 45), so a page that leaves html/body transparent
-    // shows the palette --bg instead of the UA's own white/black canvas.
+    // Shell/base colour: regions nothing paints (the drag area behind the tab
+    // strip, gaps while the window resizes) show this instead of a flash of
+    // white. Guests do NOT inherit it: style.css gives every webview a white
+    // base, because a page that leaves html/body transparent is a light page
+    // expecting the browser's default white canvas.
     backgroundColor: '#171321',
     show: false,                // paint once, then appear — no white/blank flash
     webPreferences: {
