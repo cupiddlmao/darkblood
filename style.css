@@ -392,7 +392,16 @@ body.tab-detach #tabs { opacity: .7; }
 
 /* ---------- views ---------- */
 #views { flex: 1; position: relative; }
-webview { position: absolute; inset: 0; width: 100%; height: 100%; }
+webview {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  /* Guest canvases composite over whatever is underneath, and the window base
+     is dark: a page that paints no background of its own (very common on
+     light-designed sites, e.g. body { color: #001D2F } with no background)
+     then shows dark text on dark. Every real browser paints the default white
+     canvas there; give guests the same base. Our own pages paint var(--bg)
+     themselves, so this never shows through the shell. */
+  background-color: #fff;
+}
 webview.hidden { visibility: hidden; }
 #views::after {
   content: ''; position: absolute; inset: 0; z-index: 4;
