@@ -1493,6 +1493,8 @@ async function answerPageRequest(webview, kind, req) {
       if (req.op === 'passkey-list') return await reply(true, await window.darkblood.passkeyList());
       if (req.op === 'passkey-refresh') return await reply(true, await window.darkblood.passkeyRefresh());
       if (req.op === 'passkey-delete') return await reply(true, await window.darkblood.passkeyDelete(req.payload));
+      // Proton Pass export import: main parses the archive and writes the vault
+      if (req.op === 'passkey-import') return await reply(true, await window.darkblood.passkeyImport(req.payload));
     }
     if (kind === 'history') {
       if (req.op === 'list') return await reply(true, await window.darkblood.historyList());

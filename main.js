@@ -758,31 +758,37 @@ async function harvestPasskeys(state) {
   return fresh;
 }
 
+// install one stored passkey into a live virtual authenticator
+async function addCredentialTo(state, p) {
+  const wc = state?.wc;
+  if (!wc || wc.isDestroyed() || !wc.debugger.isAttached()) return false;
+  try {
+    await wc.debugger.sendCommand('WebAuthn.addCredential', {
+      authenticatorId: state.authenticatorId,
+      credential: {
+        credentialId: p.id,
+        // NOTE: the protocol's Credential type spells this isResidentCredential
+        // (not isResidentKey); sending the wrong name is rejected as
+        // "Invalid parameters" for the missing required field
+        isResidentCredential: true,
+        rpId: p.rpId,
+        userHandle: p.userHandleB64 || '',
+        privateKey: p.privateKeyPkcs8B64,
+        signCount: 0
+      }
+    });
+    return true;
+  } catch (e) {
+    console.log('[passkey] addCredential failed:', p.rpId || p.id, e.message);
+    return false;
+  }
+}
+
 // a fresh authenticator has no credentials: replay the ones we saved
 async function restorePasskeys(state) {
   const list = readPasskeys();
   let ok = 0;
-  for (const p of list) {
-    try {
-      await state.wc.debugger.sendCommand('WebAuthn.addCredential', {
-        authenticatorId: state.authenticatorId,
-        credential: {
-          credentialId: p.id,
-          // NOTE: the protocol's Credential type spells this isResidentCredential
-          // (not isResidentKey); sending the wrong name is rejected as
-          // "Invalid parameters" for the missing required field
-          isResidentCredential: true,
-          rpId: p.rpId,
-          userHandle: p.userHandleB64 || '',
-          privateKey: p.privateKeyPkcs8B64,
-          signCount: 0
-        }
-      });
-      ok++;
-    } catch (e) {
-      console.log('[passkey] addCredential failed:', p.rpId || p.id, e.message);
-    }
-  }
+  for (const p of list) if (await addCredentialTo(state, p)) ok++;
   if (list.length) console.log('[passkey] restored', ok + '/' + list.length, 'passkey(s)');
 }
 
@@ -872,6 +878,271 @@ ipcMain.handle('passkey:delete', async (_e, id) => {
   }
   return next.map(publicPasskey);
 });
+
+// ---------- Proton Pass passkey import ----------
+// Proton's export carries passkeys in Proton's own encoding. A login's
+// content.passkeys[] entry holds `content`: base64 of a double MessagePack value
+//     { c: <MessagePack ProtonPassKey>, v: 1 }
+// ProtonPassKey = { key: { kty, kid, alg, kops, biv, par }, cid, rid, uhd, cnt,
+// ext, udn, un }, and key.par is the COSE key itself (labels -1 crv, -2 x,
+// -3 y, -4 d). CDP's WebAuthn.addCredential wants "the ECDSA P-256 private key
+// in PKCS#8 format", so the COSE key is re-encoded here. That is the only key
+// type the virtual authenticator can sign with, so Ed25519 and ML-DSA passkeys
+// are reported as unusable rather than stored and left to fail at sign-in.
+const pkCrypto = require('crypto');
+
+// minimal MessagePack reader: rmp-serde writes named structs as maps, tagged
+// enums as {t,c}, and Vec<u8> as an array of integer bytes (not a bin type)
+function mpDecode(buf) {
+  let p = 0;
+  const take = (n) => {
+    if (p + n > buf.length) throw new Error('msgpack: truncated');
+    const b = buf.subarray(p, p + n); p += n; return b;
+  };
+  const u8 = () => take(1)[0];
+  const u16 = () => take(2).readUInt16BE(0);
+  const u32 = () => take(4).readUInt32BE(0);
+  const u64 = () => { const hi = u32(), lo = u32(); return hi * 4294967296 + lo; };
+  const str = (n) => take(n).toString('utf8');
+  const bin = (n) => Buffer.from(take(n));
+  const arr = (n) => { const a = new Array(n); for (let i = 0; i < n; i++) a[i] = val(); return a; };
+  const map = (n) => {
+    const o = {};
+    for (let i = 0; i < n; i++) { const k = val(); o[typeof k === 'string' ? k : String(k)] = val(); }
+    return o;
+  };
+  function val() {
+    const t = u8();
+    if (t <= 0x7f) return t;
+    if (t >= 0xe0) return t - 0x100;
+    if (t >= 0x80 && t <= 0x8f) return map(t & 0x0f);
+    if (t >= 0x90 && t <= 0x9f) return arr(t & 0x0f);
+    if (t >= 0xa0 && t <= 0xbf) return str(t & 0x1f);
+    switch (t) {
+      case 0xc0: return null;
+      case 0xc2: return false;
+      case 0xc3: return true;
+      case 0xc4: return bin(u8());
+      case 0xc5: return bin(u16());
+      case 0xc6: return bin(u32());
+      case 0xca: return take(4).readFloatBE(0);
+      case 0xcb: return take(8).readDoubleBE(0);
+      case 0xcc: return u8();
+      case 0xcd: return u16();
+      case 0xce: return u32();
+      case 0xcf: return u64();
+      case 0xd0: { const v = u8(); return v > 0x7f ? v - 0x100 : v; }
+      case 0xd1: { const v = u16(); return v > 0x7fff ? v - 0x10000 : v; }
+      case 0xd2: return u32() | 0;
+      case 0xd3: return u64();
+      case 0xd9: return str(u8());
+      case 0xda: return str(u16());
+      case 0xdb: return str(u32());
+      case 0xdc: return arr(u16());
+      case 0xdd: return arr(u32());
+      case 0xde: return map(u16());
+      case 0xdf: return map(u32());
+      default: throw new Error('msgpack: type 0x' + t.toString(16));
+    }
+  }
+  return val();
+}
+
+// Vec<u8> arrives as either a MessagePack bin or an array of integers, and the
+// COSE params wrap it in a tagged value ({t:'bytes',c:[...]}) — unwrap both.
+const mpBytes = (v) => {
+  if (!v) return null;
+  if (Buffer.isBuffer(v)) return v;
+  if (Array.isArray(v)) return Buffer.from(v.map((n) => Number(n) & 0xff));
+  if (typeof v === 'string') return v ? Buffer.from(v, 'base64') : null;
+  if (typeof v === 'object' && v.t === 'bytes') return mpBytes(v.c);
+  return null;
+};
+const mpInt = (v) => {
+  if (typeof v === 'number') return v;
+  if (!v || typeof v !== 'object') return null;
+  if (v.t === 'int') {
+    if (typeof v.c === 'number') return v.c;
+    // large integers ride as a 16-byte little-endian i128
+    if (v.c && Array.isArray(v.c.inner)) {
+      const b = Buffer.from(v.c.inner.map((n) => n & 0xff));
+      let big = 0n;
+      for (let i = b.length - 1; i >= 0; i--) big = (big << 8n) | BigInt(b[i]);
+      if (b.length === 16 && b[15] & 0x80) big -= (1n << 128n);
+      return Number(big);
+    }
+  }
+  return null;
+};
+
+const DER = (() => {
+  const len = (n) => {
+    if (n < 0x80) return Buffer.from([n]);
+    const a = [];
+    for (let v = n; v > 0; v >>>= 8) a.unshift(v & 0xff);
+    return Buffer.from([0x80 | a.length, ...a]);
+  };
+  const tlv = (tag, body) => Buffer.concat([Buffer.from([tag]), len(body.length), body]);
+  return {
+    seq: (...xs) => tlv(0x30, Buffer.concat(xs)),
+    int: (n) => {
+      const a = [];
+      let v = n;
+      do { a.unshift(v & 0xff); v >>>= 8; } while (v);
+      if (a[0] & 0x80) a.unshift(0);
+      return tlv(0x02, Buffer.from(a));
+    },
+    octet: (b) => tlv(0x04, b),
+    bitstr: (b) => tlv(0x03, Buffer.concat([Buffer.from([0]), b])),
+    oid: (b) => tlv(0x06, b),
+    ctx: (n, body) => tlv(0xa0 + n, body)
+  };
+})();
+const OID_EC_PUBLIC = Buffer.from('2a8648ce3d0201', 'hex');
+const OID_P256 = Buffer.from('2a8648ce3d030107', 'hex');
+
+// COSE key -> { der: PKCS#8, pub: uncompressed point } or { error }
+function coseToPkcs8(key) {
+  const kty = key && key.kty && typeof key.kty.c === 'string' ? key.kty.c : '';
+  const par = new Map();
+  for (const pair of (key && key.par) || []) {
+    const label = mpInt(pair && pair[0]);
+    if (label != null) par.set(label, pair[1]);
+  }
+  const crv = mpInt(par.get(-1));
+  const d = mpBytes(par.get(-4));
+  if (kty === 'OKP') return { error: 'Ed25519 passkey — WebAuthn.addCredential takes ECDSA P-256 only' };
+  if (kty !== 'EC2' || crv !== 1) return { error: 'unsupported key type ' + (kty || '?') + '/crv' };
+  const x = mpBytes(par.get(-2));
+  const y = mpBytes(par.get(-3));
+  if (!d || !x || !y) return { error: 'incomplete EC2 key (need x, y and d)' };
+  if (x.length !== 32 || y.length !== 32 || d.length !== 32) return { error: 'EC2 key is not P-256 sized' };
+  const pub = Buffer.concat([Buffer.from([4]), x, y]);
+  const ec = DER.seq(
+    DER.int(1), DER.octet(d),
+    DER.ctx(0, DER.oid(OID_P256)),
+    DER.ctx(1, DER.bitstr(pub))
+  );
+  return {
+    der: DER.seq(DER.int(0), DER.seq(DER.oid(OID_EC_PUBLIC), DER.oid(OID_P256)), DER.octet(ec)),
+    pub
+  };
+}
+
+// the key must parse and its derived public key must match the stored one,
+// otherwise the entry would land in the store and fail only at sign-in time
+function pkcs8MatchesPublic(der, pub) {
+  const priv = pkCrypto.createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
+  const spki = pkCrypto.createPublicKey(priv).export({ format: 'der', type: 'spki' });
+  return spki.length >= pub.length && spki.subarray(spki.length - pub.length).equals(pub);
+}
+
+const protonPasskeys = (doc) => {
+  const out = [];
+  const vaults = doc && typeof doc === 'object' && doc.vaults && typeof doc.vaults === 'object'
+    ? Object.values(doc.vaults) : [doc];
+  for (const vault of vaults) {
+    for (const item of (vault && vault.items) || []) {
+      const list = item && item.data && item.data.content && item.data.content.passkeys;
+      if (!Array.isArray(list)) continue;
+      const name = (item.data.metadata && item.data.metadata.name) || '';
+      for (const pk of list) out.push({ pk, name });
+    }
+  }
+  return out;
+};
+
+function passkeyFromProton(pk, itemName) {
+  const raw = Buffer.from(String((pk && pk.content) || ''), 'base64');
+  if (!raw.length) return { error: 'no passkey content' };
+  const outer = mpDecode(raw);
+  if (!outer || outer.v !== 1) return { error: 'unsupported passkey format v' + (outer && outer.v) };
+  const blob = mpDecode(mpBytes(outer.c));
+  if (!blob || !blob.key) return { error: 'no key in passkey content' };
+  const key = coseToPkcs8(blob.key);
+  if (key.error) return { error: key.error };
+  if (!pkcs8MatchesPublic(key.der, key.pub)) return { error: 'private key does not match public key' };
+  const id = mpBytes(blob.cid) || Buffer.from(String((pk && pk.credentialId) || ''), 'base64');
+  const rpId = blob.rid || (pk && pk.rpId) || '';
+  const uh = mpBytes(blob.uhd) || Buffer.from(String((pk && pk.userHandle) || ''), 'base64');
+  if (!id || !id.length || !rpId) return { error: 'missing credential id or relying party' };
+  const created = Number(pk && pk.createTime);
+  return {
+    // CDP carries credentialId and userHandle as plain base64 over JSON (the
+    // page hook turns them into base64url itself), so store them the same way
+    entry: {
+      id: id.toString('base64'),
+      rpId,
+      userHandleB64: uh && uh.length ? uh.toString('base64') : '',
+      privateKeyPkcs8B64: key.der.toString('base64'),
+      name: (pk && pk.userName) || blob.un || itemName || rpId,
+      created: Number.isFinite(created) && created > 0 ? created * 1000 : Date.now()
+    }
+  };
+}
+
+// accepts Proton's unencrypted export: the .zip, or the data.json inside it
+async function importPasskeys(file) {
+  const out = { imported: 0, duplicates: 0, failed: 0, total: 0, error: '', entries: [] };
+  let buf;
+  try {
+    const p = String(file || '').trim().replace(/^~(?=\/)/, os.homedir());
+    if (!p) { out.error = 'No file path given'; return out; }
+    buf = fs.readFileSync(p);
+  } catch (e) {
+    out.error = e.message;
+    return out;
+  }
+  let text;
+  if (buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b) {
+    try {
+      const AdmZip = require('adm-zip');
+      const zip = new AdmZip(buf);
+      const files = zip.getEntries().filter((e) => !e.isDirectory && /\.json$/i.test(e.entryName));
+      const chosen = files.find((e) => /(^|\/)data\.json$/i.test(e.entryName)) || files[0];
+      if (!chosen) { out.error = 'no data.json in that archive — use the unencrypted export'; return out; }
+      text = chosen.getData().toString('utf8');
+    } catch (e) {
+      out.error = 'archive: ' + e.message;
+      return out;
+    }
+  } else {
+    text = buf.toString('utf8');
+    if (text.trimStart().startsWith('-----BEGIN PGP')) {
+      out.error = 'that is the PGP-encrypted export — use the unencrypted ZIP';
+      return out;
+    }
+  }
+  let doc;
+  try { doc = JSON.parse(text); } catch (e) { out.error = 'json: ' + e.message; return out; }
+  const found = protonPasskeys(doc);
+  out.total = found.length;
+  if (!found.length) { out.error = 'no passkeys in that export'; return out; }
+
+  const stored = readPasskeys();
+  const seen = new Set(stored.map((p) => p.id));
+  const fresh = [];
+  for (const { pk, name } of found) {
+    let conv;
+    try { conv = passkeyFromProton(pk, name); } catch (e) { conv = { error: e.message }; }
+    if (conv.error) { out.failed++; console.log('[passkey] import skipped:', conv.error); continue; }
+    if (seen.has(conv.entry.id)) { out.duplicates++; continue; }
+    seen.add(conv.entry.id);
+    fresh.push(conv.entry);
+    out.entries.push({ rpId: conv.entry.rpId, name: conv.entry.name });
+  }
+  if (fresh.length) {
+    writePasskeys(stored.concat(fresh));   // encrypted at rest, same path as a harvest
+    for (const state of [...authenticators.values()]) {
+      for (const p of fresh) await addCredentialTo(state, p);
+    }
+  }
+  out.imported = fresh.length;
+  console.log('[passkey] imported', out.imported, 'duplicate', out.duplicates,
+    'unusable', out.failed, 'of', out.total);
+  return out;
+}
+ipcMain.handle('passkey:import', (_e, file) => importPasskeys(file));
 
 // ---------- bookmarks + history ----------
 

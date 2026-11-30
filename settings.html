@@ -106,6 +106,15 @@
   <div id="pk-list"></div>
 
   <div class="field">
+    <div class="lbl"><b>Import passkeys</b><small>Proton Pass export — the unencrypted .zip, or its data.json</small></div>
+    <div class="inline">
+      <input id="f-passkeys" type="text" spellcheck="false" autocomplete="off"
+        style="width: 250px" placeholder="path to Proton Pass_export_*.zip" />
+      <button id="btn-passkeys" class="btn">Import</button>
+    </div>
+  </div>
+
+  <div class="field">
     <div class="lbl"><b>Import cookies</b><small>Netscape cookies.txt exported from another browser (e.g. Brave)</small></div>
     <div class="inline">
       <input id="f-cookies" type="text" spellcheck="false" autocomplete="off"
@@ -289,6 +298,31 @@
       say('Refresh failed: ' + e.message);
     } finally {
       $('pk-refresh').disabled = false;
+    }
+  });
+
+  // Proton Pass export (the unencrypted ZIP, or its data.json). main.js parses
+  // the archive, converts each passkey to a PKCS#8 key and merges the vault
+  $('btn-passkeys').addEventListener('click', async () => {
+    const path = $('f-passkeys').value.trim();
+    if (!path) { say('Give the path to a Proton Pass export first'); return; }
+    $('btn-passkeys').disabled = true;
+    try {
+      const r = await api.call('passkey-import', path);
+      if (r && r.error) {
+        say('Import failed: ' + r.error);
+      } else {
+        const bits = [r.imported + ' imported'];
+        if (r.duplicates) bits.push(r.duplicates + ' already stored');
+        if (r.failed) bits.push(r.failed + ' unusable');
+        say(bits.join(', '));
+        if (r.imported) $('f-passkeys').value = '';
+      }
+      renderPasskeys();
+    } catch (e) {
+      say('Import failed: ' + e.message);
+    } finally {
+      $('btn-passkeys').disabled = false;
     }
   });
 
