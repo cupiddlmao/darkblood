@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld('darkblood', {
   passkeyMap: () => ipcRenderer.invoke('passkey:map'),
   passkeyRefresh: () => ipcRenderer.invoke('passkey:refresh'),
   passkeyDelete: (id) => ipcRenderer.invoke('passkey:delete', id),
+  passkeyImport: (file) => ipcRenderer.invoke('passkey:import', file),
   usGet: () => ipcRenderer.invoke('us:get'),
   usSave: (scripts) => ipcRenderer.invoke('us:save', scripts),
   usForUrl: (url) => ipcRenderer.invoke('us:for-url', url),
