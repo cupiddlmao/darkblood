@@ -1,7 +1,9 @@
 // The durability helpers: a broken write must not lose your data.
+// Also covers scrubUrl: dropping OAuth secrets must leave a valid URL.
 // Run with: npm test
 const fs = require('fs'), os = require('os'), path = require('path');
 const { writeFileAtomic, writeFileAtomicKeepBackup, readJsonFile } = require('../lib/store.js');
+const { scrubUrl } = require('../lib/scrub-url.js');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dbstore-'));
 const f = path.join(dir, 'session.json');
@@ -38,5 +40,32 @@ const after = fs.readFileSync(f, 'utf8');
 check('file is always complete', before.length > 0 && JSON.parse(after).length === 1);
 
 fs.rmSync(dir, { recursive: true, force: true });
+
+// ---------- scrubUrl: sensitive query params leave a valid URL behind ----------
+// The old regex-and-patch implementation turned ?state=Y&code=X&foo=Z into
+// ?state=Y?foo=Z, which is not a URL the browser can use.
+const S = 'https://a.test/cb';
+check('drops a lone sensitive param', scrubUrl(S + '?code=abc') === S);
+check('drops a leading param', scrubUrl(S + '?code=abc&state=Y') === S + '?state=Y');
+check('drops a middle param without breaking the query',
+  scrubUrl(S + '?state=Y&code=abc&foo=Z') === S + '?state=Y&foo=Z');
+check('drops a trailing param', scrubUrl(S + '?state=Y&token=abc') === S + '?state=Y');
+check('drops every sensitive param',
+  scrubUrl(S + '?code=1&token=2&access_token=3&refresh_token=4&id_token=5&session_state=6&state=Y') === S + '?state=Y');
+check('is case-insensitive about the key', scrubUrl(S + '?Code=abc&state=Y') === S + '?state=Y');
+check('leaves a URL with nothing sensitive untouched', scrubUrl(S + '?q=1&b=2') === S + '?q=1&b=2');
+check('leaves a URL with no query untouched', scrubUrl(S) === S);
+check('leaves non-URLs alone', scrubUrl('not a url') === 'not a url');
+check('every scrubbed output parses as a URL', (() => {
+  const cases = [
+    S + '?code=abc',
+    S + '?state=Y&code=abc&foo=Z',
+    S + '?code=1&token=2&access_token=3&refresh_token=4&id_token=5&session_state=6'
+  ];
+  return cases.every((u) => {
+    try { new URL(scrubUrl(u)); return true; } catch { return false; }
+  });
+})());
+
 console.log(fail ? '\n' + fail + ' check(s) failed' : '\nall checks passed');
 process.exit(fail ? 1 : 0);

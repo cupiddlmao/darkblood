@@ -1414,16 +1414,11 @@ ipcMain.handle('bookmark:state', (_e, url) => bookmarks.some((b) => b.url === ur
 ipcMain.handle('bookmark:list', () => bookmarks);
 
 // OAuth callbacks carry live one-time auth codes/tokens — keep the page but
-// drop the sensitive query params so they never land in history/suggestions
-const SENSITIVE_PARAMS = /\b(code|token|access_token|refresh_token|id_token|session_state)=[^&]*/gi;
-const scrubUrl = (u) => {
-  try {
-    const p = new URL(u);
-    if (!/[?&](code|token|access_token|refresh_token|id_token|session_state)=/.test(p.search)) return u;
-    p.search = p.search.replace(SENSITIVE_PARAMS, '').replace(/[?&]&/, '?').replace(/[?&]$/, '');
-    return p.toString();
-  } catch { return u; }
-};
+// drop the sensitive query params so they never land in history/suggestions.
+// The rebuild lives in lib/scrub-url.js (URLSearchParams over the parsed
+// query) so a removed middle param can never leave a stray '?' behind, and
+// the behaviour is covered by tests.
+const { scrubUrl } = require('./lib/scrub-url.js');
 
 ipcMain.on('history:add', (_e, url, title) => {
   if (!/^https?:\/\//.test(url)) return;
