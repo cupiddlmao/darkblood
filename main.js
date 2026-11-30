@@ -679,38 +679,38 @@ const storeModeOnce = () => {
   }
   return storeMode;
 };
-const readStore = () => {
+const readStore = (file) => {
   let buf;
-  try { buf = fs.readFileSync(PASSKEYS_FILE()); } catch { return []; }
+  try { buf = fs.readFileSync(file); } catch { return []; }
   let text;
   if (buf.length && buf[0] === STORE_MARK) {
     try { text = safeStorage.decryptString(Buffer.from(buf.slice(1).toString('utf8'), 'base64')); }
-    catch (e) { console.log('[passkey] decrypt:', e.message); return []; }
+    catch (e) { console.log('[store] decrypt:', e.message); return []; }
   } else {
     text = buf.toString('utf8');
   }
   try { return JSON.parse(text); } catch { return []; }
 };
-const writeStore = (list) => {
+const writeStore = (file, list) => {
   const json = JSON.stringify(list, null, 2);
   try {
     if (safeStorage.isEncryptionAvailable()) {
       const blob = safeStorage.encryptString(json).toString('base64');
-      fs.writeFileSync(PASSKEYS_FILE(), Buffer.concat([
+      fs.writeFileSync(file, Buffer.concat([
         Buffer.from([STORE_MARK]), Buffer.from(blob, 'utf8')
-      ]));
+      ]), { mode: 0o600 });
     } else {
-      fs.writeFileSync(PASSKEYS_FILE(), json);
+      fs.writeFileSync(file, json, { mode: 0o600 });
     }
-  } catch (e) { console.log('[passkey] write:', e.message); }
+  } catch (e) { console.log('[store] write:', e.message); }
 };
 const readPasskeys = () => {
-  const list = readStore();
+  const list = readStore(PASSKEYS_FILE());
   return Array.isArray(list)
     ? list.filter((p) => p && p.id && p.rpId && p.privateKeyPkcs8B64)
     : [];
 };
-const writePasskeys = (list) => writeStore(list);
+const writePasskeys = (list) => writeStore(PASSKEYS_FILE(), list);
 
 // a plaintext store from an earlier version is upgraded once, in place
 function migratePasskeyStore() {
@@ -720,10 +720,65 @@ function migratePasskeyStore() {
   if (!buf.length || buf[0] === STORE_MARK) return;
   const list = (() => { try { return JSON.parse(buf.toString('utf8')); } catch { return null; } })();
   if (!Array.isArray(list)) return;
-  writeStore(list);
+  writeStore(PASSKEYS_FILE(), list);
   console.log('[passkey] migrated plaintext store -> encrypted (' + list.length + ' passkey(s))');
 }
 const publicPasskey = (p) => ({ id: p.id, rpId: p.rpId, name: p.name, created: p.created });
+
+// ---------- session cookies ----------
+// Chromium throws session cookies away when the process exits, so a site you
+// logged into without "remember me" logs you out on the next start - your
+// tabs come back, but the session behind them does not. We keep the session
+// half of the cookie jar in the OS keyring and put it back before the first
+// page loads, which is what "continue where you left off" does elsewhere.
+// Cookies that carry an expiry already survive a restart on their own.
+const COOKIE_FILE = () => DATA('session-cookies.json');
+const cookieSnapshot = async () => {
+  const sess = session.fromPartition('persist:main');
+  const all = await sess.cookies.get({});
+  return all.filter((c) => c.session).map((c) => ({
+    name: c.name,
+    value: c.value,
+    domain: c.domain,
+    hostOnly: !!c.hostOnly,
+    path: c.path || '/',
+    secure: !!c.secure,
+    httpOnly: !!c.httpOnly,
+    sameSite: c.sameSite || 'unspecified'
+  }));
+};
+const saveSessionCookies = async () => {
+  if (!app.isReady()) return;
+  try { writeStore(COOKIE_FILE(), await cookieSnapshot()); } catch (e) { console.log('[cookies] save:', e.message); }
+};
+const restoreSessionCookies = async () => {
+  const list = readStore(COOKIE_FILE());
+  if (!Array.isArray(list) || !list.length) return 0;
+  const sess = session.fromPartition('persist:main');
+  let ok = 0;
+  for (const c of list) {
+    const domain = String(c.domain || '').replace(/^\./, '');
+    if (!domain || !c.name) continue;
+    const url = (c.secure ? 'https://' : 'http://') + domain + (c.path || '/');
+    try {
+      await sess.cookies.set({
+        url,
+        name: c.name,
+        value: c.value,
+        path: c.path || '/',
+        secure: !!c.secure,
+        httpOnly: !!c.httpOnly,
+        sameSite: c.sameSite || 'unspecified',
+        // a host-only cookie stays host-only: handing it a domain would let it
+        // leak to every subdomain
+        ...(c.hostOnly ? {} : { domain: c.domain })
+      });
+      ok++;
+    } catch (e) { console.log('[cookies] restore failed:', c.domain, c.name, e.message); }
+  }
+  if (ok) console.log('[cookies] restored', ok, 'session cookie(s)');
+  return ok;
+};
 
 const authenticators = new Map();   // webContents.id -> { authenticatorId, wc }
 
@@ -2047,7 +2102,7 @@ app.on('web-contents-created', (_e, contents) => {
   wireGuest(contents);
 });
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   if (!app.hasSingleInstanceLock()) return;   // losing second launch: quit pending
   // present as Chrome — sites (notably YouTube) serve broken/experimental
   // layouts to unknown Electron user-agents — but keep the app product token.
@@ -2161,6 +2216,9 @@ app.whenReady().then(() => {
   });
 
   trace('ready:protocols');
+  // put the session cookies back before any page loads, so a site you were
+  // logged into still sees you as logged in on a cold start
+  try { await restoreSessionCookies(); } catch (e) { console.log('[cookies] restore:', e.message); }
   createWindow();
   trace('ready:window-created');
   // The adblocker engine is only needed once a page navigates; load it while
@@ -2190,5 +2248,16 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
+});
+
+// keep the session-cookie copy fresh: a logout clears the cookie from the jar,
+// so the next snapshot drops it too
+setInterval(saveSessionCookies, 30000).unref?.();
+// the snapshot is asynchronous, so let it finish before the process goes away
+let cookieSaveDone = false;
+app.on('before-quit', (e) => {
+  if (cookieSaveDone) return;
+  e.preventDefault();
+  saveSessionCookies().finally(() => { cookieSaveDone = true; app.quit(); });
 });
 
