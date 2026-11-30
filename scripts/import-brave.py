@@ -24,8 +24,16 @@ def load(name):
     return []
 
 def save(name, arr):
-    with open(os.path.join(DATA, name), 'w') as f:
+    # Atomic, like lib/store.js: a crash or full disk mid-write must not leave
+    # the browser's live file truncated. Write a sibling temp file, fsync it,
+    # then rename over the target - the rename is atomic.
+    p = os.path.join(DATA, name)
+    tmp = p + '.tmp'
+    with open(tmp, 'w') as f:
         json.dump(arr, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, p)
 
 def norm(u):
     return u.rstrip('/')
