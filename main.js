@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard, safeStorage, nativeImage, ClipboardItem, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard, safeStorage, nativeImage, ClipboardItem, screen, powerSaveBlocker } = require('electron');
 
 // Startup tracing: silent unless DB_TRACE=1. Every line carries the process
 // clock (ms since spawn), so phases can be compared across runs.
@@ -2187,6 +2187,25 @@ ipcMain.on('ctx:show', (e, info) => {
   Menu.buildFromTemplate(items).popup({ window: host });
 });
 
+// Chrome/Brave keep the display awake while a tab plays media. Electron apps
+// have to do this themselves: one shared 'prevent-display-sleep' blocker while
+// any guest plays (audio or video, muted or not - a music tab should not blank
+// the screen either), released when the last player stops, navigates away or
+// its tab closes.
+const mediaPlaying = new Set();   // webContents.id of guests currently playing
+let displayBlockId = null;
+function refreshDisplayBlock() {
+  const want = mediaPlaying.size > 0;
+  if (want && displayBlockId === null) {
+    displayBlockId = powerSaveBlocker.start('prevent-display-sleep');
+    console.log('[powersave] display sleep blocked (media playing)');
+  } else if (!want && displayBlockId !== null) {
+    powerSaveBlocker.stop(displayBlockId);
+    displayBlockId = null;
+    console.log('[powersave] display sleep released');
+  }
+}
+
 // every tab gets the built-in passkey provider; popups get this same wiring
 // when they are adopted. The debugger (and with it the authenticator) dies with
 // the webContents, so nothing needs unwinding here.
@@ -2202,7 +2221,24 @@ function wireGuest(contents, opts = {}) {
   // little without ever hiding a real leak.
   contents.setMaxListeners(30);
   attachAuthenticator(contents);
-  contents.once('destroyed', () => authenticators.delete(contents.id));
+  contents.once('destroyed', () => {
+    authenticators.delete(contents.id);
+    mediaPlaying.delete(contents.id);
+    refreshDisplayBlock();
+  });
+  // display sleep: track this guest's playback, and a top-level navigation
+  // ends whatever the old page was playing
+  contents.on('media-started-playing', () => {
+    mediaPlaying.add(contents.id);
+    refreshDisplayBlock();
+  });
+  contents.on('media-paused', () => {
+    mediaPlaying.delete(contents.id);
+    refreshDisplayBlock();
+  });
+  contents.on('did-navigate', () => {
+    if (mediaPlaying.delete(contents.id)) refreshDisplayBlock();
+  });
   contents.on('devtools-opened', () => detachAuthenticator(contents));
   contents.on('devtools-closed', () => attachAuthenticator(contents));
   // no allowpopups route existed before: every open request now reaches main,
@@ -2437,6 +2473,10 @@ setInterval(saveSessionCookies, 30000).unref?.();
 // the snapshot is asynchronous, so let it finish before the process goes away
 let cookieSaveDone = false;
 app.on('before-quit', (e) => {
+  if (displayBlockId !== null) {
+    powerSaveBlocker.stop(displayBlockId);
+    displayBlockId = null;
+  }
   if (cookieSaveDone) return;
   e.preventDefault();
   // the session is written on every change, so the copy on disk is current;
