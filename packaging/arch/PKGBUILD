@@ -1,10 +1,7 @@
 # Maintainer: noah <eperal@protonmail.com>
 #
-# Build from a local checkout:
+# Build (fetches the release tarball from GitHub):
 #     cd packaging/arch && makepkg -si
-#
-# Build from a published release (set pkgver to the release tag):
-#     pkgver=0.2.0 makepkg -si
 #
 # Releasing a new version:
 #   1. bump "version" in package.json (the settings page reads it from there)
@@ -23,9 +20,9 @@ url='https://github.com/cupiddlmao/darkblood'
 license=('MIT')
 depends=('electron44')
 makedepends=('npm')
-# The source tarball is built from the checkout by ./make-tarball.sh.
-source=("$pkgname-$pkgver.tar.gz" 'darkblood.sh' 'darkblood.desktop' 'darkblood.svg')
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
+# Everything else — launcher, desktop entry, icon — is read from the tarball.
+source=("$pkgname-$pkgver.tar.gz::https://github.com/cupiddlmao/darkblood/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('595963006ed9f16954e49ecfdf6cf1bd5da435ac9116cce682c5bf5c86d6a9c0')
 
 build() {
   cd "$pkgname-$pkgver"
@@ -57,8 +54,8 @@ package() {
          "$app/node_modules/semver" "$app/node_modules/.bin/electron" \
          "$app/node_modules/.bin/install-electron" "$app/node_modules/.bin/semver"
 
-  install -Dm755 "$srcdir/darkblood.sh" "$pkgdir/usr/bin/darkblood"
-  install -Dm644 "$srcdir/darkblood.desktop" "$pkgdir/usr/share/applications/darkblood.desktop"
-  install -Dm644 "$srcdir/darkblood.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/darkblood.svg"
+  install -Dm755 packaging/arch/darkblood.sh "$pkgdir/usr/bin/darkblood"
+  install -Dm644 packaging/arch/darkblood.desktop "$pkgdir/usr/share/applications/darkblood.desktop"
+  install -Dm644 packaging/arch/darkblood.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/darkblood.svg"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

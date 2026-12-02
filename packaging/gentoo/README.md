@@ -8,6 +8,7 @@ packaging/gentoo/
 ├── profiles/repo_name            darkblood
 └── www-client/darkblood/
     ├── darkblood-0.1.0.ebuild
+    ├── Manifest                      checksums for both distfiles
     ├── metadata.xml
     └── files/
         ├── darkblood.desktop
@@ -40,27 +41,19 @@ sudo emerge -av www-client/darkblood
 
 Then start it from the application menu or with `darkblood`.
 
-## The source tarball
+## Both distfiles are published
 
-The ebuild fetches `https://github.com/cupiddlmao/darkblood/archive/refs/tags/v${PV}.tar.gz`,
-so the tag has to exist upstream. Until it does, build the tarball locally from
-a checkout and drop it in `DISTDIR`:
+The ebuild fetches the `v0.1.0` tag archive from GitHub and the Electron
+runtime from Electron's own release, so Portage needs no local staging. The
+`Manifest` committed next to the ebuild holds both checksums — which is why the
+tag had to exist before it could be generated.
 
-```sh
-cd packaging/arch && ./make-tarball.sh
-sudo cp darkblood-0.1.0.tar.gz "$(portageq distdir)/"
-```
-
-`make-tarball.sh` produces the same directory layout as a GitHub archive
-(`darkblood-0.1.0/`), but not the same bytes. So when the real tag exists,
-generate the Manifest from the fetched archive:
+When you add a version, generate the Manifest from the fetched archive and
+commit it with the ebuild:
 
 ```sh
-sudo ebuild /var/db/repos/darkblood/www-client/darkblood/darkblood-0.1.0.ebuild manifest
+sudo ebuild /var/db/repos/darkblood/www-client/darkblood/darkblood-<ver>.ebuild manifest
 ```
-
-Commit the resulting `Manifest` alongside the ebuild. The Electron distfile
-hash is stable and needs no regeneration.
 
 ## Why the runtime is bundled
 

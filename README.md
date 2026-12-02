@@ -102,7 +102,6 @@ Plasma on Wayland.
 ## Installing on Arch Linux
 
     cd packaging/arch
-    ./make-tarball.sh
     makepkg -si
 
 The app is plain JavaScript on top of Electron, so there is nothing to

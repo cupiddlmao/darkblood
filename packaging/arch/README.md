@@ -6,14 +6,15 @@ tree and uses the Electron runtime from the Arch repos.
 
 ## Install
 
-Build and install from a checkout of the repository:
+From a checkout of the repository:
 
     cd packaging/arch
-    ./make-tarball.sh
     makepkg -si
 
-`makepkg -si` asks for the sudo password and installs the package with
-pacman. To install the finished package on another machine instead:
+This downloads the `v${pkgver}` source archive from GitHub, so it works from
+any clone of the repo. `makepkg -si` asks for the sudo password and installs
+the package with pacman. To install the finished package on another machine
+instead:
 
     scp darkblood-0.1.0-1-any.pkg.tar.zst friend@host:/tmp/
     ssh friend@host 'sudo pacman -U /tmp/darkblood-0.1.0-1-any.pkg.tar.zst'
@@ -29,7 +30,6 @@ started from a terminal with `darkblood`.
 | Path | What it is |
 | --- | --- |
 | `PKGBUILD` | the package recipe |
-| `make-tarball.sh` | builds the source tarball from the checkout |
 | `darkblood.sh` | `/usr/bin/darkblood`, the launcher |
 | `darkblood.desktop` | the application menu entry |
 | `darkblood.svg` | the icon |
