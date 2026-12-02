@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="person">
+		<email>eperal@protonmail.com</email>
+		<name>noah</name>
+	</maintainer>
+	<upstream>
+		<remote-id type="github">cupiddlmao/darkblood</remote-id>
+	</upstream>
+	<longdescription>
+		darkblood is a desktop web browser built on Electron: it blocks ads and
+		trackers with Ghostery's filter engine, keeps passkeys in the OS secret
+		store, runs userscripts, and restores its session on start.
+	</longdescription>
+</pkgmetadata>

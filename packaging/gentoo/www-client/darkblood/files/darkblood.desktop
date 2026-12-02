@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=darkblood
+GenericName=Web Browser
+Comment=A small Electron browser for Linux: ad blocking, passkeys, userscripts
+Exec=darkblood %U
+Icon=darkblood
+Terminal=false
+StartupNotify=true
+StartupWMClass=darkblood
+Categories=Network;WebBrowser;
+Keywords=browser;web;internet;adblock;passkey;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;

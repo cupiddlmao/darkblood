@@ -1,0 +1,64 @@
+# Maintainer: noah <eperal@protonmail.com>
+#
+# Build from a local checkout:
+#     cd packaging/arch && makepkg -si
+#
+# Build from a published release (set pkgver to the release tag):
+#     pkgver=0.2.0 makepkg -si
+#
+# Releasing a new version:
+#   1. bump "version" in package.json (the settings page reads it from there)
+#   2. bump pkgver here to match, and pkgrel to 1
+#   3. tag vX.Y.Z and push the tag
+#   4. publish a GitHub release for that tag
+#   5. run `updpkgsums` to fill in the checksums
+#
+# The Electron runtime comes from the Arch repos, so pacman keeps it updated.
+pkgname=darkblood
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='A small, opinionated Electron browser for Linux: real ad blocking, built-in passkeys, userscripts'
+arch=('any')
+url='https://github.com/cupiddlmao/darkblood'
+license=('MIT')
+depends=('electron44')
+makedepends=('npm')
+# The source tarball is built from the checkout by ./make-tarball.sh.
+source=("$pkgname-$pkgver.tar.gz" 'darkblood.sh' 'darkblood.desktop' 'darkblood.svg')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+build() {
+  cd "$pkgname-$pkgver"
+  # --ignore-scripts: the Electron download script must not run here, the
+  # runtime comes from the Arch repos instead.
+  npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  npm test
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  local app="$pkgdir/usr/lib/$pkgname"
+
+  install -d "$app"
+  install -m644 main.js preload.js renderer.js hooks.js package.json style.css \
+    index.html newtab.html settings.html history.html scripts.html "$app/"
+  cp -r lib node_modules "$app/"
+
+  # Electron itself comes from the repos. The npm copy that
+  # @ghostery/adblocker-electron pulls in is only an install shim plus
+  # extractor binaries for other platforms, and its helpers (@electron/get,
+  # env-paths, semver) are used by nothing else.
+  rm -rf "$app/node_modules/electron" "$app/node_modules/@electron-internal" \
+         "$app/node_modules/@electron" "$app/node_modules/env-paths" \
+         "$app/node_modules/semver" "$app/node_modules/.bin/electron" \
+         "$app/node_modules/.bin/install-electron" "$app/node_modules/.bin/semver"
+
+  install -Dm755 "$srcdir/darkblood.sh" "$pkgdir/usr/bin/darkblood"
+  install -Dm644 "$srcdir/darkblood.desktop" "$pkgdir/usr/share/applications/darkblood.desktop"
+  install -Dm644 "$srcdir/darkblood.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/darkblood.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

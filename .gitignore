@@ -11,6 +11,12 @@ dist/
 out/
 build/
 
+# Arch package build output (packaging/arch)
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/*.pkg.tar.*
+packaging/arch/darkblood-*.tar.gz
+
 # editor / OS noise
 .DS_Store
 Thumbs.db

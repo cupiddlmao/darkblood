@@ -99,6 +99,40 @@ extensions and pages end up in the same security model.
 Linux, Node 18+, and a desktop session. Built and used on CachyOS with KDE
 Plasma on Wayland.
 
+## Installing on Arch Linux
+
+    cd packaging/arch
+    ./make-tarball.sh
+    makepkg -si
+
+The app is plain JavaScript on top of Electron, so there is nothing to
+compile. The Electron runtime comes from the Arch repos and stays updated by
+pacman. See `packaging/arch/README.md` for the details and for releasing a
+new version.
+
+## Installing on Gentoo
+
+The `packaging/gentoo` directory is a small overlay with an ebuild for the
+browser. Gentoo ships no Electron package, so that ebuild bundles the official
+prebuilt runtime instead of depending on the system.
+
+    sudo mkdir -p /var/db/repos /etc/portage/repos.conf
+    sudo cp -r packaging/gentoo /var/db/repos/darkblood
+    printf '[darkblood]\nlocation = /var/db/repos/darkblood\n' \
+      | sudo tee /etc/portage/repos.conf/darkblood.conf
+    echo 'www-client/darkblood ~amd64' | sudo tee /etc/portage/package.accept_keywords/darkblood
+    sudo emerge -av www-client/darkblood
+
+See `packaging/gentoo/README.md` for the source tarball step and for the
+reasons behind the ebuild's dependency list.
+
+## Checking for updates
+
+The settings page has a **Check for updates** button. It asks GitHub for the
+latest published release of this repository and compares it with the running
+version. When a newer release exists, the button turns into **Open release**
+and opens that release page.
+
 ## Known limitations
 
 - macOS and Windows are untested. The Linux-specific bits (secret storage,
