@@ -64,7 +64,9 @@ function attachWebview(tab, url, opts = {}) {
   $('views').appendChild(webview);
 
   webview.addEventListener('dom-ready', () => {
-    webview.classList.remove('hidden');
+    // dom-ready fires for a page that finished loading in the background too.
+    // Revealing it here would stack it over the tab the user actually picked.
+    if (tab.id === active) webview.classList.remove('hidden');
     // guest webContents id only resolves after dom-ready
     try {
       const id = webview.getWebContentsId();
