@@ -131,6 +131,11 @@
     </select>
   </div>
 
+  <div class="field">
+    <div class="lbl"><b>Updates</b><small id="upd-status">Checks the GitHub releases page</small></div>
+    <button id="btn-update" class="btn">Check for updates</button>
+  </div>
+
   <div id="msg"></div>
 </div>
 
@@ -170,6 +175,8 @@
 
   let api = null;
   let msgT = null;
+  let installed = '';
+  let releaseUrl = null;
 
   function say(text) {
     $('msg').textContent = text;
@@ -186,6 +193,7 @@
     $('f-port').value = v.downloadsPort ?? 15151;
     $('f-port').disabled = !$('f-abd').checked;
     $('f-startup').value = v.startup || 'resume';
+    if (v.version) installed = v.version;
     document.documentElement.style.setProperty('--red', v.accent || '#eb6f92');
   }
 
@@ -206,6 +214,32 @@
   $('f-abd').addEventListener('change', () => save({ downloadsUseAbd: $('f-abd').checked }));
   $('f-port').addEventListener('change', () => save({ downloadsPort: $('f-port').value }));
   $('f-startup').addEventListener('change', () => save({ startup: $('f-startup').value }));
+
+  // asks GitHub for the newest release; the button then opens that release page
+  $('btn-update').addEventListener('click', async () => {
+    if (releaseUrl) {
+      try { await api.call('open-url', releaseUrl); } catch (e) { say('Could not open: ' + e.message); }
+      return;
+    }
+    $('btn-update').disabled = true;
+    $('upd-status').textContent = 'Checking GitHub…';
+    try {
+      const r = await api.call('update-check');
+      if (r.error) {
+        $('upd-status').textContent = r.error + ' · installed v' + r.current;
+      } else if (r.available) {
+        releaseUrl = r.url;
+        $('upd-status').textContent = 'v' + r.latest + ' is out — you have v' + r.current;
+        $('btn-update').textContent = 'Open release';
+      } else {
+        $('upd-status').textContent = 'You are up to date (v' + r.current + ')';
+      }
+    } catch (e) {
+      $('upd-status').textContent = 'Check failed: ' + e.message;
+    } finally {
+      $('btn-update').disabled = false;
+    }
+  });
 
   $('btn-cookies').addEventListener('click', async () => {
     const path = $('f-cookies').value.trim();
@@ -343,6 +377,7 @@
     try {
       api = await relayReady();
       apply(await api.call('get'));
+      $('upd-status').textContent = 'Installed v' + installed + ' · checked on demand';
       renderScripts();
       renderPasskeys();
     } catch (e) { $('msg').textContent = 'Load failed: ' + e.message; }

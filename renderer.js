@@ -1492,6 +1492,13 @@ async function answerPageRequest(webview, kind, req) {
       if (req.op === 'open-scripts') { createTab(SCRIPTS_URL); return await reply(true, true); }
       // cookies.txt import: the page has no fs, main parses + writes the cookies
       if (req.op === 'import-cookies') return await reply(true, await window.darkblood.settingsImportCookies(req.payload));
+      if (req.op === 'update-check') return await reply(true, await window.darkblood.updateCheck());
+      // only release pages on GitHub are opened from the update button
+      if (req.op === 'open-url') {
+        if (!/^https:\/\/github\.com\//.test(String(req.payload))) return await reply(false, 'not a GitHub link');
+        createTab(req.payload);
+        return await reply(true, true);
+      }
       // passkey management: list / pull from the live authenticator / delete
       if (req.op === 'passkey-list') return await reply(true, await window.darkblood.passkeyList());
       if (req.op === 'passkey-refresh') return await reply(true, await window.darkblood.passkeyRefresh());

@@ -572,6 +572,7 @@ const DATA = (f) => path.join(app.getPath('userData'), f);
 // the browser looks like it forgot everything. The helpers in lib/store.js
 // write atomically and keep the previous good copy as a fallback.
 const { writeFileAtomic, writeFileAtomicKeepBackup, readJsonFile } = require('./lib/store.js');
+const { checkForUpdate } = require('./lib/update.js');
 const readJson = (f, fallback) => readJsonFile(DATA(f), fallback);
 // one debounce per file — a single shared timer let a history write cancel a
 // pending bookmarks write (losing saved scroll positions)
@@ -610,10 +611,12 @@ const saveSettings = () => {
 // the derived search template, so only main.js knows the engine URLs
 const settingsView = () => {
   const eng = SEARCH_ENGINES[settings.searchEngine] || SEARCH_ENGINES.ddg;
-  return { ...settings, searchUrl: eng.url, searchName: eng.name };
+  return { ...settings, searchUrl: eng.url, searchName: eng.name, version: app.getVersion() };
 };
 
 ipcMain.handle('settings:get', () => settingsView());
+// settings page "Check for updates": asks GitHub for the latest published release
+ipcMain.handle('update:check', () => checkForUpdate({ fetch: net.fetch, current: app.getVersion() }));
 ipcMain.handle('settings:set', (_e, patch) => {
   if (!patch || typeof patch !== 'object') return settingsView();
   const next = { ...patch };

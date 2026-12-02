@@ -5,7 +5,7 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node tests/store.test.js"
+    "test": "node tests/store.test.js && node tests/update.test.js"
   },
   "devDependencies": {
     "electron": "45.5.0"

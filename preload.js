@@ -27,6 +27,7 @@ contextBridge.exposeInMainWorld('darkblood', {
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   settingsSet: (patch) => ipcRenderer.invoke('settings:set', patch),
   settingsImportCookies: (file) => ipcRenderer.invoke('cookies:import', file),
+  updateCheck: () => ipcRenderer.invoke('update:check'),
   passkeyList: () => ipcRenderer.invoke('passkey:list'),
   passkeyMap: () => ipcRenderer.invoke('passkey:map'),
   passkeyRefresh: () => ipcRenderer.invoke('passkey:refresh'),
