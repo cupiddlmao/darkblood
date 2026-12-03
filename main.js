@@ -19,7 +19,18 @@ protocol.registerSchemesAsPrivileged([
 const { ElectronChromeExtensions } = require('electron-chrome-extensions');
 // identity hooks are shared with the renderer so tabs and popups present the
 // exact same page surface (see hooks.js)
-const { UA_HOOK, CHROMEISH_HOOK, PASSKEY_HOOK } = require('./hooks.js');
+const { UA_HOOK, CHROMEISH_HOOK, PASSKEY_HOOK, appPage } = require('./hooks.js');
+const { resolveDbappPath, isDbappAsset, isDbappUrl, isShellUrl } = require('./lib/dbapp-path.js');
+const { passkeyHost, hostMatchesRpId } = require('./lib/passkey-host.js');
+const { isPermissionAllowed, mediaOrigin, mediaTypesOf } = require('./lib/permissions.js');
+const {
+  kindsOfMedia, kindOfMediaType, sentenceFor, decisionFor,
+  remember: rememberPermission, normalizeSitePermissions
+} = require('./lib/site-permissions.js');
+const { PromptBook } = require('./lib/permission-prompt.js');
+const { keyringState } = require('./lib/keyring.js');
+const { readCapped } = require('./lib/read-capped.js');
+const { isGoogleUrl } = require('./lib/google-host.js');
 trace('boot:requires-done');
 // electron-chrome-extensions touches guest webContents that may already be
 // destroyed (ExtensionStore.removeTab race): swallow only that, log the rest
@@ -206,6 +217,17 @@ function createWindow(opts = {}) {
     q.push('max=1', 'w=' + saved.width);
   }
   trace('win:constructed');
+  // The shell's preload exposes the whole browser IPC bridge, so this window
+  // must never render anything but our own dbapp UI. Chromium will navigate a
+  // page on a dropped link or file; without this guard that page would inherit
+  // window.darkblood.
+  const guardShellNavigation = (event, url) => {
+    if (isShellUrl(url)) return;
+    event.preventDefault();
+    console.log('[shell] blocked navigation to', String(url).slice(0, 120));
+  };
+  w.webContents.on('will-navigate', guardShellNavigation);
+  w.webContents.on('will-redirect', guardShellNavigation);
   w.webContents.once('dom-ready', () => trace('shell:dom-ready'));
   w.webContents.once('did-finish-load', () => trace('shell:did-finish-load'));
   w.loadURL('dbapp://browser/index.html' + (q.length ? '?' + q.join('&') : ''));
@@ -226,6 +248,14 @@ function createWindow(opts = {}) {
     trackWindowBounds(w);
   }
   w.on('closed', () => detachedWins.delete(w));
+  // A page's HTML fullscreen request fullscreens the whole window too, so the
+  // shell's chrome has to hide for that as well as for F11. The window is the
+  // source of truth: whichever path entered fullscreen, both events fire here.
+  const tellFullscreen = () => {
+    if (!w.isDestroyed()) w.webContents.send('fullscreen', w.isFullScreen());
+  };
+  w.on('enter-full-screen', tellFullscreen);
+  w.on('leave-full-screen', tellFullscreen);
 
   // surface renderer errors on our stdout so failures aren't silent
   w.webContents.on('console-message', (e) => {
@@ -335,7 +365,8 @@ function injectIdentity(contents) {
   if (!contents || contents.isDestroyed()) return;
   contents.executeJavaScript(CHROMEISH_HOOK + UA_HOOK, true).catch(() => {});
   try {
-    contents.executeJavaScript(PASSKEY_HOOK(JSON.stringify(passkeyMap())), false).catch(() => {});
+    const host = passkeyHost(contents.getURL());
+    contents.executeJavaScript(PASSKEY_HOOK(JSON.stringify(passkeyMap(host))), false).catch(() => {});
   } catch {}
 }
 
@@ -415,11 +446,14 @@ ipcMain.handle('tab:detach', (e, url) => {
 });
 
 // window controls for the frameless titlebar (per-window)
-ipcMain.on('win', (e, action) => {
+ipcMain.on('win', (e, action, arg) => {
   const w = BrowserWindow.fromWebContents(e.sender);
   if (!w) return;
   if (action === 'minimize') w.minimize();
   else if (action === 'maximize') w.isMaximized() ? w.unmaximize() : w.maximize();
+  else if (action === 'fullscreen') {
+    w.setFullScreen(typeof arg === 'boolean' ? arg : !w.isFullScreen());
+  }
   else if (action === 'close') w.close();
 });
 
@@ -565,6 +599,148 @@ async function startShieldEngine() {
   }
 }
 
+// Camera, microphone, clipboard reads and location share one prompt. main asks
+// the shell that owns the page and stores the answer per origin in
+// settings.json, so a site is not asked again on every launch; Settings has a
+// reset that clears them. Closing the tab or window while the card is open is
+// not an answer, so it writes nothing.
+const permissionPrompts = new PromptBook();
+
+const sitePermissions = () => normalizeSitePermissions(settings.sitePermissions);
+const saveSitePermissions = (next) => {
+  settings = { ...settings, sitePermissions: next };
+  saveSettings();
+};
+const decidePermission = (origin, kinds, allow) => saveSitePermissions(
+  rememberPermission(sitePermissions(), origin, kinds, allow)
+);
+
+// Where the request came from. Chromium supplies the security origin for most
+// permissions; the tab's own URL is the last resort (and is already checked by
+// mediaOrigin, so dbapp:// and file:// never get a stored answer).
+const permissionOrigin = (contents, details, fallback) => mediaOrigin(
+  (details && details.securityOrigin) ||
+  (details && details.requestingUrl) ||
+  fallback ||
+  (contents && !contents.isDestroyed() && contents.getURL())
+);
+
+// What Electron's permission names mean in the store: 'media' is camera
+// (video) and microphone (audio). Anything else has no kinds and is not asked.
+function permissionKinds(permission, details) {
+  if (permission === 'media') return kindsOfMedia(mediaTypesOf(details));
+  if (permission === 'clipboard-read') return ['clipboard'];
+  if (permission === 'geolocation') return ['location'];
+  return [];
+}
+
+function settlePermission(prompt, allow, { persist = true, dismiss = false } = {}) {
+  if (permissionPrompts.settle(prompt.id) !== prompt) return;
+  prompt.cleanup();
+  // The card lives in the shell, so clicking it moved keyboard focus off the
+  // page that asked. Hand focus back: a clipboard read fails with "document
+  // is not focused" even once it has been granted.
+  try { if (prompt.guest && !prompt.guest.isDestroyed()) prompt.guest.focus(); } catch {}
+  if (persist) decidePermission(prompt.origin, prompt.kinds, allow);
+  for (const callback of prompt.callbacks) {
+    try { callback(!!allow); } catch {}
+  }
+  if (dismiss && !prompt.host.isDestroyed()) {
+    try { prompt.host.send('permission-cancel', prompt.id); } catch {}
+  }
+}
+
+// Watch one request's tab. Navigating to another page (not a hash change) or
+// closing the tab withdraws that request only. Returns the detach function.
+function watchGuest(contents, onGone) {
+  const onNavigate = (e, url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) onGone();
+  };
+  const onDestroyed = () => onGone();
+  contents.on('did-start-navigation', onNavigate);
+  contents.once('destroyed', onDestroyed);
+  return () => {
+    try { contents.removeListener('did-start-navigation', onNavigate); } catch {}
+    try { contents.removeListener('destroyed', onDestroyed); } catch {}
+  };
+}
+
+// A request that gave up is not an answer, so nothing is stored. The card
+// closes only when no request is still waiting on it.
+function withdrawRequest(prompt, callback) {
+  if (!permissionPrompts.drop(prompt, callback)) return;
+  prompt.leaves.get(callback)?.();
+  prompt.leaves.delete(callback);
+  try { callback(false); } catch {}
+  if (!prompt.callbacks.length) settlePermission(prompt, false, { persist: false, dismiss: true });
+}
+
+// The check handler runs first (and says no while undecided); Electron then
+// makes the request, which lands here and opens the shell prompt.
+function askPermission(contents, callback, kinds, origin) {
+  if (!origin || !kinds.length) return callback(false);
+  if (contents && contents.isDestroyed()) return callback(false);
+  const decision = decisionFor(sitePermissions(), origin, kinds);
+  if (decision === 'allow') return callback(true);
+  if (decision === 'block') return callback(false);
+
+  // a popup has no shell of its own, but the primary window can still ask
+  const shell = shellFor(contents);
+  let host = null;
+  try { host = contents.hostWebContents; } catch {}
+  if (!host || host.isDestroyed()) host = shell && !shell.isDestroyed() ? shell.webContents : null;
+  if (!host || host.isDestroyed()) return callback(false);
+
+  // one card per window/origin/kind set: a page that asks twice while the user
+  // is deciding joins the prompt that is already open
+  const { prompt, joined } = permissionPrompts.open(host, origin, kinds, callback);
+  if (!joined) {
+    prompt.guest = contents;
+    prompt.leaves = new Map();
+  }
+  // every joined request keeps its own tab watch
+  prompt.leaves.set(callback, watchGuest(contents, () => withdrawRequest(prompt, callback)));
+  if (joined) return;
+
+  const hostGone = () => settlePermission(prompt, false, { persist: false });
+  prompt.cleanup = () => {
+    try { host.removeListener('destroyed', hostGone); } catch {}
+    for (const detach of prompt.leaves.values()) detach();
+    prompt.leaves.clear();
+  };
+  host.once('destroyed', hostGone);
+  try {
+    host.send('permission-request', {
+      id: prompt.id, origin, kinds, what: sentenceFor(kinds),
+      wcId: contents && contents.id
+    });
+  } catch { settlePermission(prompt, false, { persist: false }); }
+}
+
+ipcMain.on('permission-response', (event, id, allow) => {
+  const prompt = permissionPrompts.get(Number(id));
+  if (!prompt || event.sender !== prompt.host) return;
+  settlePermission(prompt, allow === true);
+});
+
+function initPermissions(sess) {
+  sess.setPermissionRequestHandler((contents, permission, callback, details) => {
+    const kinds = permissionKinds(permission, details);
+    if (kinds.length) return askPermission(contents, callback, kinds, permissionOrigin(contents, details));
+    callback(isPermissionAllowed(permission));
+  });
+  sess.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
+    if (permission === 'media' || permission === 'clipboard-read' || permission === 'geolocation') {
+      const kinds = permission === 'media'
+        ? kindOfMediaType(details && details.mediaType)
+        : permissionKinds(permission, details);
+      const origin = permissionOrigin(contents, details, requestingOrigin);
+      return decisionFor(sitePermissions(), origin, kinds) === 'allow';
+    }
+    return isPermissionAllowed(permission);
+  });
+}
+
 // ---------- settings ----------
 const DATA = (f) => path.join(app.getPath('userData'), f);
 // A plain write can be cut in half by a crash or a full disk, and a
@@ -576,13 +752,25 @@ const { checkForUpdate } = require('./lib/update.js');
 const readJson = (f, fallback) => readJsonFile(DATA(f), fallback);
 // one debounce per file — a single shared timer let a history write cancel a
 // pending bookmarks write (losing saved scroll positions)
+// file -> { timer, data }: only files with a pending write are in the map
 const saveTimers = new Map();
 const writeJsonSoon = (f, data) => {
-  clearTimeout(saveTimers.get(f));
-  saveTimers.set(f, setTimeout(() => {
+  clearTimeout(saveTimers.get(f)?.timer);
+  const timer = setTimeout(() => {
     saveTimers.delete(f);
     try { writeFileAtomicKeepBackup(DATA(f), JSON.stringify(data)); } catch {}
-  }, 500));
+  }, 500);
+  saveTimers.set(f, { timer, data });
+};
+// before-quit has to beat the 500 ms debounce: otherwise the last bookmark,
+// scroll position or history entry never reaches disk. Only the files that
+// are still pending are written.
+const flushDebouncedJson = () => {
+  for (const [f, { timer, data }] of saveTimers) {
+    clearTimeout(timer);
+    try { writeFileAtomicKeepBackup(DATA(f), JSON.stringify(data)); } catch {}
+  }
+  saveTimers.clear();
 };
 
 const SETTINGS_DEFAULTS = {
@@ -592,7 +780,8 @@ const SETTINGS_DEFAULTS = {
   downloadsUseAbd: true,     // hand downloads to AB Download Manager
   downloadsPort: 15151,      // AB DM REST port
   startup: 'resume',         // 'resume' saved session | 'fresh' new tab
-  windowBounds: null         // last primary-window geometry + maximized flag
+  windowBounds: null,        // last primary-window geometry + maximized flag
+  sitePermissions: {}        // origin -> { camera|microphone|clipboard|location: 'allow'|'block' }
 };
 const SEARCH_ENGINES = {
   ddg:       { name: 'DuckDuckGo',   url: 'https://duckduckgo.com/?q=%s' },
@@ -603,15 +792,32 @@ const SEARCH_ENGINES = {
 
 const tSettings = process.uptime() * 1000;
 let settings = { ...SETTINGS_DEFAULTS, ...readJson('settings.json', {}) };
+// a hand-edited or truncated file must not become a grant for a bogus origin
+settings.sitePermissions = normalizeSitePermissions(settings.sitePermissions);
 trace('io:settings-read ' + (process.uptime() * 1000 - tSettings).toFixed(1) + 'ms');
 const saveSettings = () => {
   try { writeFileAtomicKeepBackup(DATA('settings.json'), JSON.stringify(settings, null, 2)); } catch {}
 };
 // what the settings page and the host renderer see: the stored values plus
 // the derived search template, so only main.js knows the engine URLs
+// Linux safeStorage silently falls back to a built-in key when no keyring is
+// running. The vault is still encrypted, but not with the OS keyring, so the
+// settings page must not claim protection that isn't there.
+const keyringStatus = () => {
+  let backend = 'os';
+  if (process.platform === 'linux') {
+    try { backend = safeStorage.getSelectedStorageBackend() || 'unknown'; }
+    catch { backend = 'unknown'; }
+  }
+  return keyringState(canEncrypt(), backend);
+};
 const settingsView = () => {
   const eng = SEARCH_ENGINES[settings.searchEngine] || SEARCH_ENGINES.ddg;
-  return { ...settings, searchUrl: eng.url, searchName: eng.name, version: app.getVersion() };
+  return {
+    ...settings, searchUrl: eng.url, searchName: eng.name,
+    sitePermissions: normalizeSitePermissions(settings.sitePermissions),
+    version: app.getVersion(), keyring: keyringStatus()
+  };
 };
 
 ipcMain.handle('settings:get', () => settingsView());
@@ -620,6 +826,8 @@ ipcMain.handle('update:check', () => checkForUpdate({ fetch: net.fetch, current:
 ipcMain.handle('settings:set', (_e, patch) => {
   if (!patch || typeof patch !== 'object') return settingsView();
   const next = { ...patch };
+  // only the reset handler and the prompt write these; a page patch must not
+  if ('sitePermissions' in next) delete next.sitePermissions;
   if ('searchEngine' in next && !SEARCH_ENGINES[next.searchEngine]) delete next.searchEngine;
   if ('sleepMinutes' in next) {
     const n = Number(next.sleepMinutes);
@@ -633,6 +841,13 @@ ipcMain.handle('settings:set', (_e, patch) => {
   if ('downloadsUseAbd' in next) next.downloadsUseAbd = !!next.downloadsUseAbd;
   settings = { ...settings, ...next };
   saveSettings();
+  return settingsView();
+});
+
+// Settings' reset control: forget every site answer. Cards that are still open
+// keep running (they belong to a request the user is looking at right now).
+ipcMain.handle('permissions:reset', () => {
+  saveSitePermissions({});
   return settingsView();
 });
 
@@ -798,8 +1013,20 @@ const readPasskeys = () => {
   if (!Array.isArray(list)) throw new StoreError('passkeys.json is not a list');
   return list.filter((p) => p && p.id && p.rpId && p.privateKeyPkcs8B64);
 };
-const writePasskeys = (list, opts = {}) =>
-  writeStore(PASSKEYS_FILE(), list, { isPasskeys: true, allowEmpty: !!opts.allowEmpty });
+// The map is rebuilt on every page load. Reading and decrypting the vault is
+// the expensive part, so keep the last list until something writes it.
+let passkeyCache = null;
+const readPasskeysCached = () => {
+  if (!passkeyCache) passkeyCache = readPasskeys();
+  return passkeyCache;
+};
+const writePasskeys = (list, opts = {}) => {
+  try {
+    return writeStore(PASSKEYS_FILE(), list, { isPasskeys: true, allowEmpty: !!opts.allowEmpty });
+  } finally {
+    passkeyCache = null;
+  }
+};
 
 // a plaintext store from an earlier version is upgraded once, in place
 function migratePasskeyStore() {
@@ -908,6 +1135,10 @@ async function harvestPasskeys(state) {
     catch (e) { console.log('[passkey] harvest write failed:', e.message); return []; }
     console.log('[passkey] stored', fresh.length, 'new passkey(s):',
       fresh.map((p) => p.rpId).join(', '));
+    // a trusted notice, unlike the page console message it replaces
+    hostNotify(fresh.length === 1
+      ? 'Passkey saved for ' + fresh[0].rpId
+      : fresh.length + ' passkeys saved');
   }
   return fresh;
 }
@@ -1075,12 +1306,16 @@ ipcMain.handle('passkey:list', () => readPasskeys().map(publicPasskey));
 // get() work (Electron's WebAuthn delegate refuses an empty allowCredentials)
 const toB64u = (b64) => String(b64 || '')
   .split('+').join('-').split('/').join('_').replace(/=+$/, '');
-const passkeyMap = () => {
+const passkeyMap = (host) => {
   const map = {};
+  // never hand the whole vault to a page: only rpIds that can actually answer
+  // a get() from this hostname. No host means no map.
+  const h = String(host || '').toLowerCase();
+  if (!h) return map;
   let list;
   // runs for every page that is about to load: a vault problem must not break
   // identity injection, but it must be visible in the log
-  try { list = readPasskeys(); }
+  try { list = readPasskeysCached(); }
   catch (e) { console.log('[passkey] map skipped, vault unreadable:', e.message); return map; }
   // Only the discoverable credential of each account is offered here. The hook
   // uses this map for exactly one thing: a get() whose allowCredentials is
@@ -1096,6 +1331,7 @@ const passkeyMap = () => {
   const plan = passkeyPlan(list);
   for (const p of list) {
     if (!plan.get(p.id)) continue;
+    if (!hostMatchesRpId(h, p.rpId)) continue;
     (map[p.rpId] = map[p.rpId] || []).push({
       id: toB64u(p.id),
       userHandle: toB64u(p.userHandleB64)
@@ -1103,7 +1339,7 @@ const passkeyMap = () => {
   }
   return map;
 };
-ipcMain.handle('passkey:map', passkeyMap);
+ipcMain.handle('passkey:map', (_e, host) => passkeyMap(host));
 ipcMain.handle('passkey:refresh', async () => {
   // harvest every live tab's authenticator, not just the active one: the
   // settings page itself is a webview, so "active tab" is never the login tab
@@ -1682,8 +1918,22 @@ async function gmXhrRun(req) {
     if (to > 0) timer = setTimeout(() => { timedOut = true; ctl.abort(); }, to);
 
     const r = await session.fromPartition('persist:main').fetch(u.href, opts);
-    const buf = Buffer.from(await r.arrayBuffer());
-    if (buf.length > GMXHR_MAX_BYTES) return { error: 'response too large (' + buf.length + ' bytes)' };
+    // Check the declared size before touching the body, then stream with a
+    // running cap. arrayBuffer() would allocate a whole multi-GB response in
+    // the process that hosts every tab before the length check could run.
+    const tooLarge = (n) => ({ error: 'response too large (' + n + ' bytes)' });
+    const declared = Number(r.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > GMXHR_MAX_BYTES) {
+      try { await r.body?.cancel(); } catch {}
+      return tooLarge(declared);
+    }
+    let buf;
+    try {
+      buf = await readCapped(r.body, GMXHR_MAX_BYTES);
+    } catch (e) {
+      if (e && e.name === 'ResponseTooLarge') return tooLarge(e.bytes);
+      throw e;
+    }
     const outHeaders = {};
     let headersText = '';
     r.headers.forEach((v, k) => {
@@ -1736,7 +1986,7 @@ async function loadAllExtensions() {
     const p = path.join(dir, name);
     if (!fs.statSync(p).isDirectory()) continue;
     try {
-      const ext = await sess.extensions.loadExtension(p, { allowFileAccess: true });
+      const ext = await sess.extensions.loadExtension(p, { allowFileAccess: false });
       extensions.set(ext.id, ext);
       console.log('[ext] loaded:', ext.name, ext.id);
     } catch (e) {
@@ -1767,7 +2017,7 @@ ipcMain.handle('ext:install', async (_e, idOrUrl) => {
     if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
     const AdmZip = require('adm-zip');
     new AdmZip(zipFile).extractAllTo(dir, true);
-    const ext = await session.fromPartition('persist:main').extensions.loadExtension(dir, { allowFileAccess: true });
+    const ext = await session.fromPartition('persist:main').extensions.loadExtension(dir, { allowFileAccess: false });
     extensions.set(ext.id, ext);
     console.log('[ext] installed:', ext.name, ext.id);
     return { ok: true, id: ext.id, name: ext.name };
@@ -1867,7 +2117,13 @@ ipcMain.on('dl:cancel', (_e, id) => {
 });
 
 let chromeExtensions = null;
-let pendingCreateTab = null;
+// chrome.tabs.create waits for the renderer to report the new guest. Each call
+// gets an id the renderer echoes back, so a reply settles only its own call. A
+// call that gets no reply (no window, tab closed before dom-ready) times out
+// instead of leaving the queue out of step with later replies.
+const pendingCreateTabs = new Map();
+let createTabSeq = 0;
+const CREATE_TAB_TIMEOUT_MS = 15000;
 
 const wcFromId = (id) => {
   try { return webContents.fromId(Number(id)); } catch { return null; }
@@ -2257,17 +2513,12 @@ function wireGuest(contents, opts = {}) {
   // the passkey hook announces every resolved get()/create() on the page
   contents.on('console-message', (e) => {
     const msg = e && e.message ? String(e.message) : '';
-    // guest pages ask for a toast by prefix (SponsorBlock skip notices, ...)
-    if (msg.indexOf('__db-toast') === 0) {
-      const text = msg.slice('__db-toast'.length).trim();
-      if (text) hostNotify(text);
-      return;
-    }
+    // Page console output is attacker-controlled, so it is never shown as
+    // browser chrome. The passkey hook's note is only a harvest hint: a forged
+    // one can at most make us read this tab's own authenticator.
     if (msg.indexOf('__db-passkey-used') !== 0) return;
     const rest = msg.slice('__db-passkey-used'.length).trim();
     const kind = rest.split(' ')[0];
-    const rp = rest.slice(kind.length).trim();
-    hostNotify((kind === 'create' ? 'Passkey created for ' : 'Passkey used for ') + (rp || 'this site'));
     // the new credential is in this tab's authenticator right now, and pages
     // that finish in place (Google's "You're all set") never navigate, so the
     // did-navigate harvest below would never reach it
@@ -2296,6 +2547,15 @@ function wireGuest(contents, opts = {}) {
     }, 800);
   });
   contents.on('before-input-event', (event, input) => {
+    // F11 in a guest never reaches the shell's keydown handler, so toggle the
+    // embedding window from the guest's own input stream
+    if (input.type === 'keyDown' && input.key === 'F11') {
+      event.preventDefault();
+      const host = contents.hostWebContents;
+      const w = host && BrowserWindow.fromWebContents(host);
+      if (w) w.setFullScreen(!w.isFullScreen());
+      return;
+    }
     if (input.type !== 'keyDown' || !input.control || input.key !== '0') return;
     event.preventDefault();
     contents.setZoomFactor(1);
@@ -2340,6 +2600,8 @@ app.whenReady().then(async () => {
   // the session must exist (and its webRequest listeners must be registered)
   // before any tab can navigate; creating it costs a few ms and is not optional
   const mainSession = session.fromPartition('persist:main');
+  initPermissions(session.defaultSession);
+  initPermissions(mainSession);
   initShields(mainSession);
   loadAllExtensions();
   wireDownloads(session.defaultSession);
@@ -2354,10 +2616,6 @@ app.whenReady().then(async () => {
     'sec-ch-ua': `"Not:A-Brand";v="24", "Chromium";v="${CHROME_MAJOR}", "Google Chrome";v="${CHROME_MAJOR}"`,
     'sec-ch-ua-mobile': '?0',
     'sec-ch-ua-platform': '"Linux"'
-  };
-  const isGoogleUrl = (u) => {
-    try { return /(^|\.)google\.[a-z.]+(\/|$)|(^|\.)googleusercontent\.com(\/|$)|(^|\.)gstatic\.com(\/|$)/.test(new URL(u).hostname); }
-    catch { return false; }
   };
   const chromeBrandHeaders = (sess) => {
     // NOTE: scoped url patterns ('*://*.google.com/*') never fire in Electron 45
@@ -2380,8 +2638,15 @@ app.whenReady().then(async () => {
   chromeExtensions = new ElectronChromeExtensions({
     session: mainSession,
     createTab: (details) => new Promise((resolve) => {
-      pendingCreateTab = resolve;
-      win?.webContents.send('ext-create-tab', details?.url || '');
+      // no window: the extension API gets an error instead of waiting forever
+      if (!win || win.isDestroyed()) return resolve(null);
+      const reqId = ++createTabSeq;
+      const timer = setTimeout(() => {
+        pendingCreateTabs.delete(reqId);
+        resolve(null);
+      }, CREATE_TAB_TIMEOUT_MS);
+      pendingCreateTabs.set(reqId, { resolve, timer });
+      win.webContents.send('ext-create-tab', details?.url || '', false, reqId);
     }),
     selectTab: (tab) => win?.webContents.send('ext-select-tab', tab.id),
     removeTab: (tab) => win?.webContents.send('ext-remove-tab', tab.id),
@@ -2392,10 +2657,15 @@ app.whenReady().then(async () => {
   // lets <browser-action-list> render extension icons in our UI
   ElectronChromeExtensions.handleCRXProtocol(session.defaultSession);
   const serveDbapp = (request) => {
+    if (!isDbappUrl(request.url)) return new Response('Forbidden', { status: 403 });
     const u = new URL(request.url);
-    const rel = decodeURIComponent(u.pathname).replace(/^\/+/, '') || 'index.html';
-    const file = path.join(__dirname, rel);
-    if (!file.startsWith(__dirname)) return new Response('Forbidden', { status: 403 });
+    let rel;
+    try { rel = decodeURIComponent(u.pathname).replace(/^\/+/, '') || 'index.html'; }
+    catch { return new Response('Bad request', { status: 400 }); }
+    // only the shipped UI assets, never main.js, package.json or node_modules
+    if (!isDbappAsset(rel)) return new Response('Forbidden', { status: 403 });
+    const file = resolveDbappPath(__dirname, rel);
+    if (!file) return new Response('Forbidden', { status: 403 });
     try {
       const data = fs.readFileSync(file);
       const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.png': 'image/png' };
@@ -2418,12 +2688,18 @@ app.whenReady().then(async () => {
     const owner = BrowserWindow.fromWebContents(e.sender) || win;
     if (wc && chromeExtensions) chromeExtensions.addTab(wc, owner);
   });
-  ipcMain.on('ext-tab-created', (e, wcId) => {
+  ipcMain.on('ext-tab-created', (e, wcId, reqId) => {
     const wc = wcFromId(wcId);
     if (!wc) return;
     const owner = BrowserWindow.fromWebContents(e.sender) || win;
-    if (pendingCreateTab && owner === win) { pendingCreateTab([wc, win]); pendingCreateTab = null; }
-    else if (chromeExtensions) chromeExtensions.addTab(wc, owner);
+    const pending = pendingCreateTabs.get(Number(reqId));
+    if (pending) {
+      pendingCreateTabs.delete(Number(reqId));
+      clearTimeout(pending.timer);
+      if (owner === win) return pending.resolve([wc, win]);
+      pending.resolve(null);
+    }
+    if (chromeExtensions) chromeExtensions.addTab(wc, owner);
   });
   ipcMain.on('ext-select-tab', (_e, wcId) => {
     const wc = wcFromId(wcId);
@@ -2481,6 +2757,7 @@ app.on('before-quit', (e) => {
     displayBlockId = null;
   }
   if (cookieSaveDone) return;
+  flushDebouncedJson();
   e.preventDefault();
   // the session is written on every change, so the copy on disk is current;
   // write it once more in case the last change happened moments ago

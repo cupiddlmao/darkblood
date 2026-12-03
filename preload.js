@@ -4,7 +4,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 require('electron-chrome-extensions/browser-action').injectBrowserAction();
 
 contextBridge.exposeInMainWorld('darkblood', {
-  win: (action) => ipcRenderer.send('win', action),
+  win: (action, arg) => ipcRenderer.send('win', action, arg),
   onNewTab: (cb) => ipcRenderer.on('open-in-new-tab', (_e, url) => cb(url)),
   onShields: (cb) => ipcRenderer.on('shields', (_e, count) => cb(count)),
   shieldsToggle: (url) => ipcRenderer.invoke('shields:toggle', url),
@@ -29,7 +29,7 @@ contextBridge.exposeInMainWorld('darkblood', {
   settingsImportCookies: (file) => ipcRenderer.invoke('cookies:import', file),
   updateCheck: () => ipcRenderer.invoke('update:check'),
   passkeyList: () => ipcRenderer.invoke('passkey:list'),
-  passkeyMap: () => ipcRenderer.invoke('passkey:map'),
+  passkeyMap: (host) => ipcRenderer.invoke('passkey:map', host),
   passkeyRefresh: () => ipcRenderer.invoke('passkey:refresh'),
   passkeyDelete: (id) => ipcRenderer.invoke('passkey:delete', id),
   passkeyImport: (file) => ipcRenderer.invoke('passkey:import', file),
@@ -39,10 +39,10 @@ contextBridge.exposeInMainWorld('darkblood', {
   usGmSet: (key, val, scriptId) => ipcRenderer.send('us:gm-set', key, val, scriptId),
   usGmXhr: (req) => ipcRenderer.invoke('us:gmxhr', req),
   usGmXhrAbort: (id) => ipcRenderer.send('us:gmxhr-abort', id),
-  onExtCreateTab: (cb) => ipcRenderer.on('ext-create-tab', (_e, url, handoff) => cb(url, handoff)),
+  onExtCreateTab: (cb) => ipcRenderer.on('ext-create-tab', (_e, url, handoff, reqId) => cb(url, handoff, reqId)),
   extPendingUrls: () => ipcRenderer.invoke('ext:pending-urls'),
   extAddTab: (wcId) => ipcRenderer.send('ext-add-tab', wcId),
-  extTabCreated: (wcId) => ipcRenderer.send('ext-tab-created', wcId),
+  extTabCreated: (wcId, reqId) => ipcRenderer.send('ext-tab-created', wcId, reqId),
   extSelectTab: (wcId) => ipcRenderer.send('ext-select-tab', wcId),
   extRemoveTab: (wcId) => ipcRenderer.send('ext-remove-tab', wcId),
   dlOpen: (p) => ipcRenderer.send('dl:open', p),
@@ -56,5 +56,10 @@ contextBridge.exposeInMainWorld('darkblood', {
   onZoomReset: (cb) => ipcRenderer.on('zoom-reset', (_e, url) => cb(url)),
   navState: (wcId) => ipcRenderer.invoke('nav:state', wcId),
   navGo: (wcId, dir) => ipcRenderer.send('nav:go', wcId, dir),
-  onNavState: (cb) => ipcRenderer.on('nav-state', (_e, s) => cb(s))
+  onNavState: (cb) => ipcRenderer.on('nav-state', (_e, s) => cb(s)),
+  onFullscreen: (cb) => ipcRenderer.on('fullscreen', (_e, on) => cb(on)),
+  onPermissionRequest: (cb) => ipcRenderer.on('permission-request', (_e, req) => cb(req)),
+  onPermissionCancel: (cb) => ipcRenderer.on('permission-cancel', (_e, id) => cb(id)),
+  permissionResponse: (id, allow) => ipcRenderer.send('permission-response', id, allow),
+  sitePermissionsReset: () => ipcRenderer.invoke('permissions:reset')
 });

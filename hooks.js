@@ -147,5 +147,25 @@ const PASSKEY_HOOK = (mapJson) => `(() => {
   };
 })();`;
 
-  return { UA_HOOK, CHROMEISH_HOOK, PASSKEY_HOOK };
+  // Only the browser's own dbapp pages may receive the privileged relays.
+  // The old check was a URL suffix, so https://evil.example/settings.html
+  // looked exactly like the settings page.
+  const appPage = (url, name) => {
+    try {
+      const u = new URL(url);
+      return u.protocol === 'dbapp:' && u.host === 'browser' &&
+        u.pathname === '/' + name;
+    } catch { return false; }
+  };
+
+  // One relay poll. The URL and the queued requests come from the same read, so
+  // they belong to the same document. A page that navigated away may not hand
+  // its requests to privileges meant for the app page, so the relay stops
+  // (null) instead of answering them.
+  const relayBatch = (snap, name) => {
+    if (!snap || typeof snap !== 'object' || !appPage(snap.href, name)) return null;
+    return Array.isArray(snap.reqs) ? snap.reqs : [];
+  };
+
+  return { UA_HOOK, CHROMEISH_HOOK, PASSKEY_HOOK, appPage, relayBatch };
 });

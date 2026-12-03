@@ -3,14 +3,15 @@
 
 Reads ~/.config/BraveSoftware/Brave-Browser/Default/{Bookmarks,History}.
 Safe to re-run: existing darkblood entries are kept and duplicates skipped.
-History is copied to /tmp first because Brave locks its SQLite while running.
+History is copied to a private temporary directory first because Brave locks
+its SQLite while running.
 
 Usage:
   import-brave.py              bookmarks and history
   import-brave.py bookmarks    bookmarks only
   import-brave.py history      history only
 """
-import json, os, shutil, sqlite3, time, sys
+import json, os, shutil, sqlite3, tempfile, time, sys
 
 DATA = os.path.expanduser('~/.config/darkblood-browser')
 BRAVE = os.path.expanduser('~/.config/BraveSoftware/Brave-Browser/Default')
@@ -77,12 +78,19 @@ if what in ('all', 'history'):
     added_h = 0
     src = os.path.join(BRAVE, 'History')
     if os.path.exists(src):
-        tmp = '/tmp/darkblood-brave-history'
-        shutil.copy(src, tmp)  # brave keeps the file locked; read the copy
-        con = sqlite3.connect(tmp)
-        rows = con.execute('SELECT url, title, last_visit_time FROM urls WHERE url LIKE "http%"').fetchall()
-        con.close()
-        os.remove(tmp)
+        # a fresh private directory, not a fixed /tmp name: a pre-planted
+        # symlink must not be able to redirect the copy over another file
+        tmpdir = tempfile.mkdtemp(prefix='darkblood-brave-')
+        tmp = os.path.join(tmpdir, 'History')
+        try:
+            shutil.copy(src, tmp)  # brave keeps the file locked; read the copy
+            con = sqlite3.connect(tmp)
+            try:
+                rows = con.execute('SELECT url, title, last_visit_time FROM urls WHERE url LIKE "http%"').fetchall()
+            finally:
+                con.close()
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
         # chrome epoch: microseconds since 1601
         CHROME_EPOCH = 11644473600
         for url, title, lvt in rows:

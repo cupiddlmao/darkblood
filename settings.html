@@ -31,6 +31,8 @@
   .field .lbl { flex: 1; min-width: 0; }
   .field .lbl b { display: block; font-weight: 500; }
   .field .lbl small { color: var(--muted); font-size: 12px; }
+  .field[hidden] { display: none; }
+  .field.warn { border-color: var(--yellow); }
   select, input[type="number"], input[type="text"] {
     background: var(--surface-2); color: var(--fg);
     border: 1px solid var(--border); border-radius: 8px;
@@ -99,6 +101,10 @@
   </div>
   <div id="us-list"></div>
 
+  <div class="field warn" id="keyring-warn" hidden>
+    <div class="lbl"><b>Passkey keys are not protected by a keyring</b><small id="keyring-detail"></small></div>
+  </div>
+
   <div class="field" style="margin-top: 22px">
     <div class="lbl"><b>ƒk Passkeys</b><small id="pk-count"></small></div>
     <button id="pk-refresh" class="btn">Refresh</button>
@@ -130,6 +136,12 @@
       <option value="fresh">Start with a fresh tab</option>
     </select>
   </div>
+
+  <div class="field" style="margin-top: 22px">
+    <div class="lbl"><b>Site permissions</b><small id="perm-count"></small></div>
+    <button id="perm-reset" class="btn">Reset all</button>
+  </div>
+  <div id="perm-list"></div>
 
   <div class="field">
     <div class="lbl"><b>Updates</b><small id="upd-status">Checks the GitHub releases page</small></div>
@@ -184,6 +196,42 @@
     msgT = setTimeout(() => { $('msg').textContent = ''; }, 1600);
   }
 
+  const PERM_LABELS = { camera: 'camera', microphone: 'microphone', clipboard: 'clipboard', location: 'location' };
+  const PERM_ORDER = ['camera', 'microphone', 'clipboard', 'location'];
+
+  // main stores origin -> { kind: 'allow'|'block' }; show what each site can do
+  // rather than the raw JSON, and keep the origin available as the tooltip.
+  function renderPermissions(map) {
+    const box = $('perm-list');
+    box.innerHTML = '';
+    const entries = Object.entries(map && typeof map === 'object' ? map : {});
+    $('perm-count').textContent = entries.length
+      ? entries.length + (entries.length === 1 ? ' site remembered' : ' sites remembered')
+      : 'No sites yet \u2014 the browser asks the first time a site wants one';
+    for (const [origin, entry] of entries) {
+      const allowed = [], blocked = [];
+      for (const kind of PERM_ORDER) {
+        if (entry && entry[kind] === 'allow') allowed.push(PERM_LABELS[kind]);
+        else if (entry && entry[kind] === 'block') blocked.push(PERM_LABELS[kind]);
+      }
+      if (!allowed.length && !blocked.length) continue;
+      const row = document.createElement('div');
+      row.className = 'us-row';
+      const name = document.createElement('b');
+      let host = origin;
+      try { host = new URL(origin).host || origin; } catch {}
+      name.textContent = host;
+      name.title = origin;
+      const meta = document.createElement('small');
+      const parts = [];
+      if (allowed.length) parts.push(allowed.join(', ') + ' allowed');
+      if (blocked.length) parts.push(blocked.join(', ') + ' blocked');
+      meta.textContent = parts.join(' \u00b7 ');
+      row.append(name, meta);
+      box.append(row);
+    }
+  }
+
   function apply(v) {
     if (!v) return;
     $('f-engine').value = v.searchEngine || 'ddg';
@@ -193,7 +241,17 @@
     $('f-port').value = v.downloadsPort ?? 15151;
     $('f-port').disabled = !$('f-abd').checked;
     $('f-startup').value = v.startup || 'resume';
+    renderPermissions(v.sitePermissions);
     if (v.version) installed = v.version;
+    const k = v.keyring;
+    $('keyring-warn').hidden = !(k && k.weak);
+    if (k && k.weak) {
+      $('keyring-detail').textContent = k.encrypted
+        ? 'This desktop has no usable keyring (backend: ' + (k.backend || 'unknown') +
+          '), so the vault uses a built-in key. Install gnome-keyring or KWallet to protect it.'
+        : 'No OS keyring is available, so the passkey vault is stored in plaintext. ' +
+          'Install gnome-keyring or KWallet to encrypt it with your login.';
+    }
     document.documentElement.style.setProperty('--red', v.accent || '#eb6f92');
   }
 
@@ -214,6 +272,20 @@
   $('f-abd').addEventListener('change', () => save({ downloadsUseAbd: $('f-abd').checked }));
   $('f-port').addEventListener('change', () => save({ downloadsPort: $('f-port').value }));
   $('f-startup').addEventListener('change', () => save({ startup: $('f-startup').value }));
+
+  $('perm-reset').addEventListener('click', async () => {
+    if (!api) return;
+    $('perm-reset').disabled = true;
+    try {
+      const view = await api.call('permissions-reset');
+      apply(view);
+      say('Cleared site permissions');
+    } catch (e) {
+      say('Reset failed: ' + e.message);
+    } finally {
+      $('perm-reset').disabled = false;
+    }
+  });
 
   // asks GitHub for the newest release; the button then opens that release page
   $('btn-update').addEventListener('click', async () => {

@@ -466,6 +466,30 @@ webview.hidden { visibility: hidden; }
 }
 .host-toast.show { opacity: 1; transform: none; }
 
+/* camera / microphone prompt: a decision card, not a transient toast */
+.perm-prompt {
+  position: fixed; left: 50%; bottom: 20px; z-index: 100000;
+  width: min(420px, calc(100vw - 32px)); box-sizing: border-box;
+  background: #171321; border: 1px solid #3a2f4a; border-radius: 12px;
+  padding: 14px 16px; box-shadow: 0 12px 32px rgba(0, 0, 0, .45);
+  opacity: 0; transform: translate(-50%, 8px); pointer-events: none;
+  transition: opacity .16s var(--ease), transform .16s var(--ease);
+}
+.perm-prompt.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+.perm-site { font-size: 13px; font-weight: 600; color: #e8def5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.perm-what { margin-top: 3px; font-size: 12px; color: #b9a9c9; }
+.perm-note { margin-top: 6px; font-size: 11px; color: #70627e; }
+.perm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.perm-actions button {
+  height: 28px; padding: 0 14px; border-radius: 7px; font-size: 12px; cursor: pointer;
+  transition: background-color .12s var(--ease), border-color .12s var(--ease), color .12s var(--ease);
+}
+.perm-block { background: transparent; border: 1px solid #3a2f4a; color: #e8def5; }
+.perm-block:hover { border-color: #70627e; }
+.perm-allow { background: #eb6f92; border: 1px solid #eb6f92; color: #1a1220; font-weight: 600; }
+.perm-allow:hover { background: #f08ca8; border-color: #f08ca8; }
+.perm-actions button:active { transform: scale(.96); }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
@@ -494,3 +518,8 @@ body.tab-dragging { user-select: none; cursor: grabbing; }
 body.tab-dragging #tabstrip { -webkit-app-region: no-drag; }
 body.tab-dragging .tab { pointer-events: none; }
 body.tab-dragging .tab.dragging { pointer-events: auto; }
+
+/* fullscreen (F11 or a page's own request): the page gets the whole window */
+body.fullscreen #tabstrip,
+body.fullscreen #toolbar,
+body.fullscreen #bmbar { display: none; }

@@ -37,7 +37,8 @@ playback stays at 1× — the speed-up only ever applies to ads.
 **Passkeys, built in.** The browser ships a software authenticator (Chromium's
 virtual authenticator over the DevTools protocol), so a passkey created on a
 site can be used later without a password manager extension. The vault is
-encrypted with the OS keyring, and passkeys exported from Proton Pass import
+encrypted with the OS keyring when one is available (Settings warns when it
+isn't), and passkeys exported from Proton Pass import
 straight in. Google sign-in works with a passkey alone — no password fallback
 required.
 
@@ -69,6 +70,7 @@ selections each get their own actions.
 | `Alt`+`←` / `→` | Back / forward |
 | `Ctrl`/`Cmd`+`+` / `-` | Zoom |
 | `Ctrl`/`Cmd`+`0` | Reset zoom |
+| `F11` | Enter or leave fullscreen |
 
 ## Everything is reachable by mouse
 

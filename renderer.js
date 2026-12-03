@@ -21,10 +21,11 @@ const RESTORE_TAB_LIMIT = 20;
 
 // OS / extension tab requests. Registered right away (not on DOMContentLoaded)
 // so a URL handed over while the UI is still starting can't slip past.
-window.darkblood?.onExtCreateTab?.((url, handoff) => {
+window.darkblood?.onExtCreateTab?.((url, handoff, reqId) => {
   const t = createTab(url || undefined);
-  // only extension-initiated tabs owe the extension API a reply
-  if (!handoff) t.pendingExtReply = true;
+  // only extension-initiated tabs owe the extension API a reply; it echoes the
+  // request id back so the reply settles this call and no other
+  if (!handoff) t.pendingExtReply = Number(reqId) || 0;
 });
 
 /* ---------- tab lifecycle ---------- */
@@ -75,8 +76,9 @@ function attachWebview(tab, url, opts = {}) {
       if (!tab.extRegistered) { tab.extRegistered = true; window.darkblood?.extAddTab?.(id); }
       if (tab.id === active) window.darkblood?.extSelectTab?.(id);
       if (tab.pendingExtReply) {
-        tab.pendingExtReply = false;
-        window.darkblood?.extTabCreated?.(id);
+        const reqId = tab.pendingExtReply;
+        tab.pendingExtReply = 0;
+        window.darkblood?.extTabCreated?.(id, reqId);
       }
     } catch {}
     // the guest id only exists now, so this is the first moment Back/Forward
@@ -177,10 +179,10 @@ function attachWebview(tab, url, opts = {}) {
     try {
       // at dom-ready getURL is normally set; fall back to what we asked for
       const u = webview.getURL() || webview.src || '';
-      if (u.endsWith('scripts.html')) attachScriptsRelay(webview);
-      else if (u.endsWith('newtab.html')) webview.executeJavaScript(newtabScript(), false).catch(() => {});
-      else if (u.endsWith('settings.html')) attachPageRelay(webview, 'settings');
-      else if (u.endsWith('history.html')) attachPageRelay(webview, 'history');
+      if (appPage(u, 'scripts.html')) attachScriptsRelay(webview, u);
+      else if (appPage(u, 'newtab.html')) webview.executeJavaScript(newtabScript(), false).catch(() => {});
+      else if (appPage(u, 'settings.html')) attachPageRelay(webview, 'settings', u);
+      else if (appPage(u, 'history.html')) attachPageRelay(webview, 'history', u);
       if (u.startsWith('dbapp://')) {
         webview.executeJavaScript(accentScript(), false).catch(() => {});
       }
@@ -1161,6 +1163,7 @@ window.addEventListener('keydown', (e) => {
   }
   else if (e.altKey && e.key === 'ArrowLeft') navStep('back');
   else if (e.altKey && e.key === 'ArrowRight') navStep('forward');
+  else if (e.key === 'F11') { e.preventDefault(); window.darkblood.win('fullscreen'); }
 });
 
 if (window.darkblood?.onNewTab) window.darkblood.onNewTab((url) => createTab(url));
@@ -1176,6 +1179,14 @@ window.darkblood?.onZoomReset?.((url) => {
   });
   if (t) { t.webview.setZoomFactor(1); zoomToast(t.webview, 1); }
 });
+
+window.darkblood?.onFullscreen?.((on) => {
+  document.body.classList.toggle('fullscreen', on);
+  if (on) { hideOmni(); $('url').blur(); }
+});
+
+window.darkblood?.onPermissionRequest?.((req) => permissionRequest(req));
+window.darkblood?.onPermissionCancel?.((id) => permissionCancel(id));
 
 // ---------- SponsorBlock: skip sponsored segments in videos ----------
 
@@ -1207,11 +1218,13 @@ async function pushSegments(tab) {
 
 // page hooks live in hooks.js so native popup windows (main.js) get the same
 // identity surface as these guest webviews
-const { UA_HOOK, CHROMEISH_HOOK, PASSKEY_HOOK } = window.DB_HOOKS;
+const { UA_HOOK, CHROMEISH_HOOK, PASSKEY_HOOK, appPage, relayBatch } = window.DB_HOOKS;
 
 async function injectPasskeyHook(webview) {
+  let host = '';
+  try { host = new URL(webview.getURL()).hostname; } catch { return; }
   let map = {};
-  try { map = (await window.darkblood?.passkeyMap?.()) || {}; } catch { return; }
+  try { map = (await window.darkblood?.passkeyMap?.(host)) || {}; } catch { return; }
   try { await webview.executeJavaScript(PASSKEY_HOOK(JSON.stringify(map)), false); } catch {}
 }
 
@@ -1241,15 +1254,6 @@ const SB_HOOK = (cosmetics) => `(() => {
     st.textContent = kill.css;
     document.documentElement.appendChild(st);
   }
-  const catLabel = { sponsor: 'sponsor', selfpromo: 'self-promo', interaction: 'subscribe nag',
-    intro: 'intro', outro: 'outro', preview: 'recap' };
-  // the notice is drawn by the browser UI, not the page: an in-page element
-  // could be recreated faster than it faded and stayed on screen forever
-  const notify = (seg) => {
-    const text = 'Skipped ' + (catLabel[seg.category] || seg.category) +
-      ' (' + Math.max(1, Math.round(seg.end - seg.start)) + 's)';
-    try { console.log('__db-toast ' + text); } catch (e) {}
-  };
   setInterval(() => {
     // youtube in-stream ads: network blocking can't always separate ad video
     // from content video, so force-finish the ad + hit the skip button
@@ -1294,7 +1298,6 @@ const SB_HOOK = (cosmetics) => `(() => {
         if (window.__sbLast[key] && Date.now() - window.__sbLast[key] < 1000) break;
         window.__sbLast[key] = Date.now();
         v.currentTime = s.end;
-        notify(s);
         break;
       }
     }
@@ -1377,7 +1380,7 @@ function syncNewtabPages() {
   for (const t of tabs) {
     if (!t.webview) continue;
     try {
-      if (t.webview.getURL().endsWith('newtab.html'))
+      if (appPage(t.webview.getURL(), 'newtab.html'))
         t.webview.executeJavaScript(newtabScript(), false).catch(() => {});
     } catch {}
   }
@@ -1461,22 +1464,33 @@ function relayCode(kind) {
 }
 
 const pageTimers = new WeakMap();
-function attachPageRelay(webview, kind) {
+function attachPageRelay(webview, kind, url) {
+  if (!appPage(url, kind + '.html')) return;
   if (pageTimers.has(webview)) return;
   webview.executeJavaScript(relayCode(kind), false).catch(() => {});
   const t = setInterval(async () => {
     if (!webview.isConnected) { clearInterval(t); pageTimers.delete(webview); return; }
-    let reqs = [];
+    let snap = null;
     try {
-      reqs = await webview.executeJavaScript(
-        'window.dbPage ? window.dbPage.queue.splice(0) : []', false);
+      // URL and queue in one read: see relayBatch in hooks.js
+      snap = await webview.executeJavaScript(
+        '({ href: location.href, reqs: window.dbPage ? window.dbPage.queue.splice(0) : [] })', false);
     } catch { clearInterval(t); pageTimers.delete(webview); return; }
-    for (const r of reqs || []) await answerPageRequest(webview, kind, r);
+    const reqs = relayBatch(snap, kind + '.html');
+    if (!reqs) { clearInterval(t); pageTimers.delete(webview); return; }
+    for (const r of reqs) await answerPageRequest(webview, kind, r);
   }, 120);
   pageTimers.set(webview, t);
 }
 
+// the page can navigate while its requests wait; privileged work runs only for
+// the app page that asked
+const stillAppPage = (webview, name) => {
+  try { return appPage(webview.getURL(), name); } catch { return false; }
+};
+
 async function answerPageRequest(webview, kind, req) {
+  if (!stillAppPage(webview, kind + '.html')) return;
   const reply = (ok, data) => webview.executeJavaScript(
     `window.dbPage && window.dbPage.response(${JSON.stringify(req.id)}, ${ok}, ${JSON.stringify(data)})`, false)
     .catch(() => {});
@@ -1488,6 +1502,8 @@ async function answerPageRequest(webview, kind, req) {
         applyPrefs(view);
         return await reply(true, view);
       }
+      // site permissions: the reset control returns the fresh settings view
+      if (req.op === 'permissions-reset') return await reply(true, await window.darkblood.sitePermissionsReset());
       // userscript management lives here too (list / toggle / delete / editor)
       if (req.op === 'us-list') return await reply(true, await window.darkblood.usGet());
       if (req.op === 'us-save') return await reply(true, await window.darkblood.usSave(req.payload));
@@ -1819,22 +1835,27 @@ const RELAY = `(() => {
 })();`;
 
 const relayTimers = new WeakMap();
-function attachScriptsRelay(webview) {
+function attachScriptsRelay(webview, url) {
+  if (!appPage(url, 'scripts.html')) return;
   if (relayTimers.has(webview)) return;
   webview.executeJavaScript(RELAY, false).catch(() => {});
   const t = setInterval(async () => {
     if (!webview.isConnected) { clearInterval(t); relayTimers.delete(webview); return; }
-    let reqs = [];
+    let snap = null;
     try {
-      reqs = await webview.executeJavaScript(
-        'window.__dbUsQueue ? window.__dbUsQueue.splice(0) : []', false);
+      // URL and queue in one read: see relayBatch in hooks.js
+      snap = await webview.executeJavaScript(
+        '({ href: location.href, reqs: window.__dbUsQueue ? window.__dbUsQueue.splice(0) : [] })', false);
     } catch { clearInterval(t); relayTimers.delete(webview); return; }
-    for (const r of reqs || []) await answerScriptsRequest(webview, r);
+    const reqs = relayBatch(snap, 'scripts.html');
+    if (!reqs) { clearInterval(t); relayTimers.delete(webview); return; }
+    for (const r of reqs) await answerScriptsRequest(webview, r);
   }, 120);
   relayTimers.set(webview, t);
 }
 
 async function answerScriptsRequest(webview, req) {
+  if (!stillAppPage(webview, 'scripts.html')) return;
   const reply = (ok, data) => webview.executeJavaScript(
     `window.__dbResponse(${JSON.stringify(req.id)}, ${ok}, ${JSON.stringify(data)})`, false)
     .catch(() => {});
@@ -2047,7 +2068,8 @@ $('url').addEventListener('blur', () => { omniGen++; hideOmni(); });
 let saveT = null;
 // internal pages (newtab, manager UIs) are never restored or saved to history
 const isInternalUrl = (u) =>
-  /(newtab|scripts|settings|history)\.html$/.test(u);
+  ['newtab.html', 'scripts.html', 'settings.html', 'history.html']
+    .some((name) => appPage(u, name));
 function sessionTabs() {
   return tabs
     .filter((t) => t.url && !isInternalUrl(t.url))
@@ -2159,6 +2181,96 @@ function pumpToast() {
     // the fade is 200ms; with reduced motion transitions are off entirely
     setTimeout(() => { toastBusy = false; toastShown = ''; pumpToast(); }, REDUCED.matches ? 0 : 260);
   }, 4000);
+}
+
+/* ---------- permission prompt ---------- */
+// The guest only asks; the shell card is the only place that can grant. Both
+// the site name and the sentence are written with textContent, so a page cannot
+// dress up its request as another site. main owns the wording and the per-site
+// answer; the card only shows what it sent.
+const permQueue = [];
+let permEl = null, permCurrent = null, permSite = null, permWhat = null, permAllow = null;
+
+function permissionSite(origin) {
+  try { return new URL(origin).host || origin; } catch { return origin; }
+}
+
+function buildPermissionPrompt() {
+  permEl = document.createElement('div');
+  permEl.className = 'perm-prompt';
+  permEl.setAttribute('role', 'alertdialog');
+  permEl.setAttribute('aria-labelledby', 'perm-site');
+  permEl.setAttribute('aria-describedby', 'perm-what');
+  permSite = document.createElement('div');
+  permSite.id = 'perm-site'; permSite.className = 'perm-site';
+  permWhat = document.createElement('div');
+  permWhat.id = 'perm-what'; permWhat.className = 'perm-what';
+  const note = document.createElement('div');
+  note.className = 'perm-note';
+  note.textContent = 'Change this later in Settings.';
+  const actions = document.createElement('div');
+  actions.className = 'perm-actions';
+  const block = document.createElement('button');
+  block.type = 'button'; block.className = 'perm-block'; block.textContent = 'Block';
+  permAllow = document.createElement('button');
+  permAllow.type = 'button'; permAllow.className = 'perm-allow'; permAllow.textContent = 'Allow';
+  block.addEventListener('click', () => answerPermission(false));
+  permAllow.addEventListener('click', () => answerPermission(true));
+  permEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); answerPermission(false); }
+  });
+  actions.append(block, permAllow);
+  permEl.append(permSite, permWhat, note, actions);
+  document.body.append(permEl);
+}
+
+function showNextPermission() {
+  if (permCurrent || !permQueue.length) return;
+  if (!permEl) buildPermissionPrompt();
+  permCurrent = permQueue.shift();
+  permSite.textContent = permissionSite(permCurrent.origin);
+  permWhat.textContent = permCurrent.what;
+  permEl.classList.add('show');
+  // keyboard and screen-reader users land on the decision, not the page behind
+  permAllow.focus({ preventScroll: true });
+}
+
+function answerPermission(allow) {
+  const p = permCurrent;
+  if (!p) return;
+  permCurrent = null;
+  permEl.classList.remove('show');
+  // the card took keyboard focus from the page. A page that asked to read the
+  // clipboard fails unless it is focused the moment the answer lands, so focus
+  // it before the response rather than after.
+  // navWcId, not getWebContentsId: a webview that is not attached yet throws,
+  // and that would skip the response below and leave the shell prompt stuck
+  const tab = p.wcId && tabs.find((t) => navWcId(t) === p.wcId);
+  if (tab) { try { tab.webview.focus(); } catch {} }
+  window.darkblood?.permissionResponse?.(p.id, allow);
+  setTimeout(showNextPermission, REDUCED.matches ? 0 : 160);
+}
+
+function permissionRequest(req) {
+  const id = Number(req && req.id);
+  const origin = String((req && req.origin) || '');
+  const what = String((req && req.what) || '');
+  const kinds = Array.isArray(req && req.kinds) ? req.kinds : [];
+  const wcId = Number(req && req.wcId) || 0;
+  if (!id || !what || !kinds.length || (permCurrent && permCurrent.id === id) || permQueue.some((p) => p.id === id)) return;
+  permQueue.push({ id, origin, what, wcId });
+  showNextPermission();
+}
+
+function permissionCancel(id) {
+  const n = Number(id);
+  const i = permQueue.findIndex((p) => p.id === n);
+  if (i >= 0) { permQueue.splice(i, 1); return; }
+  if (permCurrent && permCurrent.id === n) {
+    permCurrent = null;
+    permEl?.classList.remove('show');
+    setTimeout(showNextPermission, REDUCED.matches ? 0 : 160);
+  }
 }
 
 const dlRows = new Map(); // id -> { row, fill, meta, btn }
