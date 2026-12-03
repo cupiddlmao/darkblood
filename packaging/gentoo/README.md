@@ -7,7 +7,7 @@ packaging/gentoo/
 ├── metadata/layout.conf          masters = gentoo
 ├── profiles/repo_name            darkblood
 └── www-client/darkblood/
-    ├── darkblood-0.1.0.ebuild
+    ├── darkblood-0.1.1.ebuild
     ├── Manifest                      checksums for both distfiles
     ├── metadata.xml
     └── files/
@@ -15,11 +15,14 @@ packaging/gentoo/
         └── darkblood.svg
 ```
 
-## Install
+## Download and install
 
-Copy the overlay somewhere permanent and point Portage at it:
+Everything comes from the repository; Portage fetches the source and the
+Electron runtime itself. Run:
 
 ```sh
+git clone https://github.com/cupiddlmao/darkblood.git
+cd darkblood
 sudo mkdir -p /var/db/repos /etc/portage/repos.conf
 sudo cp -r packaging/gentoo /var/db/repos/darkblood
 printf '[darkblood]\nlocation = /var/db/repos/darkblood\n' \
@@ -35,11 +38,22 @@ sudo eselect repository enable darkblood   # after adding it to /etc/portage/rep
 The package is `~amd64` and testing, so accept that keyword:
 
 ```sh
-echo 'www-client/darkblood ~amd64' | sudo tee /etc/portage/package.accept_keywords/darkblood
+echo 'www-client/darkblood ~amd64' | sudo tee -a /etc/portage/package.accept_keywords
 sudo emerge -av www-client/darkblood
 ```
 
 Then start it from the application menu or with `darkblood`.
+
+If Portage cannot solve the Electron runtime's graphics dependencies, check
+that a desktop profile is selected (a plain stage3 has none):
+
+```sh
+eselect profile list
+sudo eselect profile set default/linux/amd64/23.0/desktop
+```
+
+On a machine already running a graphical desktop, this is normally already
+the case.
 
 ## Both distfiles are published
 
