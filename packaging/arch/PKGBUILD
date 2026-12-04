@@ -11,7 +11,7 @@
 #   5. run `updpkgsums` to fill in the checksums
 #
 # The Electron runtime comes from the Arch repos, so pacman keeps it updated.
-# Keep this major in step with the pinned devDependency in package.json.
+# Match the major currently published by the target Arch repositories.
 pkgname=darkblood
 pkgver=0.1.1
 pkgrel=1
@@ -19,7 +19,7 @@ pkgdesc='A small, opinionated Electron browser for Linux: real ad blocking, buil
 arch=('any')
 url='https://github.com/cupiddlmao/darkblood'
 license=('MIT')
-depends=('electron45')
+depends=('electron44')
 makedepends=('npm')
 # Everything else — launcher, desktop entry, icon — is read from the tarball.
 source=("$pkgname-$pkgver.tar.gz::https://github.com/cupiddlmao/darkblood/archive/refs/tags/v$pkgver.tar.gz")
