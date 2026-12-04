@@ -13,6 +13,7 @@ let nextId = 0;
 let tabs = [];          // { id, webview, title, url }
 let active = null;
 let bookmarkedUrls = new Set();   // for the will-navigate scroll save (sync check)
+let recent = [];        // tab ids in the order they were shown; the last one is the newest
 // Deliberately fixed (not a setting): a runaway session file must not open
 // hundreds of tabs at once when the browser restores.
 const RESTORE_TAB_LIMIT = 20;
@@ -466,7 +467,17 @@ async function closeTab(id) {
   tabs.splice(i, 1);
   scheduleSave();
   if (tabs.length === 0) { window.darkblood.win('close'); return; }
-  activate(tabs[Math.max(0, i - 1)].id);
+  focusAfterClose(id, i);
+}
+
+// Closing the tab in front returns to the tab the user was on before it. Closing
+// a background tab leaves the front tab alone.
+function focusAfterClose(id, i) {
+  const wasActive = active === id;
+  recent = recent.filter((x) => x !== id && tabs.some((t) => t.id === x));
+  if (!wasActive) { renderTabs(); return; }
+  const back = recent.length ? tabs.find((t) => t.id === recent[recent.length - 1]) : null;
+  activate((back || tabs[Math.max(0, i - 1)]).id);
 }
 
 // closeTab is the tab-close hang fix (the 300ms withTimeout in saveScroll) and
@@ -481,7 +492,7 @@ function closeSleepingTab(id) {
   tabs.splice(i, 1);
   scheduleSave();
   if (tabs.length === 0) { window.darkblood.win('close'); return; }
-  activate(tabs[Math.max(0, i - 1)].id);
+  focusAfterClose(id, i);
 }
 
 // cheap sampler: remembers where the visible page is scrolled, so a click on a
@@ -519,6 +530,9 @@ function activate(id) {
   if (t?.sleeping) { wakeTab(t); return; }   // switching to a sleeping tab wakes it
   const switched = active !== id;
   active = id;
+  const r = recent.indexOf(id);
+  if (r !== -1) recent.splice(r, 1);
+  recent.push(id);
   if (switched) veilViews();
   for (const x of tabs) {
     x.webview?.classList.toggle('hidden', x.id !== id);
