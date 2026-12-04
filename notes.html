@@ -334,13 +334,31 @@ function webImageSrc(dt) {
   return /^(https?:|data:image\/)/i.test(src) ? src : '';
 }
 
+// This page cannot fetch other sites' pictures itself (CORS), so it queues the
+// address for the Darkblood host, which fetches it and answers here.
+const hostReqs = new Map();
+window.__dbNotes = { q: [] };
+window.__dbNotesResult = (id, res) => { const f = hostReqs.get(id); if (f) { hostReqs.delete(id); f(res); } };
+function fetchViaHost(url) {
+  return new Promise(resolve => {
+    const id = crypto.randomUUID();
+    hostReqs.set(id, resolve);
+    window.__dbNotes.q.push({ id, url });
+    setTimeout(() => { if (hostReqs.delete(id)) resolve({ error: 'timed out' }); }, 25000);
+  });
+}
+async function imageBlob(src) {
+  if (src.startsWith('data:')) {
+    try { return await (await fetch(src)).blob(); } catch { return null; }
+  }
+  const res = await fetchViaHost(src);
+  if (!res.b64 || !/^image\//.test(res.type || '')) return null;
+  return (await fetch('data:' + res.type + ';base64,' + res.b64)).blob();
+}
+
 async function addWebImage(src) {
   if (!cur) return;
-  let blob = null;
-  try {
-    const r = await fetch(src);
-    if (r.ok) blob = await r.blob();
-  } catch {}
+  const blob = await imageBlob(src);
   if (blob?.type.startsWith('image/')) {
     const name = src.split('/').pop().split('?')[0] || 'image';
     return addImages([new File([blob], name, { type: blob.type })]);

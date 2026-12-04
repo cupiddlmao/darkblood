@@ -1972,6 +1972,31 @@ ipcMain.on('us:gmxhr-abort', (_e, hostId) => {
   if (GMXHR_PRE_ABORT.size > 64) GMXHR_PRE_ABORT.clear();
 });
 
+// Notes pictures: a page in the notes webview cannot fetch cross-site images
+// (CORS), so it asks the host, which fetches them here with the same session.
+// Only http(s) responses that declare an image type and fit the cap come back.
+const NOTE_IMG_MAX = 10 * 1024 * 1024;
+ipcMain.handle('notes:image', async (_e, url) => {
+  let u;
+  try { u = new URL(String(url || '')); } catch { return { error: 'invalid URL' }; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return { error: 'only http(s) URLs' };
+  try {
+    const r = await session.fromPartition('persist:main').fetch(u.href, {
+      redirect: 'follow', signal: AbortSignal.timeout(20000)
+    });
+    if (!r.ok) { try { await r.body?.cancel(); } catch {} return { error: 'HTTP ' + r.status }; }
+    const type = (r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!type.startsWith('image/')) { try { await r.body?.cancel(); } catch {} return { error: 'not an image' }; }
+    const declared = Number(r.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > NOTE_IMG_MAX) { try { await r.body?.cancel(); } catch {} return { error: 'image too large' }; }
+    const buf = await readCapped(r.body, NOTE_IMG_MAX);
+    return { type, b64: buf.toString('base64') };
+  } catch (e) {
+    if (e && e.name === 'ResponseTooLarge') return { error: 'image too large' };
+    return { error: String((e && e.message) || e) };
+  }
+});
+
 // ---------- extensions (Chrome Web Store compatible) ----------
 const EXT_DIR = () => path.join(app.getPath('userData'), 'extensions');
 const extensions = new Map();   // id -> Extension

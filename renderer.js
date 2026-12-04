@@ -1374,8 +1374,33 @@ function toggleNotesPanel() {
     notesWebview.partition = 'persist:main';   // same store as the tabs
     notesWebview.src = NOTES_URL;
     $('side-body').appendChild(notesWebview);
+    startNotesPump(notesWebview);
   }
   localStorage.setItem('notes-open', open ? '1' : '0');
+}
+
+// Pictures the notes page cannot fetch itself: it queues { id, url } in
+// window.__dbNotes.q and this pump hands each one to main (notes:image), then
+// posts the answer back through window.__dbNotesResult, as the GM pump does.
+function startNotesPump(webview) {
+  let t = null;
+  t = setInterval(async () => {
+    if (!webview.isConnected) { clearInterval(t); return; }
+    let reqs = null;
+    try {
+      reqs = await webview.executeJavaScript(
+        '(() => { const s = window.__dbNotes; if (!s || !s.q.length) return null;' +
+        ' return s.q.splice(0, s.q.length); })()', false);
+    } catch { return; }   // not ready yet (before dom-ready); try again next tick
+    for (const req of reqs || []) {
+      const res = await window.darkblood?.notesImage?.(req.url).catch((e) => ({ error: String(e && e.message || e) }))
+        || { error: 'notes image bridge unavailable' };
+      if (!webview.isConnected) return;
+      webview.executeJavaScript(
+        'window.__dbNotesResult && window.__dbNotesResult(' + JSON.stringify(req.id) + ', ' +
+        JSON.stringify(res) + ')', false).catch(() => {});
+    }
+  }, 150);
 }
 
 // restore the panel's width and whether it was open last time
