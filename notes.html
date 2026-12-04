@@ -311,7 +311,7 @@ ta.addEventListener('click', e => {
 window.addEventListener('dragover', e => {
   const t = [...e.dataTransfer.types];
   e.preventDefault();
-  if (t.includes('Files') || t.includes('text/html')) ta.classList.add('drop');
+  if (t.includes('Files') || t.includes('text/html') || t.includes('text/uri-list')) ta.classList.add('drop');
 });
 window.addEventListener('dragleave', e => { if (!e.relatedTarget) ta.classList.remove('drop'); });
 window.addEventListener('drop', e => {
@@ -327,8 +327,10 @@ window.addEventListener('drop', e => {
 // a picture dragged off a web page arrives as an <img> in its HTML, not as a file
 function webImageSrc(dt) {
   const html = dt.getData('text/html');
-  if (!html) return '';
-  const src = new DOMParser().parseFromString(html, 'text/html').querySelector('img[src]')?.getAttribute('src') || '';
+  let src = html ? new DOMParser().parseFromString(html, 'text/html').querySelector('img[src]')?.getAttribute('src') || '' : '';
+  // some sites only offer the picture's address as a plain URL
+  const uri = dt.getData('text/uri-list').split('\n').find(l => l && !l.startsWith('#'))?.trim() || '';
+  if (!src && /^https?:/i.test(uri) && (/\.(png|jpe?g|gif|webp|avif)(\?|$)/i.test(uri) || /\/\/i\.pinimg\.com\//i.test(uri))) src = uri;
   return /^(https?:|data:image\/)/i.test(src) ? src : '';
 }
 
