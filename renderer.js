@@ -1135,6 +1135,7 @@ $('btn-new-tab').addEventListener('click', () => createTab());
 $('btn-scripts').addEventListener('click', () => createTab(SCRIPTS_URL));
 $('btn-settings').addEventListener('click', () => createTab(SETTINGS_URL));
 $('btn-history')?.addEventListener('click', () => createTab(HISTORY_URL));
+$('btn-notes')?.addEventListener('click', () => createTab(NOTES_URL));
 $('btn-back').addEventListener('click', () => navStep('back'));
 $('btn-forward').addEventListener('click', () => navStep('forward'));
 $('btn-reload').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.reload());
@@ -1334,6 +1335,7 @@ async function injectAdHook(webview) {
 
 const SETTINGS_URL = new URL('settings.html', window.location.href).href;
 const HISTORY_URL = new URL('history.html', window.location.href).href;
+const NOTES_URL = new URL('notes.html', window.location.href).href;
 
 // cached view of main's settings (plus derived search template); refreshed when
 // the settings page writes so the omni-box and newtab pick changes up live
@@ -2082,7 +2084,7 @@ $('url').addEventListener('blur', () => { omniGen++; hideOmni(); });
 let saveT = null;
 // internal pages (newtab, manager UIs) are never restored or saved to history
 const isInternalUrl = (u) =>
-  ['newtab.html', 'scripts.html', 'settings.html', 'history.html']
+  ['newtab.html', 'scripts.html', 'settings.html', 'history.html', 'notes.html']
     .some((name) => appPage(u, name));
 function sessionTabs() {
   return tabs

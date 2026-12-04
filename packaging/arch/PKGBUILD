@@ -43,7 +43,7 @@ package() {
 
   install -d "$app"
   install -m644 main.js preload.js renderer.js hooks.js package.json style.css \
-    index.html newtab.html settings.html history.html scripts.html "$app/"
+    index.html newtab.html settings.html history.html scripts.html notes.html "$app/"
   cp -r lib node_modules "$app/"
 
   # Electron itself comes from the repos. The npm copy that
