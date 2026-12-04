@@ -147,7 +147,7 @@ function renderList() {
     d.className = 'item' + (cur && cur.id === n.id ? ' active' : '');
     d.innerHTML = '<span></span><button class="del" title="Delete">✕</button>';
     const firstLine = n.body.split('\n').find(l => l.trim()) || '';
-    d.firstChild.textContent = n.title || firstLine.replace(/[#>*`-]/g, '').trim() || 'Untitled';
+    d.firstChild.textContent = n.title || firstLine.replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/[#>*`-]/g, '').trim() || 'Untitled';
     d.addEventListener('click', e => {
       if (e.target.classList.contains('del')) return removeNote(n.id);
       select(n.id);
@@ -238,15 +238,15 @@ ta.addEventListener('paste', e => {
   if (files.length) { e.preventDefault(); addImages(files); }
 });
 
-// Drag & drop onto the editor area
-window.addEventListener('dragover', e => e.preventDefault());
-window.addEventListener('drop', e => e.preventDefault());
-main.addEventListener('dragover', e => {
+// Drag & drop anywhere on the page
+window.addEventListener('dragover', e => {
   const t = [...e.dataTransfer.types];
-  if (t.includes('Files') || t.includes('text/html')) { e.preventDefault(); ta.classList.add('drop'); }
+  e.preventDefault();
+  if (t.includes('Files') || t.includes('text/html')) ta.classList.add('drop');
 });
-main.addEventListener('dragleave', e => { if (!main.contains(e.relatedTarget)) ta.classList.remove('drop'); });
-main.addEventListener('drop', e => {
+window.addEventListener('dragleave', e => { if (!e.relatedTarget) ta.classList.remove('drop'); });
+window.addEventListener('drop', e => {
+  e.preventDefault();
   ta.classList.remove('drop');
   const files = [...e.dataTransfer.files];
   if (files.length) return addImages(files);
