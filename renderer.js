@@ -1146,8 +1146,7 @@ $('side-grip').addEventListener('pointerdown', e => {
   grip.setPointerCapture(e.pointerId);
   document.body.classList.add('side-resizing');
   const move = ev => {
-    const max = Math.max(240, window.innerWidth - 320);
-    const w = Math.min(max, Math.max(240, startW + ev.clientX - startX));
+    const w = Math.min(notesMaxWidth(), Math.max(240, startW + ev.clientX - startX));
     panel.style.width = w + 'px';
   };
   const end = () => {
@@ -1155,6 +1154,7 @@ $('side-grip').addEventListener('pointerdown', e => {
     grip.removeEventListener('pointerup', end);
     grip.removeEventListener('pointercancel', end);
     document.body.classList.remove('side-resizing');
+    localStorage.setItem('notes-width', $('side-panel').offsetWidth);
   };
   grip.addEventListener('pointermove', move);
   grip.addEventListener('pointerup', end);
@@ -1375,7 +1375,14 @@ function toggleNotesPanel() {
     notesWebview.src = NOTES_URL;
     $('side-body').appendChild(notesWebview);
   }
+  localStorage.setItem('notes-open', open ? '1' : '0');
 }
+
+// restore the panel's width and whether it was open last time
+const notesMaxWidth = () => Math.max(240, window.innerWidth - 320);
+const savedNotesWidth = parseInt(localStorage.getItem('notes-width'), 10);
+if (savedNotesWidth) $('side-panel').style.width = Math.min(notesMaxWidth(), Math.max(240, savedNotesWidth)) + 'px';
+if (localStorage.getItem('notes-open') === '1') toggleNotesPanel();
 
 // cached view of main's settings (plus derived search template); refreshed when
 // the settings page writes so the omni-box and newtab pick changes up live
