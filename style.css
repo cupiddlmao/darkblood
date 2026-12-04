@@ -391,7 +391,31 @@ body.tab-detach #tabs { opacity: .7; }
 #find-close:hover { background: #483f63; color: var(--fg); }
 
 /* ---------- views ---------- */
-#views { flex: 1; position: relative; }
+#views { flex: 1; position: relative; min-width: 0; }
+
+/* ---------- side rail + panel ---------- */
+#middle { flex: 1; display: flex; min-height: 0; }
+#side-rail {
+  width: 46px; flex: none; display: flex; flex-direction: column; align-items: center;
+  gap: 6px; padding: 8px 0; background: var(--surface); border-right: 1px solid var(--border);
+}
+#side-rail button {
+  width: 34px; height: 34px; border-radius: 8px; font-size: 16px; color: var(--muted);
+}
+#side-rail button:hover { background: var(--surface-2); color: var(--fg); }
+#side-rail button.on { background: var(--surface-2); color: var(--purple); }
+#side-panel {
+  width: 360px; flex: none; display: flex; flex-direction: column; min-height: 0;
+  background: var(--bg); border-right: 1px solid var(--border);
+}
+#side-panel[hidden] { display: none; }
+#side-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 12px; background: var(--surface); border-bottom: 1px solid var(--border); font-weight: 600;
+}
+#side-close { width: 26px; height: 26px; border-radius: 6px; color: var(--muted); }
+#side-close:hover { background: var(--surface-2); color: var(--fg); }
+#side-body { flex: 1; position: relative; min-height: 0; }
 webview {
   position: absolute; inset: 0; width: 100%; height: 100%;
   /* Guest canvases composite over whatever is underneath, and the window base

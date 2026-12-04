@@ -46,7 +46,6 @@
       <button id="ext-add" title="Add extension by Chrome Web Store id (restart to apply)">+</button>
       <button id="btn-scripts" title="Userscripts">ƒx</button>
       <button id="btn-settings" title="Settings">⚙</button>
-      <button id="btn-notes" title="Notes">✎</button>
       <button id="btn-history" title="History">◷</button>
     </div>
   </div>
@@ -63,7 +62,16 @@
     <span id="find-count"></span>
     <button id="find-close">✕</button>
   </div>
-  <main id="views"></main>
+  <div id="middle">
+    <nav id="side-rail">
+      <button id="btn-notes" title="Notes">✎</button>
+    </nav>
+    <aside id="side-panel" hidden>
+      <div id="side-head"><span>Notes</span><button id="side-close" title="Close">✕</button></div>
+      <div id="side-body"></div>
+    </aside>
+    <main id="views"></main>
+  </div>
   <!-- downloads bar -->
   <div id="dlbar"></div>
 

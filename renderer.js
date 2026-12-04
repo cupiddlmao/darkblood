@@ -1135,7 +1135,8 @@ $('btn-new-tab').addEventListener('click', () => createTab());
 $('btn-scripts').addEventListener('click', () => createTab(SCRIPTS_URL));
 $('btn-settings').addEventListener('click', () => createTab(SETTINGS_URL));
 $('btn-history')?.addEventListener('click', () => createTab(HISTORY_URL));
-$('btn-notes')?.addEventListener('click', () => createTab(NOTES_URL));
+$('btn-notes').addEventListener('click', toggleNotesPanel);
+$('side-close').addEventListener('click', toggleNotesPanel);
 $('btn-back').addEventListener('click', () => navStep('back'));
 $('btn-forward').addEventListener('click', () => navStep('forward'));
 $('btn-reload').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.reload());
@@ -1336,6 +1337,22 @@ async function injectAdHook(webview) {
 const SETTINGS_URL = new URL('settings.html', window.location.href).href;
 const HISTORY_URL = new URL('history.html', window.location.href).href;
 const NOTES_URL = new URL('notes.html', window.location.href).href;
+
+// the Notes sidebar panel: created on first open, then kept alive so the page
+// and its unsaved state survive closing the panel
+let notesWebview = null;
+function toggleNotesPanel() {
+  const panel = $('side-panel');
+  const open = panel.hidden;
+  panel.hidden = !open;
+  $('btn-notes').classList.toggle('on', open);
+  if (open && !notesWebview) {
+    notesWebview = document.createElement('webview');
+    notesWebview.partition = 'persist:main';   // same store as the tabs
+    notesWebview.src = NOTES_URL;
+    $('side-body').appendChild(notesWebview);
+  }
+}
 
 // cached view of main's settings (plus derived search template); refreshed when
 // the settings page writes so the omni-box and newtab pick changes up live
