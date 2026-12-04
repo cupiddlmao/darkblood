@@ -192,7 +192,7 @@ async function render() {
     if (!urlCache.has(id)) {
       const rec = await get('images', id);
       if (!rec) { img.alt = 'Missing image'; continue; }
-      urlCache.set(id, URL.createObjectURL(rec.blob));
+      urlCache.set(id, rec.blob ? URL.createObjectURL(rec.blob) : rec.url);
     }
     img.src = urlCache.get(id);
   }
@@ -242,13 +242,42 @@ ta.addEventListener('paste', e => {
 window.addEventListener('dragover', e => e.preventDefault());
 window.addEventListener('drop', e => e.preventDefault());
 main.addEventListener('dragover', e => {
-  if ([...e.dataTransfer.types].includes('Files')) { e.preventDefault(); ta.classList.add('drop'); }
+  const t = [...e.dataTransfer.types];
+  if (t.includes('Files') || t.includes('text/html')) { e.preventDefault(); ta.classList.add('drop'); }
 });
 main.addEventListener('dragleave', e => { if (!main.contains(e.relatedTarget)) ta.classList.remove('drop'); });
 main.addEventListener('drop', e => {
   ta.classList.remove('drop');
-  addImages([...e.dataTransfer.files]);
+  const files = [...e.dataTransfer.files];
+  if (files.length) return addImages(files);
+  const src = webImageSrc(e.dataTransfer);
+  if (src) addWebImage(src);
 });
+
+// a picture dragged off a web page arrives as an <img> in its HTML, not as a file
+function webImageSrc(dt) {
+  const html = dt.getData('text/html');
+  if (!html) return '';
+  const src = new DOMParser().parseFromString(html, 'text/html').querySelector('img[src]')?.getAttribute('src') || '';
+  return /^(https?:|data:image\/)/i.test(src) ? src : '';
+}
+
+async function addWebImage(src) {
+  if (!cur) return;
+  let blob = null;
+  try {
+    const r = await fetch(src);
+    if (r.ok) blob = await r.blob();
+  } catch {}
+  if (blob?.type.startsWith('image/')) {
+    const name = src.split('/').pop().split('?')[0] || 'image';
+    return addImages([new File([blob], name, { type: blob.type })]);
+  }
+  // the site would not share the bytes: keep a link to the picture instead
+  const id = crypto.randomUUID();
+  await put('images', { id, url: src, name: 'image' });
+  insertAtCursor(`\n![image](img:${id})\n`);
+}
 
 /* ---------- Buttons & export ---------- */
 $('new').onclick = newNote;
@@ -267,7 +296,7 @@ $('export').onclick = async () => {
   for (const m of cur.body.matchAll(IMG_RE)) {
     if (uris.has(m[2])) continue;
     const rec = await get('images', m[2]);
-    if (rec) uris.set(m[2], await blobToDataURL(rec.blob));
+    if (rec) uris.set(m[2], rec.blob ? await blobToDataURL(rec.blob) : rec.url);
   }
   const out = cur.body.replace(IMG_RE, (m, alt, id, w) => {
     const u = uris.get(id);
