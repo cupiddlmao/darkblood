@@ -26,8 +26,9 @@ main{display:grid;grid-template-rows:auto 1fr;min-height:0}
 .toolbar{display:flex;gap:8px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line)}
 .toolbar input{flex:1;font:inherit;font-size:18px;font-weight:600;background:none;border:0;color:var(--text);outline:none;min-width:0}
 .panes{display:grid;grid-template-columns:1fr 1fr;min-height:0}
-textarea{background:var(--bg);color:var(--text);border:0;border-right:1px solid var(--line);resize:none;padding:16px;font:14px/1.6 ui-monospace,monospace;outline:none;transition:background .15s}
-textarea.drop{background:#1a2230;box-shadow:inset 0 0 0 2px var(--accent)}
+#editor{background:var(--bg);color:var(--text);border-right:1px solid var(--line);padding:16px;font:14px/1.6 ui-monospace,monospace;outline:none;overflow:auto;white-space:pre-wrap;min-height:0;transition:background .15s}
+#editor:empty::before{content:attr(data-placeholder);color:var(--muted);white-space:pre-line}
+#editor.drop{background:#1a2230;box-shadow:inset 0 0 0 2px var(--accent)}
 #preview{overflow:auto;padding:16px 24px}
 #preview h1,#preview h2,#preview h3{margin:.6em 0 .3em}
 #preview div{min-height:1.6em}
@@ -55,7 +56,7 @@ code{background:var(--panel);border-radius:4px;padding:1px 4px;font-size:.9em}
       <button id="export">Export .md</button>
     </div>
     <div class="panes">
-      <textarea id="editor" placeholder="Write in Markdown (# heading, - list, > quote, **bold**, *italic*, `code`).&#10;Drag an image file here or paste a screenshot with Ctrl+V."></textarea>
+      <div id="editor" contenteditable="true" spellcheck="false" data-placeholder="Write in Markdown (# heading, - list, > quote, **bold**, *italic*, `code`).&#10;Drag an image file here or paste a screenshot with Ctrl+V."></div>
       <div id="preview"></div>
     </div>
   </main>
@@ -112,7 +113,7 @@ function select(id) {
   flush();
   cur = notes.find(n => n.id === id);
   titleEl.value = cur.title;
-  ta.value = cur.body;
+  rebuildEditor();
   render();
   renderList();
 }
@@ -184,18 +185,19 @@ function markdown(body) {
     return open + inner + close;
   }).join('');
 }
-async function render() {
+function render() {
   if (!cur) return;
   preview.innerHTML = markdown(cur.body);
-  for (const img of preview.querySelectorAll('img[data-id]')) {
-    const id = img.dataset.id;
-    if (!urlCache.has(id)) {
-      const rec = await get('images', id);
-      if (!rec) { img.alt = 'Missing image'; continue; }
-      urlCache.set(id, rec.blob ? URL.createObjectURL(rec.blob) : rec.url);
-    }
-    img.src = urlCache.get(id);
+  preview.querySelectorAll('img[data-id]').forEach(loadImg);
+}
+async function loadImg(img) {
+  const id = img.dataset.id;
+  if (!urlCache.has(id)) {
+    const rec = await get('images', id);
+    if (!rec) { img.alt = 'Missing image'; return; }
+    urlCache.set(id, rec.blob ? URL.createObjectURL(rec.blob) : rec.url);
   }
+  img.src = urlCache.get(id);
 }
 
 preview.addEventListener('click', e => {
@@ -205,20 +207,73 @@ preview.addEventListener('click', e => {
   let n = 0;
   cur.body = cur.body.replace(IMG_RE, (m, alt, id) =>
     n++ === target ? `![${alt}](img:${id}${w ? `?w=${w}` : ''})` : m);
-  ta.value = cur.body;
+  rebuildEditor();
   save(); render();
 });
 
 /* ---------- Editing ---------- */
-function onEdit() { cur.body = ta.value; save(); render(); }
+function onEdit() { cur.body = readBody(); save(); render(); }
 ta.addEventListener('input', onEdit);
 titleEl.addEventListener('input', () => { cur.title = titleEl.value; save(); });
 
-function insertAtCursor(text) {
-  const s = ta.selectionStart, e = ta.selectionEnd;
-  ta.value = ta.value.slice(0, s) + text + ta.value.slice(e);
-  ta.selectionStart = ta.selectionEnd = s + text.length;
+// The editor is one <div> per markdown line; an image is a non-editable chip holding its markdown.
+const mdFor = (alt, id, w) => `![${alt}](img:${id}${w ? `?w=${w}` : ''})`;
+function rebuildEditor() {
+  ta.replaceChildren(...(cur && cur.body ? cur.body.split('\n').map(lineEl) : []));
+}
+function lineEl(text) {
+  const d = document.createElement('div');
+  let last = 0;
+  for (const t of text.matchAll(IMG_RE)) {
+    if (t.index > last) d.append(text.slice(last, t.index));
+    d.append(chipEl(t[1], t[2], +t[3] || 0));
+    last = t.index + t[0].length;
+  }
+  if (last < text.length) d.append(text.slice(last));
+  if (!d.childNodes.length) d.append(document.createElement('br'));
+  return d;
+}
+function chipEl(alt, id, w) {
+  const c = document.createElement('span');
+  c.className = 'imgwrap';
+  c.contentEditable = 'false';
+  c.dataset.alt = alt; c.dataset.id = id; c.dataset.md = mdFor(alt, id, w);
+  const img = document.createElement('img');
+  img.dataset.id = id; img.alt = alt;
+  if (w) img.style.width = w + 'px';
+  loadImg(img);
+  c.append(img);
+  c.insertAdjacentHTML('beforeend', `<span class="sizes">${SIZES.map(([l, v]) => `<button data-w="${v}">${l}</button>`).join('')}<button data-x title="Remove">✕</button></span>`);
+  return c;
+}
+function readBody() {
+  const lineText = node => node.nodeType === 3 ? node.textContent
+    : node.nodeName === 'BR' ? ''
+    : node.classList?.contains('imgwrap') ? node.dataset.md
+    : [...node.childNodes].map(lineText).join('');
+  return [...ta.childNodes].map(lineText).join('\n');
+}
+function lineOf(node) {
+  while (node && node.parentNode !== ta) node = node.parentNode;
+  return node;
+}
+// put a new line holding md after the caret's line (or at the end), caret goes below it
+function insertBlock(md) {
+  ta.focus();
+  const sel = getSelection();
+  const line = sel.rangeCount && ta.contains(sel.anchorNode) ? lineOf(sel.anchorNode) : null;
+  const after = document.createElement('div');
+  after.append(document.createElement('br'));
+  const block = lineEl(md);
+  if (line) line.after(block, after); else ta.append(block, after);
+  const r = document.createRange();
+  r.setStart(after, 0); r.collapse(true);
+  sel.removeAllRanges(); sel.addRange(r);
   onEdit();
+}
+function caretAt(x, y) {
+  const r = document.caretRangeFromPoint?.(x, y);
+  if (r && ta.contains(r.startContainer)) { const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
 }
 
 async function addImages(files) {
@@ -227,7 +282,7 @@ async function addImages(files) {
     const id = crypto.randomUUID();
     await put('images', { id, blob: f, name: f.name });
     const alt = (f.name || 'image').replace(/[\[\]]/g, '');
-    insertAtCursor(`\n![${alt}](img:${id})\n`);
+    insertBlock(`![${alt}](img:${id})`);
   }
 }
 
@@ -235,7 +290,21 @@ ta.addEventListener('paste', e => {
   const files = [...e.clipboardData.items]
     .filter(i => i.kind === 'file' && i.type.startsWith('image/'))
     .map(i => i.getAsFile());
-  if (files.length) { e.preventDefault(); addImages(files); }
+  e.preventDefault();
+  if (files.length) return addImages(files);
+  document.execCommand('insertText', false, e.clipboardData.getData('text/plain'));
+});
+
+// size and remove buttons on an image chip
+ta.addEventListener('click', e => {
+  const chip = e.target.closest('.imgwrap');
+  const b = e.target.closest('button');
+  if (!chip || !b || !chip.contains(b)) return;
+  if ('x' in b.dataset) { chip.remove(); return onEdit(); }
+  const w = +b.dataset.w;
+  chip.dataset.md = mdFor(chip.dataset.alt, chip.dataset.id, w);
+  chip.querySelector('img').style.width = w ? w + 'px' : '';
+  onEdit();
 });
 
 // Drag & drop anywhere on the page
@@ -248,6 +317,7 @@ window.addEventListener('dragleave', e => { if (!e.relatedTarget) ta.classList.r
 window.addEventListener('drop', e => {
   e.preventDefault();
   ta.classList.remove('drop');
+  caretAt(e.clientX, e.clientY);
   const files = [...e.dataTransfer.files];
   if (files.length) return addImages(files);
   const src = webImageSrc(e.dataTransfer);
@@ -276,7 +346,7 @@ async function addWebImage(src) {
   // the site would not share the bytes: keep a link to the picture instead
   const id = crypto.randomUUID();
   await put('images', { id, url: src, name: 'image' });
-  insertAtCursor(`\n![image](img:${id})\n`);
+  insertBlock(`![image](img:${id})`);
 }
 
 /* ---------- Buttons & export ---------- */
