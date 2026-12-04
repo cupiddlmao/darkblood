@@ -1379,6 +1379,39 @@ function toggleNotesPanel() {
   localStorage.setItem('notes-open', open ? '1' : '0');
 }
 
+// A picture dropped on the browser's own chrome (toolbar, tab strip, sidebar)
+// opens the Notes sidebar and goes into the current note. Web page content is
+// its own process and does not reach this window.
+function dropPictureToNotes(dt) {
+  const html = dt.getData('text/html');
+  const uri = dt.getData('text/uri-list').split('\n')[0].trim();
+  const files = [...dt.files].filter(f => f.type.startsWith('image/'));
+  const picture = files.length || /<img[\s>]/i.test(html) ||
+    /^https?:\/\/(\S+\.(png|jpe?g|gif|webp|avif)(\?|$)|i\.pinimg\.com\/)/i.test(uri);
+  if (!picture) return;
+  Promise.all(files.map(f => new Promise(res => {
+    const r = new FileReader();
+    r.onload = () => res({ name: f.name, type: f.type, data: r.result });
+    r.readAsDataURL(f);
+  }))).then(images => {
+    const send = () => notesWebview.executeJavaScript(
+      'window.__dbNotesDrop && window.__dbNotesDrop(' + JSON.stringify({ files: images, html, uri }) + ')', false).catch(() => {});
+    const fresh = !notesWebview;
+    if ($('side-panel').hidden) toggleNotesPanel();
+    if (fresh) notesWebview.addEventListener('dom-ready', send, { once: true });
+    else send();
+  });
+}
+document.addEventListener('dragover', e => {
+  if (e.target.closest?.('input, textarea, [contenteditable]')) return;
+  if ([...e.dataTransfer.types].some(t => t === 'Files' || t === 'text/html' || t === 'text/uri-list')) e.preventDefault();
+});
+document.addEventListener('drop', e => {
+  if (e.target.closest?.('input, textarea, [contenteditable]')) return;
+  e.preventDefault();
+  dropPictureToNotes(e.dataTransfer);
+});
+
 // Pictures the notes page cannot fetch itself: it queues { id, url } in
 // window.__dbNotes.q and this pump hands each one to main (notes:image), then
 // posts the answer back through window.__dbNotesResult, as the GM pump does.

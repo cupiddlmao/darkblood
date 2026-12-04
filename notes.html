@@ -324,6 +324,16 @@ window.addEventListener('drop', e => {
   if (src) addWebImage(src);
 });
 
+// The browser window forwards a picture dropped on its own chrome here.
+window.__dbNotesDrop = async (p) => {
+  for (let i = 0; !cur && i < 100; i++) await new Promise(r => setTimeout(r, 50));
+  const files = await Promise.all((p.files || []).map(async f =>
+    new File([await (await fetch(f.data)).blob()], f.name, { type: f.type })));
+  if (files.length) return addImages(files);
+  const src = webImageSrc({ getData: t => t === 'text/html' ? p.html : t === 'text/uri-list' ? p.uri : '' });
+  if (src) addWebImage(src);
+};
+
 // a picture dragged off a web page arrives as an <img> in its HTML, not as a file
 function webImageSrc(dt) {
   const html = dt.getData('text/html');
