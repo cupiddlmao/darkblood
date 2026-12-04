@@ -405,9 +405,16 @@ body.tab-detach #tabs { opacity: .7; }
 #side-rail button:hover { background: var(--surface-2); color: var(--fg); }
 #side-rail button.on { background: var(--surface-2); color: var(--purple); }
 #side-panel {
-  width: 360px; flex: none; display: flex; flex-direction: column; min-height: 0;
+  position: relative; width: 360px; flex: none; display: flex; flex-direction: column; min-height: 0;
   background: var(--bg); border-right: 1px solid var(--border);
 }
+#side-grip {
+  position: absolute; top: 0; bottom: 0; right: -3px; width: 6px; z-index: 5;
+  cursor: col-resize; touch-action: none;
+}
+#side-grip:hover, body.side-resizing #side-grip { background: rgba(196, 167, 231, .35); }
+body.side-resizing { cursor: col-resize; user-select: none; }
+body.side-resizing webview { pointer-events: none; }
 #side-panel[hidden] { display: none; }
 #side-head {
   display: flex; align-items: center; justify-content: space-between;

@@ -1137,6 +1137,29 @@ $('btn-settings').addEventListener('click', () => createTab(SETTINGS_URL));
 $('btn-history')?.addEventListener('click', () => createTab(HISTORY_URL));
 $('btn-notes').addEventListener('click', toggleNotesPanel);
 $('side-close').addEventListener('click', toggleNotesPanel);
+
+// drag the panel's right edge to resize it; pointer capture keeps the drag
+// alive even when the cursor crosses the page's webview
+$('side-grip').addEventListener('pointerdown', e => {
+  const grip = e.currentTarget, panel = $('side-panel');
+  const startX = e.clientX, startW = panel.offsetWidth;
+  grip.setPointerCapture(e.pointerId);
+  document.body.classList.add('side-resizing');
+  const move = ev => {
+    const max = Math.max(240, window.innerWidth - 320);
+    const w = Math.min(max, Math.max(240, startW + ev.clientX - startX));
+    panel.style.width = w + 'px';
+  };
+  const end = () => {
+    grip.removeEventListener('pointermove', move);
+    grip.removeEventListener('pointerup', end);
+    grip.removeEventListener('pointercancel', end);
+    document.body.classList.remove('side-resizing');
+  };
+  grip.addEventListener('pointermove', move);
+  grip.addEventListener('pointerup', end);
+  grip.addEventListener('pointercancel', end);
+});
 $('btn-back').addEventListener('click', () => navStep('back'));
 $('btn-forward').addEventListener('click', () => navStep('forward'));
 $('btn-reload').addEventListener('click', () => tabs.find((x) => x.id === active)?.webview.reload());
