@@ -2581,12 +2581,28 @@ function wireGuest(contents, opts = {}) {
       if (w) w.setFullScreen(!w.isFullScreen());
       return;
     }
-    // Ctrl+W in a guest closes the active tab (the shell's keydown handler
-    // never sees keys pressed while a page has focus)
-    if (input.type === 'keyDown' && input.control && !input.shift && !input.alt && input.key.toLowerCase() === 'w') {
-      event.preventDefault();
-      win?.webContents.send('close-active-tab');
-      return;
+    // Shell shortcuts pressed while a guest <webview> has focus never reach
+    // the shell's keydown handler, so forward them to the embedding window.
+    if (input.type === 'keyDown') {
+      const host = contents.hostWebContents;
+      if (host && !host.isDestroyed()) {
+        const k = input.key.toLowerCase();
+        let act = '';
+        if (input.control && !input.alt && !input.meta) {
+          if (!input.shift && (k === 't' || k === 'w' || k === 'l' || k === 'r' || k === 'd' || k === 'f')) act = k;
+          else if (input.shift && k === 'b') act = 'shift+b';
+        } else if (input.alt && !input.control && !input.shift && !input.meta) {
+          if (input.key === 'ArrowLeft') act = 'back';
+          else if (input.key === 'ArrowRight') act = 'forward';
+        }
+        if (act) {
+          event.preventDefault();
+          // Focusing the host lets Ctrl+L / Ctrl+F actually receive typing
+          if (act === 'l' || act === 'f') host.focus();
+          host.send('shortcut', act);
+          return;
+        }
+      }
     }
     if (input.type !== 'keyDown' || !input.control || input.key !== '0') return;
     event.preventDefault();

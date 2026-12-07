@@ -220,6 +220,19 @@ function attachWebview(tab, url, opts = {}) {
     console.error('load failed:', e.errorCode, e.errorDescription, e.validatedURL);
   });
 
+  const dropToken = crypto.randomUUID();
+  const injectDropHook = () => webview.executeJavaScript(DROP_HOOK(dropToken), false).catch(() => {});
+  webview.addEventListener('dom-ready', injectDropHook);
+  webview.addEventListener('did-navigate', injectDropHook);
+  webview.addEventListener('console-message', async (e) => {
+    if (e.message !== '__db-note-drop') return;
+    try {
+      const items = await webview.executeJavaScript(
+        'window.__dbDropRead && window.__dbDropRead(' + JSON.stringify(dropToken) + ')', false);
+      for (const item of items || []) sendPictureToNotes(item);
+    } catch {}
+  });
+
   // the page measures this width when it starts loading; a later change means
   // it planned its layout against a viewport it no longer has (see resync)
   markGuestLoad(webview);
@@ -1178,6 +1191,23 @@ $('url').addEventListener('keydown', (e) => {
 });
 $('url').addEventListener('focus', () => $('url').select());
 
+function runShortcut(act) {
+  if (act === 't') createTab();
+  else if (act === 'w') requestClose(active);
+  else if (act === 'l') $('url').focus();
+  else if (act === 'r') tabs.find((x) => x.id === active)?.webview.reload();
+  else if (act === 'd') toggleBookmark();
+  else if (act === 'f') openFind();
+  else if (act === '0') resetZoom();
+  else if (act === 'shift+b') {
+    const v = localStorage.getItem('bmbar-hidden') === '1' ? '0' : '1';
+    localStorage.setItem('bmbar-hidden', v);
+    renderBookmarkBar();
+  }
+  else if (act === 'back') navStep('back');
+  else if (act === 'forward') navStep('forward');
+}
+
 window.addEventListener('keydown', (e) => {
   // Escape abandons a live tab drag and puts the original order back
   if (e.key === 'Escape' && dragT) {
@@ -1186,22 +1216,14 @@ window.addEventListener('keydown', (e) => {
     endDrag(false);
     return;
   }
-  const mod = e.ctrlKey;
-  if (mod && e.key === 't') { e.preventDefault(); createTab(); }
-  else if (mod && e.key === 'w') { e.preventDefault(); requestClose(active); }
-  else if (mod && e.key === 'l') { e.preventDefault(); $('url').focus(); }
-  else if (mod && e.key === 'r') { e.preventDefault(); tabs.find((x) => x.id === active)?.webview.reload(); }
-  else if (mod && e.key === 'd') { e.preventDefault(); toggleBookmark(); }
-  else if (mod && e.key === 'f') { e.preventDefault(); openFind(); }
-  else if (mod && e.key === '0') { e.preventDefault(); resetZoom(); }
-  else if (mod && e.shiftKey && e.key.toLowerCase() === 'b') {
-    e.preventDefault();
-    const v = localStorage.getItem('bmbar-hidden') === '1' ? '0' : '1';
-    localStorage.setItem('bmbar-hidden', v);
-    renderBookmarkBar();
-  }
-  else if (e.altKey && e.key === 'ArrowLeft') navStep('back');
-  else if (e.altKey && e.key === 'ArrowRight') navStep('forward');
+  const mod = e.ctrlKey && !e.altKey && !e.metaKey;
+  const k = e.key.toLowerCase();
+  let act = '';
+  if (mod && !e.shiftKey && k.length === 1 && 'twlrdf0'.includes(k)) act = k;
+  else if (mod && e.shiftKey && k === 'b') act = 'shift+b';
+  else if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.key === 'ArrowLeft') act = 'back';
+  else if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.key === 'ArrowRight') act = 'forward';
+  if (act) { e.preventDefault(); runShortcut(act); }
   else if (e.key === 'F11') { e.preventDefault(); window.darkblood.win('fullscreen'); }
 });
 
@@ -1219,8 +1241,8 @@ window.darkblood?.onZoomReset?.((url) => {
   if (t) { t.webview.setZoomFactor(1); zoomToast(t.webview, 1); }
 });
 
-// Ctrl+W pressed while a web page had focus (main forwards it from the guest)
-window.darkblood?.onCloseActiveTab?.(() => requestClose(active));
+// Shell shortcuts pressed while a web page had focus (main forwards them from the guest)
+window.darkblood?.onShortcut?.(runShortcut);
 
 window.darkblood?.onFullscreen?.((on) => {
   document.body.classList.toggle('fullscreen', on);
@@ -1382,29 +1404,87 @@ function toggleNotesPanel() {
   localStorage.setItem('notes-open', open ? '1' : '0');
 }
 
-// A picture dropped on the browser's own chrome (toolbar, tab strip, sidebar)
-// opens the Notes sidebar and goes into the current note. Web page content is
-// its own process and does not reach this window.
+// A picture dropped anywhere in the browser (chrome or non-dropzone page
+// content) opens the Notes sidebar and goes into the current note.
+const isPictureUri = (u) => /^https?:\/\/(\S+\.(png|jpe?g|gif|webp|avif)(\?|$)|i\.pinimg\.com\/)/i.test(u);
+
+function sendPictureToNotes(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  const files = Array.isArray(payload.files)
+    ? payload.files.filter((f) => f && typeof f.data === 'string' && f.data.startsWith('data:image/'))
+    : [];
+  const html = typeof payload.html === 'string' ? payload.html : '';
+  const uri = typeof payload.uri === 'string' ? payload.uri : '';
+  if (!files.length && !/<img[\s>]/i.test(html) && !isPictureUri(uri)) return;
+  const send = () => notesWebview.executeJavaScript(
+    'window.__dbNotesDrop && window.__dbNotesDrop(' + JSON.stringify({ files, html, uri }) + ')', false).catch(() => {});
+  const fresh = !notesWebview;
+  if ($('side-panel').hidden) toggleNotesPanel();
+  if (fresh) notesWebview.addEventListener('dom-ready', send, { once: true });
+  else send();
+}
+
 function dropPictureToNotes(dt) {
   const html = dt.getData('text/html');
-  const uri = dt.getData('text/uri-list').split('\n')[0].trim();
+  const uri = dt.getData('text/uri-list').split('\n').find((l) => l && !l.startsWith('#'))?.trim() || '';
   const files = [...dt.files].filter(f => f.type.startsWith('image/'));
-  const picture = files.length || /<img[\s>]/i.test(html) ||
-    /^https?:\/\/(\S+\.(png|jpe?g|gif|webp|avif)(\?|$)|i\.pinimg\.com\/)/i.test(uri);
-  if (!picture) return;
+  if (!files.length && !/<img[\s>]/i.test(html) && !isPictureUri(uri)) return;
   Promise.all(files.map(f => new Promise(res => {
     const r = new FileReader();
     r.onload = () => res({ name: f.name, type: f.type, data: r.result });
     r.readAsDataURL(f);
-  }))).then(images => {
-    const send = () => notesWebview.executeJavaScript(
-      'window.__dbNotesDrop && window.__dbNotesDrop(' + JSON.stringify({ files: images, html, uri }) + ')', false).catch(() => {});
-    const fresh = !notesWebview;
-    if ($('side-panel').hidden) toggleNotesPanel();
-    if (fresh) notesWebview.addEventListener('dom-ready', send, { once: true });
-    else send();
-  });
+  }))).then(images => sendPictureToNotes({ files: images, html, uri }));
 }
+
+// Guest page drop listener: bubble phase so site upload dropzones and inputs
+// keep drops they handle (defaultPrevented); unhandled picture drops go to Notes.
+const DROP_HOOK = (token) => `(() => {
+  if (window.__dbDropHook) return;
+  if (location.protocol === 'dbapp:' && location.pathname === '/notes.html') return;
+  const TOKEN = ${JSON.stringify(token)};
+  const q = [];
+  const log = (typeof console.log === 'function' ? console.log
+    : typeof console.info === 'function' ? console.info
+    : () => {}).bind(console);
+  try {
+    Object.defineProperty(window, '__dbDropRead', {
+      value: (t) => (t === TOKEN ? q.splice(0, q.length) : null),
+      configurable: false, writable: false
+    });
+  } catch { window.__dbDropRead = (t) => (t === TOKEN ? q.splice(0, q.length) : null); }
+  window.__dbDropHook = true;
+  const skip = (e) => {
+    if (e.defaultPrevented || !e.dataTransfer) return true;
+    const el = e.target && e.target.nodeType === 3 ? e.target.parentElement : e.target;
+    return !!(el && el.closest && el.closest('input, textarea, [contenteditable]'));
+  };
+  window.addEventListener('dragover', (e) => {
+    if (skip(e)) return;
+    const types = Array.from(e.dataTransfer.types || []);
+    if (types.includes('Files') || types.includes('text/html') || types.includes('text/uri-list')) {
+      e.preventDefault();
+    }
+  });
+  window.addEventListener('drop', (e) => {
+    if (!e.isTrusted || skip(e)) return;
+    const dt = e.dataTransfer;
+    const html = dt.getData('text/html');
+    const uri = dt.getData('text/uri-list').split('\\n').find((l) => l && !l.startsWith('#'))?.trim() || '';
+    const files = [...dt.files].filter((f) => f.type.startsWith('image/'));
+    const picture = files.length || /<img[\\s>]/i.test(html) ||
+      /^https?:\\/\\/(\\S+\\.(png|jpe?g|gif|webp|avif)(\\?|$)|i\\.pinimg\\.com\\/)/i.test(uri);
+    if (!picture) return;
+    e.preventDefault();
+    Promise.all(files.map((f) => new Promise((res) => {
+      const r = new FileReader();
+      r.onload = () => res({ name: f.name, type: f.type, data: r.result });
+      r.readAsDataURL(f);
+    }))).then((images) => {
+      q.push({ files: images, html, uri });
+      log('__db-note-drop');
+    });
+  });
+})();`;
 document.addEventListener('dragover', e => {
   if (e.target.closest?.('input, textarea, [contenteditable]')) return;
   if ([...e.dataTransfer.types].some(t => t === 'Files' || t === 'text/html' || t === 'text/uri-list')) e.preventDefault();
