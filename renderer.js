@@ -1219,6 +1219,9 @@ window.darkblood?.onZoomReset?.((url) => {
   if (t) { t.webview.setZoomFactor(1); zoomToast(t.webview, 1); }
 });
 
+// Ctrl+W pressed while a web page had focus (main forwards it from the guest)
+window.darkblood?.onCloseActiveTab?.(() => requestClose(active));
+
 window.darkblood?.onFullscreen?.((on) => {
   document.body.classList.toggle('fullscreen', on);
   if (on) { hideOmni(); $('url').blur(); }

@@ -2581,6 +2581,13 @@ function wireGuest(contents, opts = {}) {
       if (w) w.setFullScreen(!w.isFullScreen());
       return;
     }
+    // Ctrl+W in a guest closes the active tab (the shell's keydown handler
+    // never sees keys pressed while a page has focus)
+    if (input.type === 'keyDown' && input.control && !input.shift && !input.alt && input.key.toLowerCase() === 'w') {
+      event.preventDefault();
+      win?.webContents.send('close-active-tab');
+      return;
+    }
     if (input.type !== 'keyDown' || !input.control || input.key !== '0') return;
     event.preventDefault();
     contents.setZoomFactor(1);
