@@ -50,6 +50,10 @@ each script's `@connect` permissions, like Tampermonkey does.
 **PDFs in a tab.** A PDF link opens in Chromium's built-in viewer, with its
 page controls, instead of downloading the file.
 
+**Private windows.** The ◐ button or Ctrl+Shift+N opens a window on an
+in-memory session. Cookies, cache and site data go when the last private window
+closes, and private pages never enter history or the saved session.
+
 **Notes beside the page.** The ✎ button on the left rail opens a notes panel
 next to whatever you are reading. Notes are Markdown with a live preview, and
 they hold pictures: drop one off a page, paste a screenshot, or pick a file.

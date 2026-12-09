@@ -13,6 +13,18 @@
     }
     #btn-tab-search svg { width: 15px; height: 15px; }
     #btn-tab-search:hover { background: var(--surface); color: var(--fg); }
+    #btn-private {
+      width: 28px; height: 28px; border-radius: 7px; flex: none;
+      display: flex; align-items: center; justify-content: center;
+      color: var(--muted); -webkit-app-region: no-drag; font-size: 15px;
+    }
+    #btn-private:hover { background: var(--surface); color: var(--fg); }
+    #private-badge {
+      font-size: 10px; color: var(--purple); border: 1px solid var(--border);
+      border-radius: 4px; padding: 1px 5px; margin-left: 2px;
+      -webkit-app-region: no-drag;
+    }
+    body.private #ext-actions, body.private #ext-add { display: none; }
 
     #tab-search {
       position: fixed; inset: 0; z-index: 80;
@@ -97,11 +109,13 @@
   <!-- tab strip -->
   <header id="tabstrip">
     <div class="logo">◆</div>
+    <span id="private-badge" hidden>private</span>
     <div id="tabs"></div>
     <button id="btn-new-tab" title="New tab (Ctrl+T)">+</button>
     <button id="btn-tab-search" title="Search tabs (Ctrl+Shift+A)" aria-label="Search tabs">
       <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15.5 15.5L21 21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
     </button>
+    <button id="btn-private" title="New private window (Ctrl+Shift+N)" aria-label="New private window">◐</button>
     <div id="detach-hint">Release to open in a new window</div>
     <div class="spacer"></div>
     <div class="win-controls">

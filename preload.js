@@ -5,6 +5,7 @@ require('electron-chrome-extensions/browser-action').injectBrowserAction();
 
 contextBridge.exposeInMainWorld('darkblood', {
   win: (action, arg) => ipcRenderer.send('win', action, arg),
+  newPrivateWindow: () => ipcRenderer.send('win:private'),
   onNewTab: (cb) => ipcRenderer.on('open-in-new-tab', (_e, url) => cb(url)),
   onShields: (cb) => ipcRenderer.on('shields', (_e, count) => cb(count)),
   shieldsToggle: (url) => ipcRenderer.invoke('shields:toggle', url),

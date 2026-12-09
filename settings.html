@@ -59,6 +59,7 @@
     padding: 0 4px 12px; color: var(--muted); font-size: 13px;
   }
   .opts label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+  .opts[hidden] { display: none; }
   .note { color: var(--muted); font-size: 12px; min-height: 16px; margin: -2px 0 12px; }
 </style>
 </head>
@@ -154,11 +155,11 @@
     </select>
   </div>
 
-  <div class="field" style="margin-top: 22px">
+  <div class="field" style="margin-top: 22px" id="privacy-field">
     <div class="lbl"><b>Privacy</b><small>Notes keep their IndexedDB store; bookmarks, passkeys and settings stay</small></div>
     <button id="btn-clear" class="btn">Clear data</button>
   </div>
-  <div class="opts">
+  <div class="opts" id="privacy-opts">
     <label><input id="clear-cookies" type="checkbox" checked /> Cookies and most site data</label>
     <label><input id="clear-cache" type="checkbox" checked /> Cache</label>
     <label><input id="clear-history" type="checkbox" /> History</label>
@@ -207,6 +208,12 @@
 
 <script>
   const $ = (id) => document.getElementById(id);
+  // a private window must not clear the main profile from this page
+  if (new URLSearchParams(location.search).get('private') === '1') {
+    $('privacy-field').hidden = true;
+    $('privacy-opts').hidden = true;
+    $('clear-status').hidden = true;
+  }
 
   // The host injects window.dbPage at dom-ready; poll to cover the race with
   // this inline script running first.

@@ -8,6 +8,17 @@ const DETACHED_URL = new URLSearchParams(window.location.search).get('url');
 // later; ?max=1&w=<restored width> lets startup wait for the final geometry
 const START_MAX = new URLSearchParams(window.location.search).get('max') === '1';
 const START_W = Number(new URLSearchParams(window.location.search).get('w')) || 0;
+// a private window gets its own in-memory session from main; every webview in
+// this shell must use that partition, not the persistent one
+const PRIVATE = new URLSearchParams(window.location.search).get('private') === '1';
+const PARTITION = PRIVATE
+  ? (new URLSearchParams(window.location.search).get('partition') || 'persist:main')
+  : 'persist:main';
+if (PRIVATE) {
+  document.body.classList.add('private');
+  $('private-badge').hidden = false;
+  document.title = 'darkblood — private';
+}
 
 let nextId = 0;
 let tabs = [];          // { id, webview, title, url }
@@ -66,7 +77,7 @@ function attachWebview(tab, url, opts = {}) {
   webview.setAttribute('allowpopups', '');
   // Chromium's PDF viewer is a plugin; without this a PDF link downloads
   webview.setAttribute('plugins', '');
-  webview.partition = 'persist:main';   // must come before src
+  webview.partition = PARTITION;   // must come before src
   webview.classList.add('hidden');
   $('views').appendChild(webview);
 
@@ -98,7 +109,7 @@ function attachWebview(tab, url, opts = {}) {
     // the navigation committed before this title was known, so the history
     // entry it added carries the previous page's title; name it now
     if (changed && tab.url && e.title) {
-      window.darkblood?.historyTitle?.(tab.url, e.title);
+      if (!PRIVATE) window.darkblood?.historyTitle?.(tab.url, e.title);
       refreshSide('history');
     }
   });
@@ -117,7 +128,7 @@ function attachWebview(tab, url, opts = {}) {
     if (e.url.startsWith('file://') && e.url.endsWith('newtab.html')) return;
     tab.url = e.url;
     if (tab.id === active) { $('url').value = e.url; omniGen++; omniItems = []; hideOmni(); refreshShield(); refreshBookmark(); updateNav(); }
-    window.darkblood?.historyAdd?.(e.url, tab.title);
+    if (!PRIVATE) window.darkblood?.historyAdd?.(e.url, tab.title);
     refreshSide('history');
     loadSponsorBlock(tab);
     scheduleSave();
@@ -1181,7 +1192,7 @@ async function navigate(input) {
 
 $('btn-new-tab').addEventListener('click', () => createTab());
 $('btn-scripts').addEventListener('click', () => createTab(SCRIPTS_URL));
-$('btn-settings').addEventListener('click', () => createTab(SETTINGS_URL));
+$('btn-settings').addEventListener('click', () => createTab(PRIVATE ? SETTINGS_URL + '?private=1' : SETTINGS_URL));
 $('btn-history')?.addEventListener('click', () => createTab(HISTORY_URL));
 $('btn-side-ai').addEventListener('click', () => toggleSide('ai'));
 $('btn-side-bookmarks').addEventListener('click', () => toggleSide('bookmarks'));
@@ -1236,6 +1247,7 @@ function runShortcut(act) {
   else if (act === 'l') $('url').focus();
   else if (act === 'r') tabs.find((x) => x.id === active)?.webview.reload();
   else if (act === 'd') toggleBookmark();
+  else if (act === 'shift+n') window.darkblood.newPrivateWindow();
   else if (act === 'shift+a') toggleTabSearch();
   else if (act === 'f') openFind();
   else if (act === '0') resetZoom();
@@ -1272,6 +1284,7 @@ window.addEventListener('keydown', (e) => {
   if (mod && !e.shiftKey && k.length === 1 && 'twlrdf0'.includes(k)) act = k;
   else if (mod && e.shiftKey && k === 'a') act = 'shift+a';
   else if (mod && e.shiftKey && k === 'b') act = 'shift+b';
+  else if (mod && e.shiftKey && k === 'n') act = 'shift+n';
   else if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.key === 'ArrowLeft') act = 'back';
   else if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.key === 'ArrowRight') act = 'forward';
   if (act) { e.preventDefault(); runShortcut(act); }
@@ -1714,7 +1727,7 @@ function sideWebview(name, url) {
     return kept;
   }
   const wv = document.createElement('webview');
-  wv.partition = 'persist:main';   // same store as the tabs
+  wv.partition = PARTITION;   // same store as the tabs
   wv.classList.add('hidden');
   if (name === 'ai') {
     // sign-in popups (Google, X) must be allowed here as they are in a tab
@@ -2829,6 +2842,7 @@ $('find-close').addEventListener('click', () => { closeFind(); findTab?.webview.
 // ---------- session save/restore ----------
 
 $('btn-star').addEventListener('click', toggleBookmark);
+$('btn-private').addEventListener('click', () => window.darkblood.newPrivateWindow());
 
 // ---------- omni-box suggestions ----------
 
@@ -2897,6 +2911,7 @@ function sessionTabs() {
     .map((t) => ({ url: t.url, title: t.title, ...(t.pinned ? { pinned: true } : {}) }));
 }
 function scheduleSave() {
+  if (PRIVATE) return;
   clearTimeout(saveT);
   saveT = setTimeout(() => {
     window.darkblood?.sessionSave?.(sessionTabs());
@@ -2905,6 +2920,7 @@ function scheduleSave() {
 // On quit the debounce timer never gets to run, so the last tab list is sent
 // straight away - a pending timer in an unloading renderer is never a timer.
 window.addEventListener('beforeunload', () => {
+  if (PRIVATE) return;
   try { window.darkblood?.sessionSave?.(sessionTabs()); } catch {}
 });
 
@@ -2922,14 +2938,17 @@ window.addEventListener('beforeunload', () => {
   // never let the first guest measure the pre-maximize window
   await waitForStartWidth();
   let saved = [];
-  // always read the session file, even when we are told to start fresh: the
-  // read is what tells the browser we are past startup, and until then it
-  // refuses to overwrite the saved session with our half-built tab list
-  try { saved = (await window.darkblood?.sessionGet?.()) || []; } catch {}
-  if (prefs.startup !== 'fresh') {
-    saved = saved.filter((t) => t.url && !isInternalUrl(t.url)).slice(0, RESTORE_TAB_LIMIT);
-  } else {
-    saved = [];
+  // a private window never restores the shared session; it starts on a new tab
+  if (!PRIVATE) {
+    // always read the session file, even when we are told to start fresh: the
+    // read is what tells the browser we are past startup, and until then it
+    // refuses to overwrite the saved session with our half-built tab list
+    try { saved = (await window.darkblood?.sessionGet?.()) || []; } catch {}
+    if (prefs.startup !== 'fresh') {
+      saved = saved.filter((t) => t.url && !isInternalUrl(t.url)).slice(0, RESTORE_TAB_LIMIT);
+    } else {
+      saved = [];
+    }
   }
   if (saved.length) {
     // pinned tabs first, order preserved inside each group

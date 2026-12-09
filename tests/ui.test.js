@@ -139,6 +139,9 @@ async function main() {
     } else if (req.url === '/file.bin') {
       res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': blob.length });
       res.end(blob);
+    } else if (req.url === '/private.html') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><title>Private Test Page</title><h1>Private Test Page</h1>');
     } else if (req.url === '/sample.pdf') {
       res.writeHead(200, { 'content-type': 'application/pdf', 'content-length': pdf.length });
       res.end(pdf);
@@ -274,6 +277,76 @@ async function main() {
       check('PDF viewer loads the document', pdfType === 'application/pdf', String(pdfType));
     } else {
       check('PDF viewer loads the document', false, 'no PDF tab');
+    }
+
+    // ---------- private window ----------
+    await shell.eval("document.getElementById('btn-private').click(); 'ok'");
+    const privTarget = await waitTarget(cdpPort, 'private=1', 15000);
+    check('private window opens', !!privTarget);
+    if (privTarget) {
+      const priv = await connect(privTarget.webSocketDebuggerUrl);
+      try {
+        const privReady = await waitFor(async () =>
+          await priv.eval("typeof navigate === 'function' && document.body.classList.contains('private')"));
+        check('private window marks itself', !!privReady);
+        const part = await priv.eval("PARTITION");
+        check('private window uses a private partition', /^private-/.test(String(part)), String(part));
+        await priv.eval(`navigate('http://127.0.0.1:${srvPort}/private.html').then(() => 'ok')`);
+        const privTitle = await waitFor(async () =>
+          (await priv.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'Private Test Page');
+        check('private page opens', !!privTitle);
+        const histClean = await waitFor(() => {
+          try {
+            const list = JSON.parse(fs.readFileSync(path.join(profile, 'history.json'), 'utf8'));
+            return Array.isArray(list) && !list.some((e) => String(e.url).includes('/private.html'));
+          } catch { return true; }
+        }, 5000);
+        check('private page stays out of history', !!histClean);
+        const sessClean = await waitFor(() => {
+          try {
+            const list = JSON.parse(fs.readFileSync(path.join(profile, 'session.json'), 'utf8'));
+            return Array.isArray(list) && !list.some((e) => String(e.url).includes('/private.html'));
+          } catch { return true; }
+        }, 5000);
+        check('private page stays out of the saved session', !!sessClean);
+        const privCookie = await priv.eval("(() => { const t = tabs.find((x) => x.id === active); return t.webview.executeJavaScript(\"document.cookie='dbpriv=1; path=/'; document.cookie\"); })()");
+        check('private window keeps its own cookie', String(privCookie).includes('dbpriv=1'), String(privCookie));
+        await priv.eval("window.darkblood.win('close'); 'ok'");
+      } finally {
+        priv.close();
+      }
+    } else {
+      check('private window marks itself', false, 'no window');
+      check('private window uses a private partition', false, 'no window');
+      check('private page opens', false, 'no window');
+      check('private page stays out of history', false, 'no window');
+      check('private page stays out of the saved session', false, 'no window');
+      check('private window keeps its own cookie', false, 'no window');
+    }
+
+    // a closed private window must not leave its cookies for the next one
+    if (privTarget) {
+      await waitFor(async () =>
+        !(await targetList(cdpPort)).some((t) => t.url === privTarget.url), 5000);
+    }
+    await shell.eval("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', ctrlKey: true, shiftKey: true, bubbles: true })); 'ok'");
+    const priv2Target = await waitTarget(cdpPort, 'private=1', 15000);
+    check('second private window opens', !!priv2Target);
+    if (priv2Target) {
+      const priv2 = await connect(priv2Target.webSocketDebuggerUrl);
+      try {
+        await waitFor(async () => await priv2.eval("typeof navigate === 'function'"));
+        await priv2.eval(`navigate('http://127.0.0.1:${srvPort}/private.html').then(() => 'ok')`);
+        await waitFor(async () =>
+          (await priv2.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'Private Test Page');
+        const cookie2 = await priv2.eval("(() => { const t = tabs.find((x) => x.id === active); return t.webview.executeJavaScript('document.cookie'); })()");
+        check('private cookies do not survive the window', !String(cookie2).includes('dbpriv=1'), String(cookie2));
+        await priv2.eval("window.darkblood.win('close'); 'ok'");
+      } finally {
+        priv2.close();
+      }
+    } else {
+      check('private cookies do not survive the window', false, 'no window');
     }
 
     // ---------- one-click userscript install ----------

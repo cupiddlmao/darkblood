@@ -89,6 +89,7 @@ const detachedWins = new Set();
 // window.open() child windows. Kept referenced and recognizable so they never
 // get mistaken for a shell (no tab strip) and are closed with their opener.
 const popupWins = new Set();
+const popupOwner = new Map();   // popup BrowserWindow -> opener WebContents
 
 // one process, many windows — Chrome's model: profile files must not be
 // opened by two separate processes, so a second launch opens a new window
@@ -183,8 +184,38 @@ function trackWindowBounds(w) {
   w.on('close', () => { clearTimeout(timer); save(); });
 }
 
+// ---------- private windows ----------
+// One in-memory session for all private windows in this run. The name has no
+// persist: prefix, so Chromium drops it at quit; closing the last private
+// window clears it at once. Private pages never write history or the session.
+let privateSession = null;
+let privatePartitionName = '';
+const privateWins = new Set();
+let dbappHandler = null;   // set once the dbapp protocol handler exists
+
+function getPrivateSession() {
+  if (privateSession) return privateSession;
+  privatePartitionName = 'private-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+  privateSession = session.fromPartition(privatePartitionName);
+  initPermissions(privateSession);
+  initShields(privateSession, false);
+  if (dbappHandler) privateSession.protocol.handle('dbapp', dbappHandler);
+  return privateSession;
+}
+
+async function clearPrivateSession() {
+  const ses = privateSession;
+  privateSession = null;
+  privatePartitionName = '';
+  if (!ses) return;
+  try { await ses.clearStorageData(); } catch {}
+  try { await ses.clearCache(); } catch {}
+  try { await ses.clearAuthCache(); } catch {}
+}
+
 function createWindow(opts = {}) {
-  const saved = opts.detached ? null : savedWindowBounds();
+  const saved = opts.detached || opts.private ? null : savedWindowBounds();
+  const shellSession = opts.session || (opts.private ? getPrivateSession() : null);
   const w = new BrowserWindow({
     width: saved ? saved.width : 1280,
     height: saved ? saved.height : 820,
@@ -204,12 +235,14 @@ function createWindow(opts = {}) {
       contextIsolation: true,
       nodeIntegration: false,
       webviewTag: true,
-      sandbox: false   // needed by extension preload scripts (browser-action etc.)
+      sandbox: false,  // needed by extension preload scripts (browser-action etc.)
+      ...(shellSession ? { session: shellSession } : {})
     }
   });
-  if (!opts.detached) win = w;
+  if (!opts.detached && !opts.private) win = w;
   const q = [];
   if (opts.url) q.push('url=' + encodeURIComponent(opts.url));
+  if (opts.private) q.push('private=1', 'partition=' + encodeURIComponent(opts.partition || privatePartitionName));
   // tell the shell the restored width so it can hold its first guest until the
   // saved-maximized window has actually reached the work area (see
   // waitForStartWidth in renderer.js).
@@ -242,12 +275,19 @@ function createWindow(opts = {}) {
     trace('win:shown');
   });
 
-  if (!opts.detached) {
+  if (!opts.detached && !opts.private) {
     rendererReady = false;   // fresh renderer: queue handoffs until it asks
     w.on('closed', () => { win = null; rendererReady = false; });
     trackWindowBounds(w);
   }
-  w.on('closed', () => detachedWins.delete(w));
+  if (opts.private) privateWins.add(w);
+  w.on('closed', () => {
+    detachedWins.delete(w);
+    if (opts.private) {
+      privateWins.delete(w);
+      if (!privateWins.size) clearPrivateSession();
+    }
+  });
   // A page's HTML fullscreen request fullscreens the whole window too, so the
   // shell's chrome has to hide for that as well as for F11. The window is the
   // source of truth: whichever path entered fullscreen, both events fire here.
@@ -313,7 +353,14 @@ function shellFor(contents) {
     if (hostWin && !hostWin.isDestroyed()) return hostWin;
   }
   const own = BrowserWindow.fromWebContents(contents);
-  if (own && !own.isDestroyed() && !popupWins.has(own)) return own;
+  if (own && !own.isDestroyed()) {
+    if (!popupWins.has(own)) return own;
+    // a popup belongs to the window that opened it, not the primary: a private
+    // popup's permission card and new tabs must stay in the private window
+    const opener = popupOwner.get(own);
+    const ownerWin = opener && !opener.isDestroyed() ? shellFor(opener) : null;
+    if (ownerWin && !ownerWin.isDestroyed()) return ownerWin;
+  }
   return win;
 }
 
@@ -331,7 +378,9 @@ function popupWindowOptions(details, opener) {
     frame: true,
     autoHideMenuBar: true,
     backgroundColor: '#171321',
-    webPreferences: { partition: 'persist:main' }   // same session: cookies shared
+    // same session as the opener: a private popup must not fall back to the
+    // persistent store
+    webPreferences: { session: opener && !opener.isDestroyed() ? opener.session : session.fromPartition('persist:main') }
   };
   const left = parseInt(f.left, 10);
   const top = parseInt(f.top, 10);
@@ -373,6 +422,7 @@ function injectIdentity(contents) {
 // a child window Electron created for an allowed window.open()
 function adoptPopup(child, opener) {
   popupWins.add(child);
+  popupOwner.set(child, opener);
   child.setMenuBarVisibility(false);
   // popups never had a tab's worth of wiring: same authenticator, hooks and
   // new-window routing as a guest, but no tab strip and no session entry
@@ -383,6 +433,7 @@ function adoptPopup(child, opener) {
   if (opener && !opener.isDestroyed()) opener.once('destroyed', closeWithOpener);
   child.once('closed', () => {
     popupWins.delete(child);
+    popupOwner.delete(child);
     if (opener && !opener.isDestroyed()) opener.removeListener('destroyed', closeWithOpener);
   });
   console.log('[popup]', child.getSize().join('x'));
@@ -394,7 +445,14 @@ function openDetachedWindow(url, from) {
     : (win && !win.isDestroyed() ? win.getBounds() : null);
   // offset, so it reads as a new window rather than a modal clone
   const bounds = b ? { x: b.x + 40, y: b.y + 40, width: b.width, height: b.height } : undefined;
-  const w = createWindow({ detached: true, url, bounds });
+  const ses = from && !from.isDestroyed() ? from.webContents.session : null;
+  const isPrivate = !!privateSession && ses === privateSession;
+  const w = createWindow({
+    detached: true, private: isPrivate,
+    session: isPrivate ? ses : undefined,
+    partition: isPrivate ? privatePartitionName : undefined,
+    url, bounds
+  });
   detachedWins.add(w);
   return w;
 }
@@ -456,6 +514,7 @@ ipcMain.on('win', (e, action, arg) => {
   }
   else if (action === 'close') w.close();
 });
+ipcMain.on('win:private', () => createWindow({ private: true }));
 
 let blockedCount = 0;
 let blocker = null;                // the engine; null until it is deserialized
@@ -504,7 +563,7 @@ function flushShieldHold() {
 
 // synchronous and engine-free: called before the window is created so no tab
 // can ever make a request that this session has no listener for
-function initShields(sess) {
+function initShields(sess, registerIpc = true) {
   try {
     if (fs.existsSync(OFF_FILE())) {
       shieldsOff = new Set(JSON.parse(fs.readFileSync(OFF_FILE(), 'utf8')));
@@ -523,6 +582,10 @@ function initShields(sess) {
   };
   sess.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, gate('request'));
   sess.webRequest.onHeadersReceived({ urls: ['<all_urls>'] }, gate('headers'));
+
+  // a second session (private) needs the filters, not a second copy of the
+  // global IPC handlers
+  if (!registerIpc) return;
 
   // per-site toggle API for the shield button. Registered here, not with the
   // engine: the shell asks for the state of the first tab immediately.
@@ -641,7 +704,7 @@ function settlePermission(prompt, allow, { persist = true, dismiss = false } = {
   // page that asked. Hand focus back: a clipboard read fails with "document
   // is not focused" even once it has been granted.
   try { if (prompt.guest && !prompt.guest.isDestroyed()) prompt.guest.focus(); } catch {}
-  if (persist) decidePermission(prompt.origin, prompt.kinds, allow);
+  if (persist && !prompt.private) decidePermission(prompt.origin, prompt.kinds, allow);
   for (const callback of prompt.callbacks) {
     try { callback(!!allow); } catch {}
   }
@@ -680,9 +743,13 @@ function withdrawRequest(prompt, callback) {
 function askPermission(contents, callback, kinds, origin) {
   if (!origin || !kinds.length) return callback(false);
   if (contents && contents.isDestroyed()) return callback(false);
-  const decision = decisionFor(sitePermissions(), origin, kinds);
-  if (decision === 'allow') return callback(true);
-  if (decision === 'block') return callback(false);
+  // a private window starts with no remembered answers and stores none
+  const isPrivate = !!privateSession && contents && contents.session === privateSession;
+  if (!isPrivate) {
+    const decision = decisionFor(sitePermissions(), origin, kinds);
+    if (decision === 'allow') return callback(true);
+    if (decision === 'block') return callback(false);
+  }
 
   // a popup has no shell of its own, but the primary window can still ask
   const shell = shellFor(contents);
@@ -696,6 +763,7 @@ function askPermission(contents, callback, kinds, origin) {
   const { prompt, joined } = permissionPrompts.open(host, origin, kinds, callback);
   if (!joined) {
     prompt.guest = contents;
+    prompt.private = isPrivate;
     prompt.leaves = new Map();
   }
   // every joined request keeps its own tab watch
@@ -735,6 +803,7 @@ function initPermissions(sess) {
         ? kindOfMediaType(details && details.mediaType)
         : permissionKinds(permission, details);
       const origin = permissionOrigin(contents, details, requestingOrigin);
+      if (privateSession && contents && contents.session === privateSession) return false;
       return decisionFor(sitePermissions(), origin, kinds) === 'allow';
     }
     return isPermissionAllowed(permission);
@@ -1124,6 +1193,8 @@ const authenticators = new Map();   // webContents.id -> { authenticatorId, wc }
 async function harvestPasskeys(state) {
   const wc = state.wc;
   if (!wc || wc.isDestroyed() || !wc.debugger.isAttached()) return [];
+  // a passkey made in a private window stays in that window's authenticator
+  if (privateSession && wc.session === privateSession) return [];
   let credentials = [];
   try {
     ({ credentials } = await wc.debugger.sendCommand(
@@ -2902,6 +2973,7 @@ function wireGuest(contents, opts = {}) {
           if (!input.shift && (k === 't' || k === 'w' || k === 'l' || k === 'r' || k === 'd' || k === 'f')) act = k;
           else if (input.shift && k === 'a') act = 'shift+a';
           else if (input.shift && k === 'b') act = 'shift+b';
+          else if (input.shift && k === 'n') act = 'shift+n';
         } else if (input.alt && !input.control && !input.shift && !input.meta) {
           if (input.key === 'ArrowLeft') act = 'back';
           else if (input.key === 'ArrowRight') act = 'forward';
@@ -3038,6 +3110,7 @@ app.whenReady().then(async () => {
       return new Response('Not found', { status: 404 });
     }
   };
+  dbappHandler = serveDbapp;
   protocol.handle('dbapp', serveDbapp);
   // webviews run in persist:main, which keeps its own protocol registry —
   // without this the internal pages (newtab, scripts) never load inside a tab
