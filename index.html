@@ -4,6 +4,63 @@
   <meta charset="UTF-8" />
   <title>darkblood</title>
   <link rel="stylesheet" href="style.css" />
+  <style>
+    /* tab search + host page menu: both live in the shell, above the webview */
+    #btn-tab-search {
+      width: 28px; height: 28px; border-radius: 7px; flex: none;
+      display: flex; align-items: center; justify-content: center;
+      color: var(--muted); -webkit-app-region: no-drag;
+    }
+    #btn-tab-search svg { width: 15px; height: 15px; }
+    #btn-tab-search:hover { background: var(--surface); color: var(--fg); }
+
+    #tab-search {
+      position: fixed; inset: 0; z-index: 80;
+      display: flex; justify-content: center; align-items: flex-start;
+      padding: 76px 18px 18px; background: rgba(10, 8, 16, .42);
+    }
+    #tab-search[hidden], #page-menu[hidden] { display: none; }
+    .ts-box {
+      width: min(500px, 100%); max-height: min(62vh, 520px);
+      display: flex; flex-direction: column; overflow: hidden;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; box-shadow: 0 24px 70px rgba(0, 0, 0, .55);
+      animation: ts-in .12s var(--ease);
+    }
+    @keyframes ts-in { from { opacity: 0; transform: translateY(-6px) scale(.99); } }
+    #ts-input {
+      width: 100%; border: 0; outline: 0; padding: 13px 16px;
+      background: var(--surface-2); color: var(--fg);
+      font: inherit; font-size: 15px;
+    }
+    #ts-input::placeholder { color: var(--muted); }
+    #ts-list { overflow: auto; padding: 5px; }
+    .ts-row {
+      display: flex; flex-direction: column; gap: 1px; width: 100%;
+      padding: 8px 10px; border-radius: 7px; text-align: left; color: var(--fg);
+    }
+    .ts-row.sel { background: var(--surface-2); }
+    .ts-row.active .ts-title { color: var(--purple); }
+    .ts-row.active .ts-title::after { content: "  ·  current"; color: var(--muted); font-size: 11px; }
+    .ts-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ts-url { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ts-empty { padding: 18px 12px; text-align: center; color: var(--muted); font-size: 13px; }
+
+    #page-menu {
+      position: fixed; z-index: 90; min-width: 224px; max-width: 320px;
+      max-height: calc(100vh - 16px); overflow: auto; padding: 5px;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 9px; box-shadow: 0 16px 44px rgba(0, 0, 0, .55); outline: none;
+    }
+    #page-menu button {
+      display: block; width: 100%; padding: 6px 10px; border-radius: 5px;
+      text-align: left; color: var(--fg); white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis;
+    }
+    #page-menu button:hover:not(:disabled) { background: var(--surface-2); }
+    #page-menu button:disabled { color: var(--muted); cursor: default; }
+    #page-menu .pm-sep { height: 1px; margin: 4px 6px; background: var(--border); }
+  </style>
 </head>
 <body>
   <!-- tab strip -->
@@ -11,6 +68,9 @@
     <div class="logo">◆</div>
     <div id="tabs"></div>
     <button id="btn-new-tab" title="New tab (Ctrl+T)">+</button>
+    <button id="btn-tab-search" title="Search tabs (Ctrl+Shift+A)" aria-label="Search tabs">
+      <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15.5 15.5L21 21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
     <div id="detach-hint">Release to open in a new window</div>
     <div class="spacer"></div>
     <div class="win-controls">
@@ -55,6 +115,17 @@
 
   <!-- page views -->
   <div id="omni"></div>
+
+  <!-- tab search (Ctrl+Shift+A) -->
+  <div id="tab-search" hidden role="dialog" aria-label="Search tabs">
+    <div class="ts-box">
+      <input id="ts-input" type="text" placeholder="Search tabs" autocomplete="off" spellcheck="false" />
+      <div id="ts-list"></div>
+    </div>
+  </div>
+
+  <!-- host page menu: Notes/AI plus the native menu under More actions -->
+  <div id="page-menu" hidden tabindex="-1" role="menu" aria-label="Page actions"></div>
 
   <!-- find in page -->
   <div id="findbar">

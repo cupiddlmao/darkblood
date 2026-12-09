@@ -158,7 +158,7 @@ function attachWebview(tab, url, opts = {}) {
       } catch {}
     }
     try {
-      window.darkblood?.ctxShow?.({
+      const info = {
         wcId: webview.getWebContentsId(),
         linkText,
         params: {
@@ -166,7 +166,12 @@ function attachWebview(tab, url, opts = {}) {
           selectionText: p.selectionText, isEditable: p.isEditable,
           pageURL: p.pageURL, mediaType: p.mediaType
         }
-      });
+      };
+      // Links, pictures, media and fields keep the native menu: it has the
+      // actions for that target. A plain page area gets the host menu, which
+      // adds Notes and AI and opens the native menu as "More actions".
+      if (!p.linkURL && !p.srcURL && !p.isEditable) showPageMenu(webview, info);
+      else window.darkblood?.ctxShow?.(info);
     } catch {}
   });
   // ad suppression: cosmetic kill-list, in-stream ad finisher, SponsorBlock
@@ -1212,6 +1217,7 @@ function runShortcut(act) {
   else if (act === 'l') $('url').focus();
   else if (act === 'r') tabs.find((x) => x.id === active)?.webview.reload();
   else if (act === 'd') toggleBookmark();
+  else if (act === 'shift+a') toggleTabSearch();
   else if (act === 'f') openFind();
   else if (act === '0') resetZoom();
   else if (act === 'shift+b') {
@@ -1224,6 +1230,13 @@ function runShortcut(act) {
 }
 
 window.addEventListener('keydown', (e) => {
+  // Escape closes the host overlays before it reaches the tab drag
+  if (e.key === 'Escape' && !$('page-menu').hidden) {
+    e.preventDefault(); closePageMenu(); return;
+  }
+  if (e.key === 'Escape' && !$('tab-search').hidden) {
+    e.preventDefault(); closeTabSearch(); return;
+  }
   // Escape abandons a live tab drag and puts the original order back
   if (e.key === 'Escape' && dragT) {
     e.preventDefault();
@@ -1235,12 +1248,204 @@ window.addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
   let act = '';
   if (mod && !e.shiftKey && k.length === 1 && 'twlrdf0'.includes(k)) act = k;
+  else if (mod && e.shiftKey && k === 'a') act = 'shift+a';
   else if (mod && e.shiftKey && k === 'b') act = 'shift+b';
   else if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.key === 'ArrowLeft') act = 'back';
   else if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.key === 'ArrowRight') act = 'forward';
   if (act) { e.preventDefault(); runShortcut(act); }
   else if (e.key === 'F11') { e.preventDefault(); window.darkblood.win('fullscreen'); }
 });
+
+/* ---------- tab search (Ctrl+Shift+A) ---------- */
+
+let tsItems = [], tsSel = 0;
+const tabTitle = (t) => t.title || (t.url && t.url !== NEW_TAB ? t.url : 'New tab');
+const tabPlace = (t) => {
+  try {
+    const u = new URL(t.url);
+    return u.host + (u.pathname && u.pathname !== '/' ? u.pathname : '');
+  } catch { return t.url || ''; }
+};
+
+function renderTabSearch() {
+  const q = $('ts-input').value.trim().toLowerCase();
+  tsItems = tabs.filter((t) =>
+    !q || (tabTitle(t) + ' ' + (t.url || '')).toLowerCase().includes(q));
+  if (tsSel >= tsItems.length) tsSel = Math.max(0, tsItems.length - 1);
+  const list = $('ts-list');
+  list.textContent = '';
+  if (!tsItems.length) {
+    const d = document.createElement('div');
+    d.className = 'ts-empty';
+    d.textContent = 'No open tabs match';
+    list.append(d);
+    return;
+  }
+  tsItems.forEach((t, i) => {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'ts-row' + (i === tsSel ? ' sel' : '') + (t.id === active ? ' active' : '');
+    const title = document.createElement('span');
+    title.className = 'ts-title';
+    title.textContent = tabTitle(t);
+    const url = document.createElement('span');
+    url.className = 'ts-url';
+    url.textContent = tabPlace(t);
+    row.append(title, url);
+    row.addEventListener('click', () => pickTabSearch(i));
+    row.addEventListener('pointermove', () => {
+      if (tsSel === i) return;
+      tsSel = i;
+      [...list.children].forEach((el, j) => el.classList.toggle('sel', j === i));
+    });
+    list.append(row);
+  });
+  list.querySelector('.sel')?.scrollIntoView({ block: 'nearest' });
+}
+
+function pickTabSearch(i) {
+  const t = tsItems[i];
+  if (!t) return;
+  $('tab-search').hidden = true;
+  activate(t.id);
+  tabs.find((x) => x.id === active)?.webview?.focus();
+}
+
+function openTabSearch() {
+  closePageMenu();
+  tsSel = 0;
+  $('ts-input').value = '';
+  $('tab-search').hidden = false;
+  renderTabSearch();
+  $('ts-input').focus();
+  $('ts-input').select();
+}
+
+function closeTabSearch(focus = true) {
+  if ($('tab-search').hidden) return;
+  $('tab-search').hidden = true;
+  if (focus) tabs.find((t) => t.id === active)?.webview?.focus();
+}
+
+function toggleTabSearch() {
+  if ($('tab-search').hidden) openTabSearch(); else closeTabSearch();
+}
+
+$('btn-tab-search').addEventListener('click', toggleTabSearch);
+$('ts-input').addEventListener('input', () => { tsSel = 0; renderTabSearch(); });
+$('ts-input').addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (!tsItems.length) return;
+    tsSel = (tsSel + (e.key === 'ArrowDown' ? 1 : -1) + tsItems.length) % tsItems.length;
+    renderTabSearch();
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    pickTabSearch(tsSel);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeTabSearch();
+  }
+});
+$('tab-search').addEventListener('pointerdown', (e) => {
+  if (e.target === $('tab-search')) closeTabSearch();
+});
+
+/* ---------- host page menu (Notes / AI) ---------- */
+
+function closePageMenu() { $('page-menu').hidden = true; }
+
+function pageMenuButton(menu, label, fn, disabled = false) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.textContent = label;
+  b.disabled = !!disabled;
+  if (!b.disabled) b.addEventListener('click', () => { closePageMenu(); fn(); });
+  menu.append(b);
+}
+
+function pageMenuSeparator(menu) {
+  const d = document.createElement('div');
+  d.className = 'pm-sep';
+  menu.append(d);
+}
+
+function showPageMenu(webview, info) {
+  const p = info.params || {};
+  const menu = $('page-menu');
+  menu.textContent = '';
+  const sel = String(p.selectionText || '').trim();
+  const shortSel = sel.length > 28 ? sel.slice(0, 28) + '…' : sel;
+  let pageUrl = p.pageURL || '';
+  try { pageUrl = pageUrl || webview.getURL(); } catch {}
+  if (sel) {
+    pageMenuButton(menu, 'Copy', () => copyText(sel));
+    pageMenuButton(menu, 'Search Google for \u201c' + shortSel + '\u201d', () =>
+      createTab('https://www.google.com/search?q=' + encodeURIComponent(sel)));
+  } else {
+    pageMenuButton(menu, 'Copy page address', () => copyText(pageUrl));
+  }
+  pageMenuSeparator(menu);
+  pageMenuButton(menu, sel ? 'Send selection to Notes' : 'Send page to Notes', () => sendPageToNotes(sel));
+  pageMenuButton(menu, sel ? 'Ask AI about selection' : 'Ask AI about page', () => askPageFromMenu(sel));
+  pageMenuSeparator(menu);
+  let back = false, fwd = false;
+  try { back = webview.canGoBack(); fwd = webview.canGoForward(); } catch {}
+  pageMenuButton(menu, 'Back', () => { try { webview.goBack(); } catch {} }, !back);
+  pageMenuButton(menu, 'Forward', () => { try { webview.goForward(); } catch {} }, !fwd);
+  pageMenuButton(menu, 'Reload', () => { try { webview.reload(); } catch {} });
+  if (sel) pageMenuButton(menu, 'Copy page address', () => copyText(pageUrl));
+  pageMenuSeparator(menu);
+  pageMenuButton(menu, 'More actions…', () => window.darkblood?.ctxShow?.(info));
+  menu.hidden = false;
+  const pad = 8;
+  const w = menu.offsetWidth, h = menu.offsetHeight;
+  let x = Number(p.x) || 0, y = Number(p.y) || 0;
+  if (x + w > innerWidth - pad) x = innerWidth - w - pad;
+  if (y + h > innerHeight - pad) y = innerHeight - h - pad;
+  menu.style.left = Math.max(pad, x) + 'px';
+  menu.style.top = Math.max(pad, y) + 'px';
+  menu.focus({ preventScroll: true });
+}
+
+$('page-menu').addEventListener('blur', () => setTimeout(() => {
+  const m = $('page-menu');
+  if (!m.hidden && !m.contains(document.activeElement)) closePageMenu();
+}, 0));
+window.addEventListener('blur', closePageMenu);
+
+async function sendPageToNotes(selection) {
+  const page = await readPage();
+  if (!page) { hostToast('Open a web page first'); return; }
+  const picked = String(selection || page.selection || '').trim();
+  const text = picked || String(page.text || '').slice(0, 20000);
+  const title = String(page.title || 'Page').slice(0, 200);
+  const body = String(page.url || '') + '\n\n' + (picked ? 'Selected text:\n\n' : '') + text;
+  const fresh = !sideViews.has('notes');
+  const wv = showSide('notes');
+  const script = `(async () => {
+    for (let i = 0; i < 120 && !cur; i++) await new Promise((r) => setTimeout(r, 50));
+    newNote();
+    cur.title = ${JSON.stringify(title)};
+    cur.body = ${JSON.stringify(body)};
+    titleEl.value = cur.title;
+    rebuildEditor();
+    save();
+  })()`;
+  const send = () => wv.executeJavaScript(script, false)
+    .then(() => hostToast(picked ? 'Selection added to Notes' : 'Page added to Notes'))
+    .catch(() => hostToast('Could not add the page to Notes'));
+  if (fresh) wv.addEventListener('dom-ready', send, { once: true });
+  else send();
+}
+
+async function askPageFromMenu(selection) {
+  const page = await readPage();
+  if (!page) { hostToast('Open a web page first'); return; }
+  if (selection) page.selection = selection;
+  $('ai-q').value = page.selection ? 'Explain this selection.' : 'Summarize this page.';
+  askAboutPage(page).catch(() => hostToast('Could not open the AI panel'));
+}
 
 if (window.darkblood?.onNewTab) window.darkblood.onNewTab((url) => createTab(url));
 else console.error('preload API missing — window.darkblood is undefined');
@@ -1625,10 +1830,10 @@ async function copyText(prompt) {
   } catch { return false; }
 }
 
-async function askAboutPage() {
+async function askAboutPage(pageArg) {
   const question = $('ai-q').value.trim();
   if (!question) return;
-  const page = await readPage();
+  const page = pageArg || await readPage();
   if (!page) { hostToast('Open a web page first'); return; }
   const site = AI_SITES[aiSite()];
   const prompt = askPrompt(page, question, site.url ? 7000 : Infinity);

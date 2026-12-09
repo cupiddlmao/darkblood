@@ -2676,6 +2676,7 @@ function wireGuest(contents, opts = {}) {
         let act = '';
         if (input.control && !input.alt && !input.meta) {
           if (!input.shift && (k === 't' || k === 'w' || k === 'l' || k === 'r' || k === 'd' || k === 'f')) act = k;
+          else if (input.shift && k === 'a') act = 'shift+a';
           else if (input.shift && k === 'b') act = 'shift+b';
         } else if (input.alt && !input.control && !input.shift && !input.meta) {
           if (input.key === 'ArrowLeft') act = 'back';
