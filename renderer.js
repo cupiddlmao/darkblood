@@ -2774,6 +2774,16 @@ async function renderBookmarkBar() {
   bar.classList.toggle('hidden', !list.length || localStorage.getItem('bmbar-hidden') === '1');
 }
 
+// the bar hides its scrollbar, so a normal wheel over it moves the row; only
+// when it actually overflows, so a wheel over a short bar still scrolls the page
+$('bmbar').addEventListener('wheel', (e) => {
+  if (e.deltaY === 0 || e.deltaX !== 0) return;
+  const bar = e.currentTarget;
+  if (bar.scrollWidth <= bar.clientWidth) return;
+  e.preventDefault();
+  bar.scrollLeft += e.deltaY;
+}, { passive: false });
+
 // ---------- find in page ----------
 
 let findTab = null;

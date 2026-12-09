@@ -271,7 +271,9 @@ body.tab-detach #tabs { opacity: .7; }
   min-height: 28px;
   overflow-x: auto;
   flex-shrink: 0;
+  scrollbar-width: none;
 }
+#bmbar::-webkit-scrollbar { display: none; }
 #bmbar.hidden { display: none; }
 #bmbar .bm {
   display: inline-flex;
