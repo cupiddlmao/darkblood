@@ -49,6 +49,9 @@ function createTab(url = NEW_TAB, opts = {}) {
 
 // build + wire a webview for a tab (also used to wake a sleeping tab)
 function attachWebview(tab, url, opts = {}) {
+  // a .user.js opened in a new tab (target=_blank or a restored tab) must ask
+  // first too; show the prompt and leave this tab on the new-tab page
+  if (isUserScriptUrl(url)) { offerUserscript(url); url = NEW_TAB; }
   // a fresh guest has no window.__sbSegs; a wake keeps the segments it already
   // fetched, because the tab's url did not change while it was asleep
   if (!opts.keepSegs) {
@@ -131,12 +134,19 @@ function attachWebview(tab, url, opts = {}) {
   // Leaving a bookmarked page: navigation resets scroll before we can read it,
   // so use the position the refresh loop sampled moments ago.
   webview.addEventListener('will-navigate', (e) => {
+    if (isUserScriptUrl(e.url)) { e.preventDefault(); offerUserscript(e.url); return; }
     let cur = '';
     try { cur = webview.getURL(); } catch {}
     if (!bookmarkedUrls.has(cur)) return;
     const t = tabs.find((x) => x.webview === webview);
     if (t && Number.isFinite(t.lastScrollY))
       window.darkblood?.bookmarkScroll?.(cur, t.lastScrollY)?.catch?.(() => {});
+  });
+  // a redirect can also land on a .user.js; intercept it before it renders
+  webview.addEventListener('will-redirect', (e) => {
+    if (!isUserScriptUrl(e.url)) return;
+    e.preventDefault();
+    offerUserscript(e.url);
   });
   webview.addEventListener('context-menu', async (e) => {
     const p = e.params || {};
@@ -1146,6 +1156,12 @@ window.darkblood?.onNavState?.((s) => {
 
 const isUrl = (s) =>
   /^https?:\/\//.test(s) || /^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(s) || s.startsWith('localhost');
+const isUserScriptUrl = (u) => {
+  try {
+    const x = new URL(u);
+    return /^https?:$/.test(x.protocol) && /\.user\.js$/i.test(x.pathname);
+  } catch { return false; }
+};
 
 async function navigate(input) {
   const t = tabs.find((x) => x.id === active);
@@ -1153,6 +1169,7 @@ async function navigate(input) {
   const q = input.trim();
   if (!q) return;
   const url = isUrl(q) ? (/^https?:\/\//.test(q) ? q : 'https://' + q) : searchUrlFor(q);
+  if (isUserScriptUrl(url)) { await offerUserscript(url); return; }
   if (t.webview) await saveScroll(t.webview);   // remember reading position first
   t.webview.loadURL(url);
   t.webview.focus();
@@ -1231,6 +1248,9 @@ function runShortcut(act) {
 
 window.addEventListener('keydown', (e) => {
   // Escape closes the host overlays before it reaches the tab drag
+  if (e.key === 'Escape' && !$('us-install').hidden) {
+    e.preventDefault(); closeUserscript(); return;
+  }
   if (e.key === 'Escape' && !$('page-menu').hidden) {
     e.preventDefault(); closePageMenu(); return;
   }
@@ -1349,6 +1369,69 @@ $('ts-input').addEventListener('keydown', (e) => {
 });
 $('tab-search').addEventListener('pointerdown', (e) => {
   if (e.target === $('tab-search')) closeTabSearch();
+});
+
+/* ---------- one-click userscript install ---------- */
+
+let usPending = null, usLooking = false;
+function closeUserscript() {
+  if (!usPending) return;
+  usPending = null;
+  $('us-install').hidden = true;
+}
+
+async function offerUserscript(url) {
+  if (usPending || usLooking) return;
+  usLooking = true;
+  hostToast('Reading userscript…');
+  let r;
+  try { r = await window.darkblood.usFetch(url); }
+  catch { usLooking = false; hostToast('Could not read the userscript'); return; }
+  usLooking = false;
+  if (!r || r.error) { hostToast(r?.error || 'Could not read the userscript'); return; }
+  usPending = r;
+  $('us-name').textContent = r.name;
+  $('us-desc').textContent = r.description || '';
+  $('us-desc').hidden = !r.description;
+  $('us-source').textContent = r.url;
+  const box = $('us-matches');
+  box.textContent = '';
+  for (const m of r.matches) {
+    const li = document.createElement('li');
+    li.textContent = m;
+    box.append(li);
+  }
+  $('us-ok').disabled = false;
+  $('us-install').hidden = false;
+  $('us-ok').focus();
+}
+
+$('us-cancel').addEventListener('click', closeUserscript);
+$('us-install').addEventListener('pointerdown', (e) => {
+  if (e.target === $('us-install')) closeUserscript();
+});
+$('us-ok').addEventListener('click', async () => {
+  const p = usPending;
+  if (!p) return;
+  $('us-ok').disabled = true;
+  try {
+    const list = await window.darkblood.usGet();
+    const have = Array.isArray(list) ? list : [];
+    if (have.some((s) => s && s.id === p.id)) {
+      closeUserscript();
+      hostToast('That script is already installed');
+      return;
+    }
+    const ok = await window.darkblood.usSave([...have, {
+      id: p.id, name: p.name, code: p.code, matches: p.matches, enabled: true
+    }]);
+    if (!ok) throw new Error('the script could not be saved');
+    closeUserscript();
+    hostToast('Installed ' + p.name + '. Reload matching pages to run it.');
+  } catch (e) {
+    $('us-ok').disabled = false;
+    hostToast('Install failed: ' + (e?.message || 'unknown error'));
+  }
 });
 
 /* ---------- host page menu (Notes / AI) ---------- */

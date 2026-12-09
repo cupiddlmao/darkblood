@@ -41,6 +41,7 @@ contextBridge.exposeInMainWorld('darkblood', {
   passkeyImport: (file) => ipcRenderer.invoke('passkey:import', file),
   usGet: () => ipcRenderer.invoke('us:get'),
   usSave: (scripts) => ipcRenderer.invoke('us:save', scripts),
+  usFetch: (url) => ipcRenderer.invoke('us:fetch', url),
   usForUrl: (url) => ipcRenderer.invoke('us:for-url', url),
   usGmSet: (key, val, scriptId) => ipcRenderer.send('us:gm-set', key, val, scriptId),
   usGmXhr: (req) => ipcRenderer.invoke('us:gmxhr', req),

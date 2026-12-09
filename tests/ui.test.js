@@ -115,6 +115,16 @@ async function main() {
     } else if (req.url === '/file.bin') {
       res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': blob.length });
       res.end(blob);
+    } else if (req.url === '/sample.user.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
+      res.end(
+        '// ==UserScript==\n' +
+        '// @name        UI Test Script\n' +
+        '// @description Installed by the UI test\n' +
+        '// @match       *://127.0.0.1/*\n' +
+        '// ==/UserScript==\n' +
+        "document.title = 'userscript ran';\n"
+      );
     } else {
       res.writeHead(404); res.end('not found');
     }
@@ -223,6 +233,32 @@ async function main() {
           /No downloads yet/.test(await dl.eval("document.querySelector('.empty') ? document.querySelector('.empty').textContent : ''")));
         check('removing the download shows the empty state', !!dlEmpty);
       }
+    }
+
+    // ---------- one-click userscript install ----------
+    await shell.eval(`navigate('http://127.0.0.1:${srvPort}/sample.user.js').then(() => 'ok')`);
+    const usPrompt = await waitFor(async () =>
+      await shell.eval("!document.getElementById('us-install').hidden"), 10000);
+    check('userscript prompt opens', !!usPrompt);
+    if (usPrompt) {
+      const usName = await shell.eval("document.getElementById('us-name').textContent");
+      check('prompt shows the userscript name', usName === 'UI Test Script', String(usName));
+      await shell.eval("document.getElementById('us-ok').click(); 'ok'");
+      const usClosed = await waitFor(async () =>
+        await shell.eval("document.getElementById('us-install').hidden"));
+      check('install closes the prompt', !!usClosed);
+      const usSaved = await waitFor(() => {
+        try {
+          const list = JSON.parse(fs.readFileSync(path.join(profile, 'userscripts.json'), 'utf8'));
+          return Array.isArray(list) && list.some((s) =>
+            s && s.name === 'UI Test Script' && s.enabled === true && Array.isArray(s.matches));
+        } catch { return false; }
+      }, 8000);
+      check('userscripts.json has the installed script', !!usSaved);
+    } else {
+      check('prompt shows the userscript name', false, 'no prompt');
+      check('install closes the prompt', false, 'no prompt');
+      check('userscripts.json has the installed script', false, 'no prompt');
     }
 
     // ---------- clear browsing data ----------

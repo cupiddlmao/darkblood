@@ -1801,7 +1801,17 @@ function matchRegExp(pattern) {
 
 const usScripts = () => readJson('userscripts.json', []);
 const urlMatches = (pattern, url) => {
-  const re = matchRegExp(pattern);
+  const p = String(pattern || '').trim();
+  // @include may be a regex literal as well as a glob
+  if (p.startsWith('/') && p.lastIndexOf('/') > 0) {
+    const end = p.lastIndexOf('/');
+    const flags = p.slice(end + 1);
+    // only a regex when the suffix is a valid flag set; /path/glob stays a glob
+    if (/^[dgimsuvy]*$/.test(flags)) {
+      try { return new RegExp(p.slice(1, end), flags).test(url); } catch {}
+    }
+  }
+  const re = matchRegExp(p);
   return !!re && re.test(url);
 };
 
@@ -1811,6 +1821,62 @@ ipcMain.handle('us:save', (_e, scripts) => {
   try { writeFileAtomicKeepBackup(DATA('userscripts.json'), JSON.stringify(scripts, null, 2)); }
   catch { return false; }
   return true;
+});
+
+// ---------- one-click .user.js install ----------
+// A .user.js link is a program for the browser, not a page. Fetch it in main
+// (the page has no network access to the target), parse the metadata, and let
+// the host show a confirmation. Nothing runs until the user clicks Install.
+const US_MAX_FETCH = 1024 * 1024;
+const US_MAX_CODE = 500000;
+const US_FETCH_TIMEOUT = 10000;
+function parseUserscript(code) {
+  const block = /\/\/\s*==UserScript==([\s\S]*?)\/\/\s*==\/UserScript==/.exec(code);
+  if (!block) return { error: 'the file has no UserScript metadata' };
+  let name = '', description = '';
+  const matches = [];
+  for (const line of block[1].split(/\r?\n/)) {
+    const m = /^\s*\/\/\s*@([A-Za-z:-]+)\s+(.+?)\s*$/.exec(line);
+    if (!m) continue;
+    const key = m[1].toLowerCase();
+    const val = m[2].trim();
+    if (key === 'name') name = val.slice(0, 200);
+    else if (key === 'description') description = val.slice(0, 500);
+    else if ((key === 'match' || key === 'include') && val.length <= 500 && matches.length < 200) {
+      if (!matches.includes(val)) matches.push(val);
+    }
+  }
+  if (!name) return { error: 'the script has no @name' };
+  if (!matches.length) return { error: 'the script has no @match or @include' };
+  return { name, description, matches };
+}
+ipcMain.handle('us:fetch', async (_e, rawUrl) => {
+  let u;
+  try { u = new URL(String(rawUrl || '')); } catch { return { error: 'invalid URL' }; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return { error: 'only http(s) URLs are allowed' };
+  if (!/\.user\.js$/i.test(u.pathname)) return { error: 'not a .user.js URL' };
+  try {
+    const r = await session.fromPartition('persist:main').fetch(u.href, {
+      redirect: 'follow', signal: AbortSignal.timeout(US_FETCH_TIMEOUT)
+    });
+    if (!r.ok) { try { await r.body?.cancel(); } catch {} return { error: 'HTTP ' + r.status }; }
+    const declared = Number(r.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > US_MAX_FETCH) {
+      try { await r.body?.cancel(); } catch {}
+      return { error: 'script is larger than 1 MB' };
+    }
+    let code;
+    try { code = (await readCapped(r.body, US_MAX_FETCH)).toString('utf8'); }
+    catch { return { error: 'script is larger than 1 MB' }; }
+    if (code.length > US_MAX_CODE) return { error: 'script is larger than 500 KB' };
+    const meta = parseUserscript(code);
+    if (meta.error) return { error: meta.error };
+    const id = 'us_' + require('crypto').createHash('sha256').update(code).digest('hex').slice(0, 16);
+    if (usScripts().some((s) => s && s.id === id)) return { error: 'this script is already installed' };
+    return { url: u.href, id, code, ...meta };
+  } catch (e) {
+    return { error: 'could not fetch the script (' + (e?.message || 'network error') + ')' };
+  }
 });
 
 // ---------- profile backup ----------

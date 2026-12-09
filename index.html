@@ -46,6 +46,37 @@
     .ts-url { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .ts-empty { padding: 18px 12px; text-align: center; color: var(--muted); font-size: 13px; }
 
+    #us-install {
+      position: fixed; inset: 0; z-index: 95;
+      display: flex; justify-content: center; align-items: flex-start;
+      padding: 88px 18px 18px; background: rgba(10, 8, 16, .5);
+    }
+    #us-install[hidden] { display: none; }
+    .us-box {
+      width: min(460px, 100%); padding: 18px 20px 16px;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; box-shadow: 0 24px 70px rgba(0, 0, 0, .55);
+    }
+    .us-box h2 { margin: 0 0 10px; font-size: 15px; font-weight: 500; color: var(--muted); }
+    .us-name { margin: 0 0 4px; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+    .us-desc { margin: 0 0 10px; color: var(--muted); font-size: 13px; }
+    #us-matches {
+      max-height: 150px; overflow: auto; margin: 0 0 10px;
+      padding: 8px 10px 8px 26px; background: var(--surface-2); border-radius: 7px;
+      font: 12px/1.5 ui-monospace, monospace;
+    }
+    #us-matches:empty { display: none; }
+    .us-source { margin: 0 0 14px; color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .us-actions { display: flex; justify-content: flex-end; gap: 8px; }
+    .us-actions button {
+      padding: 7px 13px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--surface-2); color: var(--fg); font: inherit; cursor: pointer;
+    }
+    .us-actions button:hover:not(:disabled) { border-color: var(--red); color: var(--red); }
+    #us-ok { background: var(--red); border-color: var(--red); color: #171321; font-weight: 600; }
+    #us-ok:hover:not(:disabled) { color: #171321; filter: brightness(1.08); }
+    .us-actions button:disabled { opacity: .5; cursor: default; }
+
     #page-menu {
       position: fixed; z-index: 90; min-width: 224px; max-width: 320px;
       max-height: calc(100vh - 16px); overflow: auto; padding: 5px;
@@ -121,6 +152,21 @@
     <div class="ts-box">
       <input id="ts-input" type="text" placeholder="Search tabs" autocomplete="off" spellcheck="false" />
       <div id="ts-list"></div>
+    </div>
+  </div>
+
+  <!-- one-click userscript install -->
+  <div id="us-install" hidden role="dialog" aria-modal="true" aria-labelledby="us-name">
+    <div class="us-box">
+      <h2>Install userscript?</h2>
+      <p id="us-name" class="us-name"></p>
+      <p id="us-desc" class="us-desc"></p>
+      <ul id="us-matches"></ul>
+      <p id="us-source" class="us-source"></p>
+      <div class="us-actions">
+        <button id="us-cancel" type="button">Cancel</button>
+        <button id="us-ok" type="button">Install</button>
+      </div>
     </div>
   </div>
 
