@@ -64,10 +64,17 @@
   </div>
   <div id="middle">
     <nav id="side-rail">
-      <button id="btn-notes" title="Notes">✎</button>
+      <button id="btn-side-ai" data-tool="ai" title="AI chat">✦</button>
+      <button id="btn-notes" data-tool="notes" title="Notes">✎</button>
+      <button id="btn-side-history" data-tool="history" title="History">◷</button>
+      <button id="btn-side-downloads" data-tool="downloads" title="Downloads">⤓</button>
     </nav>
     <aside id="side-panel" hidden>
-      <div id="side-head"><span>Notes</span><button id="side-close" title="Close">✕</button></div>
+      <div id="side-head"><span id="side-title">Notes</span><button id="side-close" title="Close">✕</button></div>
+      <form id="ai-ask" hidden title="Adds the page text and your question to the AI site">
+        <input id="ai-q" type="text" placeholder="Ask about this page" autocomplete="off" spellcheck="false" />
+        <button type="submit" title="Adds the page text and your question to the AI site">Ask</button>
+      </form>
       <div id="side-body"></div>
       <div id="side-grip"></div>
     </aside>

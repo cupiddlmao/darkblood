@@ -1148,8 +1148,11 @@ $('btn-new-tab').addEventListener('click', () => createTab());
 $('btn-scripts').addEventListener('click', () => createTab(SCRIPTS_URL));
 $('btn-settings').addEventListener('click', () => createTab(SETTINGS_URL));
 $('btn-history')?.addEventListener('click', () => createTab(HISTORY_URL));
-$('btn-notes').addEventListener('click', toggleNotesPanel);
-$('side-close').addEventListener('click', toggleNotesPanel);
+$('btn-side-ai').addEventListener('click', () => toggleSide('ai'));
+$('btn-notes').addEventListener('click', () => toggleSide('notes'));
+$('btn-side-history').addEventListener('click', () => toggleSide('history'));
+$('btn-side-downloads').addEventListener('click', () => toggleSide('downloads'));
+$('side-close').addEventListener('click', closeSide);
 
 // drag the panel's right edge to resize it; pointer capture keeps the drag
 // alive even when the cursor crosses the page's webview
@@ -1167,7 +1170,7 @@ $('side-grip').addEventListener('pointerdown', e => {
     grip.removeEventListener('pointerup', end);
     grip.removeEventListener('pointercancel', end);
     document.body.classList.remove('side-resizing');
-    localStorage.setItem('notes-width', $('side-panel').offsetWidth);
+    localStorage.setItem('side-width', $('side-panel').offsetWidth);
   };
   grip.addEventListener('pointermove', move);
   grip.addEventListener('pointerup', end);
@@ -1385,24 +1388,262 @@ async function injectAdHook(webview) {
 const SETTINGS_URL = new URL('settings.html', window.location.href).href;
 const HISTORY_URL = new URL('history.html', window.location.href).href;
 const NOTES_URL = new URL('notes.html', window.location.href).href;
+const DOWNLOADS_URL = new URL('downloads.html', window.location.href).href;
 
-// the Notes sidebar panel: created on first open, then kept alive so the page
-// and its unsaved state survive closing the panel
-let notesWebview = null;
-function toggleNotesPanel() {
-  const panel = $('side-panel');
-  const open = panel.hidden;
-  panel.hidden = !open;
-  $('btn-notes').classList.toggle('on', open);
-  if (open && !notesWebview) {
-    notesWebview = document.createElement('webview');
-    notesWebview.partition = 'persist:main';   // same store as the tabs
-    notesWebview.src = NOTES_URL;
-    $('side-body').appendChild(notesWebview);
-    startNotesPump(notesWebview);
+// the left rail: each button shows one internal page in the panel. A page is
+// created on first use and then kept, so switching away and back keeps its
+// scroll position (and, for Notes, the text that was not saved yet).
+const SIDE_TOOLS = {
+  notes:     { title: 'Notes',     url: NOTES_URL },
+  history:   { title: 'History',   url: HISTORY_URL },
+  downloads: { title: 'Downloads', url: DOWNLOADS_URL },
+  // the AI tool loads a public chat site, not a dbapp page (see aiHome)
+  ai:        { title: 'AI chat',   url: '' }
+};
+const sideViews = new Map();
+let sideOpen = '';
+
+function sideWebview(name, url) {
+  const kept = sideViews.get(name);
+  if (kept) {
+    if (url) sideGo(kept, url);
+    return kept;
   }
-  localStorage.setItem('notes-open', open ? '1' : '0');
+  const wv = document.createElement('webview');
+  wv.partition = 'persist:main';   // same store as the tabs
+  wv.classList.add('hidden');
+  if (name === 'ai') {
+    // sign-in popups (Google, X) must be allowed here as they are in a tab
+    wv.setAttribute('allowpopups', '');
+    wv.src = url || aiHome();
+  } else {
+    wv.src = url || SIDE_TOOLS[name].url;
+  }
+  $('side-body').appendChild(wv);
+  sideViews.set(name, wv);
+  // these pages have no preload, so their privileged calls go through the same
+  // relay the tab versions use (see attachPageRelay)
+  if (name === 'notes') startNotesPump(wv);
+  else if (name !== 'ai') wv.addEventListener('dom-ready', () => attachPageRelay(wv, name, SIDE_TOOLS[name].url));
+  return wv;
 }
+
+// navigate a webview whose guest may not be attached yet (loadURL throws then)
+function sideGo(wv, url) {
+  try { wv.loadURL(url); } catch { wv.src = url; }
+}
+
+function showSide(name, url) {
+  if (!SIDE_TOOLS[name]) return null;
+  // unhide first: a webview that is created inside a display:none panel does
+  // not attach its guest until the panel is shown
+  $('side-panel').hidden = false;
+  for (const [tool, wv] of sideViews) wv.classList.toggle('hidden', tool !== name);
+  const wv = sideWebview(name, url);
+  wv.classList.remove('hidden');
+  sideOpen = name;
+  $('side-title').textContent = SIDE_TOOLS[name].title;
+  $('ai-ask').hidden = name !== 'ai';
+  for (const btn of document.querySelectorAll('#side-rail button')) {
+    btn.classList.toggle('on', btn.dataset.tool === name);
+  }
+  localStorage.setItem('side-tool', name);
+  return wv;
+}
+
+function closeSide() {
+  $('side-panel').hidden = true;
+  $('ai-ask').hidden = true;
+  sideOpen = '';
+  for (const btn of document.querySelectorAll('#side-rail button')) btn.classList.remove('on');
+  localStorage.setItem('side-tool', '');
+}
+
+function toggleSide(name) {
+  if (sideOpen === name) closeSide();
+  else showSide(name);
+}
+
+/* ---------- AI chat panel ---------- */
+
+// A chat site in the side panel, plus Ask about this page: the page's text (or
+// just the selection) goes into the prompt and is handed to the site. Claude,
+// Perplexity and Grok take a prompt in their address. ChatGPT drops ?q= on a
+// signed-out visit (the box stays empty), and DeepSeek has no such hook, so
+// both get the prompt typed into their message box instead.
+const AI_SITES = {
+  chatgpt:    { name: 'ChatGPT',    home: 'https://chatgpt.com/',       url: null },
+  claude:     { name: 'Claude',     home: 'https://claude.ai/new',      url: (q) => 'https://claude.ai/new?q=' + q },
+  perplexity: { name: 'Perplexity', home: 'https://www.perplexity.ai/', url: (q) => 'https://www.perplexity.ai/search?q=' + q },
+  grok:       { name: 'Grok',       home: 'https://grok.com/',          url: (q) => 'https://grok.com/?q=' + q },
+  deepseek:   { name: 'DeepSeek',   home: 'https://chat.deepseek.com/', url: null }
+};
+const aiSite = () => (AI_SITES[prefs.aiSite] ? prefs.aiSite : 'chatgpt');
+const aiHome = () => AI_SITES[aiSite()].home;
+
+// a site picked in Settings applies to a panel that is already open
+function syncAiPanel() {
+  if (sideOpen !== 'ai') return;
+  const wv = sideViews.get('ai');
+  if (!wv) return;
+  let host = '';
+  try { host = new URL(wv.getURL()).host; } catch {}
+  if (host !== new URL(aiHome()).host) sideGo(wv, aiHome());
+}
+
+// what the site will see: the selection when there is one, else the page text
+const readPage = () => {
+  const t = tabs.find((x) => x.id === active);
+  if (!t || !t.webview) return Promise.resolve(null);
+  let url = '';
+  try { url = t.webview.getURL() || ''; } catch { return Promise.resolve(null); }
+  if (!/^https?:/i.test(url)) return Promise.resolve(null);
+  return t.webview.executeJavaScript(`(() => {
+    const body = document.body ? document.body.innerText : '';
+    return {
+      url: location.href,
+      title: document.title || '',
+      selection: window.getSelection ? String(window.getSelection()).trim() : '',
+      text: (body || '').replace(/\\n{3,}/g, '\\n\\n').trim()
+    };
+  })()`, false).then((page) =>
+    // a load that failed or was blocked leaves an error page; there is no text
+    // to send from it, and the caller must say "open a web page first"
+    page && /^https?:/i.test(page.url || '') ? page : null
+  ).catch(() => null);
+};
+
+const ASK_TEXT_CAP = 4200;
+
+// urlBudget keeps the encoded address inside what a site accepts for a GET;
+// Infinity means the prompt is not going into an address (ChatGPT, DeepSeek)
+function askPrompt(page, question, urlBudget) {
+  const head = 'The user is reading this page in their browser.\n\n' +
+    'Title: ' + (page.title || '(no title)') + '\nURL: ' + page.url + '\n\n' +
+    (page.selection ? 'The user selected this text on the page' : 'The page text follows') + ':\n';
+  const tail = '\n\nQuestion: ' + question;
+  let body = (page.selection || page.text || '').trim();
+  let cap = Math.min(body.length, ASK_TEXT_CAP);
+  if (Number.isFinite(urlBudget)) {
+    const room = Math.max(300, urlBudget - encodeURIComponent(head + tail).length - 2);
+    while (cap > 0 && encodeURIComponent(body.slice(0, cap)).length > room) cap = Math.floor(cap * 0.8);
+  }
+  if (cap < body.length) body = body.slice(0, cap).trimEnd() + '\n\n[page text shortened]';
+  return head + body + tail;
+}
+
+// ChatGPT and DeepSeek get the prompt in their message box. A textarea gets the
+// native value setter so the site's framework sees a real edit. Returns
+// 'filled', 'wall' (a sign-in page with no box) or 'none'.
+function fillComposer(wv, text) {
+  const script = `(() => {
+    const text = ${JSON.stringify(text)};
+    const areas = [...document.querySelectorAll('textarea')]
+      .filter((el) => !el.disabled && !el.readOnly && el.getClientRects().length)
+      .sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight));
+    const area = areas[0];
+    if (area) {
+      const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      set.call(area, text);
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+      area.focus();
+      return true;
+    }
+    // same rule as the textarea: the box must be on screen, and the largest one
+    // wins (a page can keep hidden editors around for its own use)
+    const ed = [...document.querySelectorAll('[contenteditable="true"]')]
+      .filter((el) => el.getClientRects().length)
+      .sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight))[0];
+    if (!ed) {
+      // no box and a sign-in form (or a sign-in path): stop now, do not retry
+      // for ten seconds on a page that can never take the prompt
+      if (document.querySelector('input[type="password"]') ||
+          /^\\/(sign[_-]?in|log[_-]?in|auth)\\b/i.test(location.pathname)) return 'wall';
+      return false;
+    }
+    ed.focus();
+    if (!document.execCommand('insertText', false, text)) {
+      // frameworks that ignore execCommand still see a real edit this way
+      ed.textContent = text;
+      ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+    }
+    return true;
+  })()`;
+  return (async () => {
+    // the box renders a moment after the page
+    for (let i = 0; i < 20; i++) {
+      let r = false;
+      try { r = await wv.executeJavaScript(script, false); } catch {}
+      if (r === true) return 'filled';
+      if (r === 'wall') return 'wall';
+      await new Promise((res) => setTimeout(res, 500));
+    }
+    return 'none';
+  })();
+}
+
+async function copyText(prompt) {
+  // this runs after a page load or a ten-second fill wait, when the click's
+  // permission to write the clipboard is gone; the main process needs none
+  try {
+    if (window.darkblood?.clipWrite) { await window.darkblood.clipWrite(prompt); return true; }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = prompt;
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch { return false; }
+}
+
+async function askAboutPage() {
+  const question = $('ai-q').value.trim();
+  if (!question) return;
+  const page = await readPage();
+  if (!page) { hostToast('Open a web page first'); return; }
+  const site = AI_SITES[aiSite()];
+  const prompt = askPrompt(page, question, site.url ? 7000 : Infinity);
+  $('ai-q').value = '';
+  if (site.url) {
+    showSide('ai', site.url(encodeURIComponent(prompt)));
+    return;
+  }
+  // no address hook: load the site, then fill its box
+  const wv = showSide('ai');
+  let host = '';
+  try { host = new URL(wv.getURL()).host; } catch {}
+  // a just-created panel has no address yet and is already loading its home
+  // page; fillComposer retries, so waiting here would only stall Ask
+  if (host && host !== new URL(site.home).host) {
+    await new Promise((resolve) => {
+      let done = false, timer = 0;
+      const fin = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        wv.removeEventListener('dom-ready', fin);
+        resolve();
+      };
+      wv.addEventListener('dom-ready', fin);
+      sideGo(wv, site.home);
+      timer = setTimeout(fin, 12000);
+    });
+  }
+  const res = await fillComposer(wv, prompt);
+  if (res === 'filled') return;
+  const copied = await copyText(prompt);
+  if (res === 'wall') {
+    hostToast(copied ? 'Sign in on the AI site — prompt copied' : 'Sign in on the AI site, then press Ask again');
+  } else {
+    hostToast(copied ? 'Prompt copied — paste it into the chat box' : 'Could not fill the chat box');
+  }
+}
+
+$('ai-ask').addEventListener('submit', (e) => { e.preventDefault(); askAboutPage(); });
 
 // A picture dropped anywhere in the browser (chrome or non-dropzone page
 // content) opens the Notes sidebar and goes into the current note.
@@ -1416,11 +1657,11 @@ function sendPictureToNotes(payload) {
   const html = typeof payload.html === 'string' ? payload.html : '';
   const uri = typeof payload.uri === 'string' ? payload.uri : '';
   if (!files.length && !/<img[\s>]/i.test(html) && !isPictureUri(uri)) return;
-  const send = () => notesWebview.executeJavaScript(
+  const fresh = !sideViews.has('notes');
+  const wv = showSide('notes');
+  const send = () => wv.executeJavaScript(
     'window.__dbNotesDrop && window.__dbNotesDrop(' + JSON.stringify({ files, html, uri }) + ')', false).catch(() => {});
-  const fresh = !notesWebview;
-  if ($('side-panel').hidden) toggleNotesPanel();
-  if (fresh) notesWebview.addEventListener('dom-ready', send, { once: true });
+  if (fresh) wv.addEventListener('dom-ready', send, { once: true });
   else send();
 }
 
@@ -1521,10 +1762,11 @@ function startNotesPump(webview) {
 
 // restore the panel's width and whether it was open last time
 const notesMaxWidth = () => Math.max(240, window.innerWidth - 320);
-const savedNotesWidth = parseInt(localStorage.getItem('notes-width'), 10);
-if (savedNotesWidth) $('side-panel').style.width = Math.min(notesMaxWidth(), Math.max(240, savedNotesWidth)) + 'px';
-if (localStorage.getItem('notes-open') === '1') toggleNotesPanel();
-
+// 'notes-width' / 'notes-open' are the keys from before History and Downloads
+// joined the rail; both are still read so an old profile keeps its layout
+const savedSideWidth = parseInt(localStorage.getItem('side-width'), 10) ||
+  parseInt(localStorage.getItem('notes-width'), 10);
+if (savedSideWidth) $('side-panel').style.width = Math.min(notesMaxWidth(), Math.max(240, savedSideWidth)) + 'px';
 // cached view of main's settings (plus derived search template); refreshed when
 // the settings page writes so the omni-box and newtab pick changes up live
 let prefs = {
@@ -1543,7 +1785,16 @@ function applyPrefs(view) {
   syncNewtabPages();
   // a live sleepMinutes change takes effect without waiting a sweep tick
   if ('sleepMinutes' in view) rearmSleeping();
+  // an AI site picked in Settings applies to a panel that is already open
+  if ('aiSite' in view) syncAiPanel();
 }
+
+// restore the last tool; after prefs, because the AI tool reads aiSite from it
+const savedSideTool = localStorage.getItem('side-tool');
+if (savedSideTool && SIDE_TOOLS[savedSideTool]) showSide(savedSideTool);
+// before 'side-tool' existed only Notes could be open; honour that once, not
+// every start (closeSide writes '' and ends the fallback)
+else if (savedSideTool === null && localStorage.getItem('notes-open') === '1') showSide('notes');
 
 async function loadPrefs() {
   try { applyPrefs(await window.darkblood?.settingsGet?.()); } catch {}
@@ -1674,6 +1925,10 @@ function attachPageRelay(webview, kind, url) {
   webview.executeJavaScript(relayCode(kind), false).catch(() => {});
   const t = setInterval(async () => {
     if (!webview.isConnected) { clearInterval(t); pageTimers.delete(webview); return; }
+    // a tool that is off screen has nothing to answer: its requests wait in the
+    // page queue and are drained when the panel shows it again
+    if (webview.parentElement && webview.parentElement.id === 'side-body' &&
+        ($('side-panel').hidden || webview.classList.contains('hidden'))) return;
     let snap = null;
     try {
       // URL and queue in one read: see relayBatch in hooks.js
@@ -1733,6 +1988,12 @@ async function answerPageRequest(webview, kind, req) {
       if (req.op === 'remove') return await reply(true, await window.darkblood.historyDelete(req.payload));
       if (req.op === 'clear') return await reply(true, await window.darkblood.historyClear());
       if (req.op === 'open') { createTab(req.payload); return await reply(true, true); }
+    }
+    if (kind === 'downloads') {
+      if (req.op === 'list') return await reply(true, await window.darkblood.dlList());
+      if (req.op === 'clear') return await reply(true, await window.darkblood.dlClear());
+      if (req.op === 'open') { window.darkblood.dlOpen(String(req.payload || '')); return await reply(true, true); }
+      if (req.op === 'cancel') { window.darkblood.dlCancel(Number(req.payload) || 0); return await reply(true, true); }
     }
     return await reply(false, 'unknown op');
   } catch (e) {

@@ -7,7 +7,7 @@ packaging/gentoo/
 ├── metadata/layout.conf          masters = gentoo
 ├── profiles/repo_name            darkblood
 └── www-client/darkblood/
-    ├── darkblood-0.1.1.ebuild
+    ├── darkblood-0.2.0.ebuild
     ├── Manifest                      checksums for both distfiles
     ├── metadata.xml
     └── files/
@@ -57,13 +57,15 @@ the case.
 
 ## Both distfiles are published
 
-The ebuild fetches the `v0.1.1` tag archive from GitHub and the Electron
+The ebuild fetches the `v0.2.0` tag archive from GitHub and the Electron
 runtime from Electron's own release, so Portage needs no local staging. The
 `Manifest` committed next to the ebuild holds both checksums — which is why the
 tag had to exist before it could be generated.
 
-When you add a version, generate the Manifest from the fetched archive and
-commit it with the ebuild:
+The 0.2.0 entry in the committed Manifest carries placeholder checksums,
+because its tag did not exist when the ebuild was bumped. Once the tag
+archive is there, generate the Manifest from the fetched archive and commit
+it with the ebuild:
 
 ```sh
 sudo ebuild /var/db/repos/darkblood/www-client/darkblood/darkblood-<ver>.ebuild manifest
@@ -120,7 +122,7 @@ extractors for other platforms.
 ## Releasing a new version
 
 1. Bump `version` in `package.json` (the settings page reads the running version
-   from there) and rename `darkblood-0.1.1.ebuild` to the new `PV`.
+   from there) and rename `darkblood-0.2.0.ebuild` to the new `PV`.
 2. Bump `ELECTRON_PV` in the ebuild only when you raise Electron deliberately.
 3. Tag `vX.Y.Z`, push the tag, and publish the GitHub release for it — the
    "Check for updates" button compares against the newest release, so the

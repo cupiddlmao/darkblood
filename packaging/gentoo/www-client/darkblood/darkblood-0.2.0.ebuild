@@ -87,7 +87,8 @@ src_install() {
 
 	insinto "${appdir}/app"
 	doins main.js preload.js renderer.js hooks.js package.json style.css
-	doins index.html newtab.html settings.html history.html scripts.html notes.html
+	doins index.html newtab.html settings.html history.html scripts.html notes.html \
+		downloads.html
 	doins -r lib node_modules
 
 	# require('electron') resolves to the runtime's own builtin, never to this

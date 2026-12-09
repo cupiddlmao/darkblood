@@ -8,7 +8,7 @@ const trace = (label) => {
 };
 trace('boot:electron-required');
 
-const copyText = (text) => { try { clipboard.writeText(String(text || '')).catch(() => {}); } catch {} };
+const copyText = (text) => { try { clipboard.writeText(String(text || '')); } catch {} };
 
 // UI is served from a privileged scheme: file:// is an opaque origin that
 // cannot even request custom schemes like crx:// (extension icons)
@@ -775,6 +775,7 @@ const flushDebouncedJson = () => {
 
 const SETTINGS_DEFAULTS = {
   searchEngine: 'ddg',       // key into SEARCH_ENGINES
+  aiSite: 'chatgpt',         // key into AI_SITES in renderer.js
   sleepMinutes: 15,          // park background tabs after this long
   accent: '#eb6f92',         // UI accent color
   downloadsUseAbd: true,     // hand downloads to AB Download Manager
@@ -821,6 +822,9 @@ const settingsView = () => {
 };
 
 ipcMain.handle('settings:get', () => settingsView());
+// the Ask bar's last resort: by the time the AI site shows a sign-in page, the
+// renderer's click may be too old to write the clipboard; main needs no gesture
+ipcMain.handle('clip:write', (_e, text) => { copyText(text); return true; });
 // settings page "Check for updates": asks GitHub for the latest published release
 ipcMain.handle('update:check', () => checkForUpdate({ fetch: net.fetch, current: app.getVersion() }));
 ipcMain.handle('settings:set', (_e, patch) => {
@@ -829,6 +833,7 @@ ipcMain.handle('settings:set', (_e, patch) => {
   // only the reset handler and the prompt write these; a page patch must not
   if ('sitePermissions' in next) delete next.sitePermissions;
   if ('searchEngine' in next && !SEARCH_ENGINES[next.searchEngine]) delete next.searchEngine;
+  if ('aiSite' in next && !/^(chatgpt|claude|perplexity|grok|deepseek)$/.test(String(next.aiSite))) delete next.aiSite;
   if ('sleepMinutes' in next) {
     const n = Number(next.sleepMinutes);
     next.sleepMinutes = Number.isFinite(n) ? Math.min(240, Math.max(1, Math.round(n))) : SETTINGS_DEFAULTS.sleepMinutes;
@@ -2094,6 +2099,18 @@ function abdAdd(link, headers, downloadPage) {
   });
 }
 
+// The downloads bar in the shell is transient; this file is the record the
+// Downloads panel shows. Only built-in downloads land here: a transfer handed
+// to AB Download Manager never becomes an Electron item, so it cannot be listed.
+const DL_LOG_MAX = 50;
+let dlLog = readJson('downloads.json', []);
+if (!Array.isArray(dlLog)) dlLog = [];
+// anything still marked in-flight was cut off by the last quit and cannot resume
+dlLog = dlLog
+  .filter((d) => d && typeof d === 'object')
+  .map((d) => (d.state === 'progress' ? { ...d, state: 'interrupted' } : d));
+const saveDlLog = () => writeJsonSoon('downloads.json', dlLog);
+
 function wireDownloads(sess) {
   sess.on('will-download', async (event, item, wc) => {
     const url = item.getURL();
@@ -2122,10 +2139,24 @@ function wireDownloads(sess) {
     item.resume();
     const id = ++dlId;
     dlItems.set(id, item);
-    const send = (state) => sendDlAll({
-      kind: 'dl', id, name: item.getFilename(), state,
-      received: item.getReceivedBytes(), total: item.getTotalBytes(), path: item.getSavePath()
-    });
+    const entry = {
+      id, name: item.getFilename(), url, path: item.getSavePath(),
+      state: 'progress', received: 0, total: item.getTotalBytes(), ts: Date.now()
+    };
+    dlLog.unshift(entry);
+    if (dlLog.length > DL_LOG_MAX) dlLog.length = DL_LOG_MAX;
+    saveDlLog();
+    const send = (state) => {
+      entry.state = state;
+      entry.received = item.getReceivedBytes();
+      entry.total = item.getTotalBytes();
+      entry.path = item.getSavePath();
+      saveDlLog();
+      sendDlAll({
+        kind: 'dl', id, name: item.getFilename(), state,
+        received: item.getReceivedBytes(), total: item.getTotalBytes(), path: item.getSavePath()
+      });
+    };
     send('progress');
     item.on('updated', (_e, state) => send(state === 'interrupted' ? 'interrupted' : 'progress'));
     item.on('done', (_e, state) => {
@@ -2139,6 +2170,17 @@ ipcMain.on('dl:open', (_e, p) => p && shell.showItemInFolder(p));
 ipcMain.on('dl:cancel', (_e, id) => {
   const item = dlItems.get(Number(id));
   if (item) { item.cancel(); dlItems.delete(Number(id)); }
+});
+// Downloads panel: live progress from the entries above, newest first
+ipcMain.handle('dl:list', () => ({
+  items: dlLog.map((d) => ({ ...d })),
+  abd: settings.downloadsUseAbd !== false,
+  port: abdPort()
+}));
+ipcMain.handle('dl:clear', () => {
+  dlLog = dlLog.filter((d) => d.state === 'progress');   // keep what is still running
+  saveDlLog();
+  return dlLog;
 });
 
 let chromeExtensions = null;

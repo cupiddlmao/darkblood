@@ -47,6 +47,24 @@ required.
 around page CORS by routing requests through the browser process — gated on
 each script's `@connect` permissions, like Tampermonkey does.
 
+**Notes beside the page.** The ✎ button on the left rail opens a notes panel
+next to whatever you are reading. Notes are Markdown with a live preview, and
+they hold pictures: drop one off a page, paste a screenshot, or pick a file.
+Each picture is kept in the notes database, so it stays when the page that
+served it is gone, and it can be resized or removed. A note exports to `.md`
+with its pictures inlined. The panel width and open state are remembered, and
+the same rail holds History and Downloads, so either opens beside the page
+instead of taking a tab.
+
+**An AI panel that reads the page.** The ✦ button opens ChatGPT, Claude,
+Perplexity, Grok or DeepSeek (Settings picks one) beside the page. Type a
+question in the Ask bar and press Ask: the page's text — or just your selection
+— goes into the prompt with the page title and address. Nothing leaves the
+browser until you press Ask, and only the site you picked receives it. ChatGPT
+and DeepSeek take the text in their message box; Claude, Perplexity and Grok
+take it in the address. If DeepSeek shows its sign-in page, Ask copies the
+prompt instead.
+
 **Tabs that keep up.** The strip reorders by live pointer drag, tracking the
 cursor 1:1 with eased neighbour slides, and a tab can be dragged out into its
 own window. Idle tabs sleep to free memory, but never the active tab, a pinned
@@ -74,8 +92,9 @@ selections each get their own actions.
 
 ## Everything is reachable by mouse
 
-Settings, history, the userscript editor and the passkey vault are internal
-pages served by the app itself. Nothing important hides behind a shortcut.
+Settings, history, notes, the userscript editor and the passkey vault are
+internal pages served by the app itself. Nothing important hides behind a
+shortcut.
 
 ## Layout
 
@@ -90,6 +109,8 @@ newtab.html  start page
 settings.html  settings, userscripts, passkeys, import
 history.html browsing history
 scripts.html userscript editor
+notes.html   the Notes editor and preview
+downloads.html  the Downloads panel
 tests/       storage tests (npm test)
 ```
 

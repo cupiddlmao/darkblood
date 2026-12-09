@@ -423,6 +423,24 @@ body.side-resizing webview { pointer-events: none; }
 #side-close { width: 26px; height: 26px; border-radius: 6px; color: var(--muted); }
 #side-close:hover { background: var(--surface-2); color: var(--fg); }
 #side-body { flex: 1; position: relative; min-height: 0; }
+/* Ask bar: only the AI tool shows it (renderer.js toggles the hidden attribute) */
+#ai-ask {
+  display: flex; gap: 6px; padding: 8px 10px; flex: none;
+  background: var(--surface); border-bottom: 1px solid var(--border);
+}
+#ai-ask[hidden] { display: none; }
+#ai-ask input {
+  flex: 1; min-width: 0; background: var(--surface-2); color: var(--fg);
+  border: 1px solid var(--border); border-radius: 8px;
+  padding: 6px 10px; font: inherit; font-size: 12px; outline: none;
+}
+#ai-ask input:focus { border-color: var(--purple); }
+#ai-ask button {
+  flex: none; background: var(--surface-2); color: var(--fg);
+  border: 1px solid var(--border); border-radius: 8px;
+  padding: 6px 10px; font: inherit; font-size: 12px; cursor: pointer;
+}
+#ai-ask button:hover { border-color: var(--purple); color: var(--purple); }
 webview {
   position: absolute; inset: 0; width: 100%; height: 100%;
   /* Guest canvases composite over whatever is underneath, and the window base
