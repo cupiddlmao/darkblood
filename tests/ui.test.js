@@ -17,6 +17,29 @@ const check = (name, cond, extra) => {
   if (!cond) fail++;
 };
 
+// A tiny valid PDF, with a real xref table so Chromium's viewer accepts it.
+function makePdf(text = 'PDF test') {
+  const stream = `BT /F1 24 Tf 20 100 Td (${text}) Tj ET`;
+  const objs = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'
+  ];
+  let out = '%PDF-1.4\n';
+  const offsets = [0];
+  objs.forEach((body, i) => {
+    offsets.push(Buffer.byteLength(out));
+    out += `${i + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xref = Buffer.byteLength(out);
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objs.length; i++) out += String(offsets[i]).padStart(10, '0') + ' 00000 n \n';
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out);
+}
+
 if (typeof WebSocket !== 'function') {
   console.error('test:ui needs Node 22 or newer (global WebSocket)');
   process.exit(1);
@@ -108,6 +131,7 @@ async function main() {
 
   const testPage = '<!doctype html><title>UI Test Page</title><h1>UI Test Page</h1>';
   const blob = Buffer.alloc(100 * 1024, 7);
+  const pdf = makePdf();
   const server = http.createServer((req, res) => {
     if (req.url === '/page.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -115,6 +139,9 @@ async function main() {
     } else if (req.url === '/file.bin') {
       res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': blob.length });
       res.end(blob);
+    } else if (req.url === '/sample.pdf') {
+      res.writeHead(200, { 'content-type': 'application/pdf', 'content-length': pdf.length });
+      res.end(pdf);
     } else if (req.url === '/sample.user.js') {
       res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
       res.end(
@@ -233,6 +260,20 @@ async function main() {
           /No downloads yet/.test(await dl.eval("document.querySelector('.empty') ? document.querySelector('.empty').textContent : ''")));
         check('removing the download shows the empty state', !!dlEmpty);
       }
+    }
+
+    // ---------- PDF viewer ----------
+    await shell.eval(`navigate('http://127.0.0.1:${srvPort}/sample.pdf').then(() => 'ok').catch(() => 'ok')`);
+    const pdfUrl = await waitFor(async () => {
+      const u = await shell.eval("(() => { try { const t = tabs.find((x) => x.id === active); return t && t.webview ? t.webview.getURL() : ''; } catch { return ''; } })()");
+      return /\/sample\.pdf$/.test(String(u)) ? u : '';
+    }, 15000);
+    check('PDF opens in a tab', !!pdfUrl);
+    if (pdfUrl) {
+      const pdfType = await shell.eval("(() => { try { const t = tabs.find((x) => x.id === active); return t.webview.executeJavaScript('document.contentType'); } catch { return ''; } })()");
+      check('PDF viewer loads the document', pdfType === 'application/pdf', String(pdfType));
+    } else {
+      check('PDF viewer loads the document', false, 'no PDF tab');
     }
 
     // ---------- one-click userscript install ----------

@@ -47,6 +47,9 @@ required.
 around page CORS by routing requests through the browser process — gated on
 each script's `@connect` permissions, like Tampermonkey does.
 
+**PDFs in a tab.** A PDF link opens in Chromium's built-in viewer, with its
+page controls, instead of downloading the file.
+
 **Notes beside the page.** The ✎ button on the left rail opens a notes panel
 next to whatever you are reading. Notes are Markdown with a live preview, and
 they hold pictures: drop one off a page, paste a screenshot, or pick a file.

@@ -64,6 +64,8 @@ function attachWebview(tab, url, opts = {}) {
   // without this Chromium blocks window.open() before any handler runs, so
   // OAuth/passkey popups silently returned null; main.js routes every request
   webview.setAttribute('allowpopups', '');
+  // Chromium's PDF viewer is a plugin; without this a PDF link downloads
+  webview.setAttribute('plugins', '');
   webview.partition = 'persist:main';   // must come before src
   webview.classList.add('hidden');
   $('views').appendChild(webview);
