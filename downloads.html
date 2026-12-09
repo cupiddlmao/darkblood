@@ -174,6 +174,10 @@
     }
   }
 
+  // the host calls this when the tool is shown again: the page may have loaded
+  // while hidden, so its first list can be out of date
+  window.__dbRefresh = () => { if (api) return refresh(); };
+
   // two-step button instead of confirm(): a native dialog inside a webview
   // blocks the whole browser
   let clearArmed = false, clearT = null;

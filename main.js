@@ -1686,10 +1686,39 @@ ipcMain.on('history:add', (_e, url, title) => {
   writeJsonSoon('history.json', history);
 });
 
+// A navigation commits before its title is known, so history:add sees the
+// previous page's title. Name the entry when the real title arrives; never add
+// a second one for the same visit.
+ipcMain.on('history:title', (_e, url, title) => {
+  if (!/^https?:\/\//.test(String(url || '')) || !title) return;
+  const clean = scrubUrl(String(url));
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i].url === clean) {
+      if (history[i].title !== String(title)) {
+        history[i].title = String(title);
+        writeJsonSoon('history.json', history);
+      }
+      return;
+    }
+  }
+});
+
 // history page: newest last in the file, the page sorts for display
 ipcMain.handle('history:list', () => history);
 ipcMain.handle('history:delete', (_e, entry) => {
-  const i = history.findIndex((h) => h.url === entry?.url && h.ts === entry?.ts);
+  const url = entry?.url;
+  let i = history.findIndex((h) => h.url === url && h.ts === entry?.ts);
+  // a revisit can change the entry's ts after the panel read the row; the user
+  // still clicked that address, so remove the entry nearest to the row's time
+  if (i < 0 && url) {
+    const at = Number(entry?.ts);
+    let best = -1;
+    for (let j = 0; j < history.length; j++) {
+      if (history[j].url !== url) continue;
+      if (best < 0 || Math.abs(history[j].ts - at) < Math.abs(history[best].ts - at)) best = j;
+    }
+    i = best;
+  }
   if (i >= 0) history.splice(i, 1);
   writeJsonSoon('history.json', history);
   return history;

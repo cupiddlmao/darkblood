@@ -127,8 +127,9 @@
     const shown = all
       .filter((e) => !q || (e.title + ' ' + e.url).toLowerCase().includes(q))
       .sort((a, b) => b.ts - a.ts);
+    const noun = all.length === 1 ? ' entry' : ' entries';
     $('count').textContent = all.length
-      ? shown.length === all.length ? all.length + ' entries' : shown.length + ' of ' + all.length
+      ? shown.length === all.length ? all.length + noun : shown.length + ' of ' + all.length
       : '';
     const box = $('list');
     if (!shown.length) {
@@ -168,6 +169,13 @@
     }
     box.replaceChildren(frag);
   }
+
+  // the host calls this when the tool is shown again: entries may have been
+  // added while the panel was hidden
+  window.__dbRefresh = async () => {
+    if (!api) return;
+    try { all = (await api.call('list')) || []; render(); } catch {}
+  };
 
   let qT = null;
   $('q').addEventListener('input', () => {

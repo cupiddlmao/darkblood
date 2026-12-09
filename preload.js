@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('darkblood', {
   sbSegments: (videoId) => ipcRenderer.invoke('sb:segments', videoId),
   omniSuggest: (q) => ipcRenderer.invoke('omni:suggest', q),
   historyAdd: (url, title) => ipcRenderer.send('history:add', url, title),
+  historyTitle: (url, title) => ipcRenderer.send('history:title', url, title),
   historyList: () => ipcRenderer.invoke('history:list'),
   historyDelete: (entry) => ipcRenderer.invoke('history:delete', entry),
   historyClear: () => ipcRenderer.invoke('history:clear'),

@@ -86,7 +86,17 @@ function attachWebview(tab, url, opts = {}) {
     // can be read for this tab
     if (tab.id === active) updateNav();
   });
-  webview.addEventListener('page-title-updated', (e) => { tab.title = e.title; renderTabs(); });
+  webview.addEventListener('page-title-updated', (e) => {
+    const changed = e.title !== tab.title;
+    tab.title = e.title;
+    renderTabs();
+    // the navigation committed before this title was known, so the history
+    // entry it added carries the previous page's title; name it now
+    if (changed && tab.url && e.title) {
+      window.darkblood?.historyTitle?.(tab.url, e.title);
+      refreshSide('history');
+    }
+  });
   webview.addEventListener('page-favicon-updated', (e) => { tab.favicon = e.favUrl; renderTabs(); });
   // media events are the cheap playback signal for sleeping: a tab making sound
   // must never be parked, and a background tab that starts making sound gets a
@@ -103,6 +113,7 @@ function attachWebview(tab, url, opts = {}) {
     tab.url = e.url;
     if (tab.id === active) { $('url').value = e.url; omniGen++; omniItems = []; hideOmni(); refreshShield(); refreshBookmark(); updateNav(); }
     window.darkblood?.historyAdd?.(e.url, tab.title);
+    refreshSide('history');
     loadSponsorBlock(tab);
     scheduleSave();
     restoreScroll(tab, e.url);
@@ -1433,6 +1444,15 @@ function sideGo(wv, url) {
   try { wv.loadURL(url); } catch { wv.src = url; }
 }
 
+// ask a kept tool page to reread its data; History and Downloads opt in with
+// __dbRefresh. Never run page-defined code on the public AI site.
+function refreshSide(name) {
+  if (name === 'ai' || sideOpen !== name) return;
+  const wv = sideViews.get(name);
+  if (!wv) return;
+  try { wv.executeJavaScript('window.__dbRefresh && window.__dbRefresh()', false).catch(() => {}); } catch {}
+}
+
 function showSide(name, url) {
   if (!SIDE_TOOLS[name]) return null;
   // unhide first: a webview that is created inside a display:none panel does
@@ -1442,6 +1462,8 @@ function showSide(name, url) {
   const wv = sideWebview(name, url);
   wv.classList.remove('hidden');
   sideOpen = name;
+  // a kept tool may have loaded while it was hidden; reread its data now
+  refreshSide(name);
   $('side-title').textContent = SIDE_TOOLS[name].title;
   $('ai-ask').hidden = name !== 'ai';
   for (const btn of document.querySelectorAll('#side-rail button')) {
