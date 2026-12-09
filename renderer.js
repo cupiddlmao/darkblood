@@ -2351,6 +2351,7 @@ async function answerPageRequest(webview, kind, req) {
       if (req.op === 'open') { window.darkblood.dlOpen(String(req.payload || '')); return await reply(true, true); }
       if (req.op === 'openfile') { await window.darkblood.dlOpenFile(String(req.payload || '')); return await reply(true, true); }
       if (req.op === 'remove') { await window.darkblood.dlRemove(Number(req.payload) || 0); return await reply(true, true); }
+      if (req.op === 'retry') return await reply(true, await window.darkblood.dlRetry(Number(req.payload) || 0));
       if (req.op === 'cancel') { window.darkblood.dlCancel(Number(req.payload) || 0); return await reply(true, true); }
     }
     return await reply(false, 'unknown op');

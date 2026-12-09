@@ -139,6 +139,9 @@ async function main() {
     } else if (req.url === '/file.bin') {
       res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': blob.length });
       res.end(blob);
+    } else if (req.url === '/file2.bin') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': blob.length });
+      res.end(blob);
     } else if (req.url === '/private.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><title>Private Test Page</title><h1>Private Test Page</h1>');
@@ -162,13 +165,28 @@ async function main() {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const srvPort = server.address().port;
 
+  // a fake AB Download Manager REST server: /add records each handoff
+  const abdPosts = [];
+  const abdServer = http.createServer((req, res) => {
+    if (req.url !== '/add') { res.writeHead(404); res.end(); return; }
+    let body = '';
+    req.on('data', (d) => { body += d; });
+    req.on('end', () => {
+      try { abdPosts.push(JSON.parse(body)); } catch {}
+      res.writeHead(200); res.end('ok');
+    });
+  });
+  await new Promise((r) => abdServer.listen(0, '127.0.0.1', r));
+  const abdPort = abdServer.address().port;
+
   const cdpPort = await freePort();
   let log = '';
   const env = {
     ...process.env,
     HOME: home,
     XDG_CONFIG_HOME: config,
-    XDG_CACHE_HOME: path.join(tmp, 'cache')
+    XDG_CACHE_HOME: path.join(tmp, 'cache'),
+    DB_ABD_PORT: String(abdPort)
   };
   delete env.ELECTRON_RUN_AS_NODE;
   const app = spawn(electron, [
@@ -407,10 +425,70 @@ async function main() {
             } catch { return false; }
           }, 8000);
           check('history.json drops the test page', !!clean);
+          await settings.eval("document.getElementById('f-abd').checked = true; document.getElementById('f-abd').dispatchEvent(new Event('change')); 'ok'");
+          const abdOn = await waitFor(() => {
+            try { return JSON.parse(fs.readFileSync(path.join(profile, 'settings.json'), 'utf8')).downloadsUseAbd === true; } catch { return false; }
+          }, 5000);
+          check('AB Download Manager can be enabled', !!abdOn);
         }
       } finally {
         settings.close();
       }
+    }
+
+    // ---------- AB Download Manager row and retry ----------
+    // the settings tab took the focus and hid the panel: show it again so its
+    // relay answers and the list is live before we read the row
+    await shell.eval("if (document.getElementById('side-panel').hidden) document.getElementById('btn-side-downloads').click(); 'ok'");
+    await shell.eval(`navigate('http://127.0.0.1:${srvPort}/file2.bin').then(() => 'ok').catch(() => 'ok')`);
+    // the panel's own 1.2 s timer is paused while the window is not shown, so
+    // ask it to reread the list before each read and click
+    const refreshPanel = () => dl.eval("window.__dbRefresh ? window.__dbRefresh() : null");
+    const abdRow = await waitFor(async () => {
+      await refreshPanel();
+      return await dl.eval("[...document.querySelectorAll('.row .meta')].some((m) => /AB Download Manager/.test(m.textContent))");
+    }, 12000);
+    check('AB Download Manager row appears', !!abdRow);
+    if (abdRow) {
+      // read the buttons and click Retry in one evaluation: the panel re-renders
+      // on every refresh, so separate reads can hit a replaced row
+      const before = abdPosts.length;
+      const abdInfo = await waitFor(async () => {
+        await refreshPanel();
+        const info = await dl.eval(`(() => {
+          const r = [...document.querySelectorAll('.row')].find((x) => /AB Download Manager/.test(x.textContent));
+          if (!r) return null;
+          const retry = r.querySelector('button[title="Retry download"]');
+          const remove = r.querySelector('button[title="Remove from list"]');
+          if (retry) retry.click();
+          return { buttons: r.querySelectorAll('button').length, retry: !!retry, remove: !!remove };
+        })()`);
+        return info && info.buttons === 2 ? info : null;
+      }, 5000);
+      check('AB Download Manager row has Retry and Remove', !!abdInfo && abdInfo.retry && abdInfo.remove, JSON.stringify(abdInfo));
+      const retried = await waitFor(() => abdPosts.length > before, 5000);
+      check('Retry sends the download to AB DM again', !!retried);
+      const removed = await waitFor(async () => {
+        await refreshPanel();
+        const ok = await dl.eval(`(() => {
+          const r = [...document.querySelectorAll('.row')].find((x) => /AB Download Manager/.test(x.textContent));
+          const b = r && r.querySelector('button[title="Remove from list"]');
+          if (b) b.click();
+          return !!b;
+        })()`);
+        return ok;
+      }, 5000);
+      check('AB Download Manager row can be removed', !!removed);
+      const abdGone = await waitFor(async () => {
+        await refreshPanel();
+        return !(await dl.eval("[...document.querySelectorAll('.row .meta')].some((m) => /AB Download Manager/.test(m.textContent))"));
+      }, 5000);
+      check('AB Download Manager row is gone', !!abdGone);
+    } else {
+      check('AB Download Manager row has Retry and Remove', false, 'no row');
+      check('Retry sends the download to AB DM again', false, 'no row');
+      check('AB Download Manager row can be removed', false, 'no row');
+      check('AB Download Manager row is gone', false, 'no row');
     }
   } catch (e) {
     console.log('FAIL test run — ' + e.message);
@@ -423,6 +501,7 @@ async function main() {
     await sleep(800);
     try { if (!app.killed) app.kill('SIGKILL'); } catch {}
     await new Promise((r) => server.close(r));
+    await new Promise((r) => abdServer.close(r));
     if (fail) {
       const tail = log.trim().split('\n').slice(-30).join('\n');
       if (tail) console.log('\n--- app log (last lines) ---\n' + tail);

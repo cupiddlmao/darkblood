@@ -57,6 +57,7 @@ contextBridge.exposeInMainWorld('darkblood', {
   dlOpen: (p) => ipcRenderer.send('dl:open', p),
   dlOpenFile: (p) => ipcRenderer.invoke('dl:open-file', p),
   dlRemove: (id) => ipcRenderer.invoke('dl:remove', id),
+  dlRetry: (id) => ipcRenderer.invoke('dl:retry', id),
   dlCancel: (id) => ipcRenderer.send('dl:cancel', id),
   dlList: () => ipcRenderer.invoke('dl:list'),
   dlClear: () => ipcRenderer.invoke('dl:clear'),

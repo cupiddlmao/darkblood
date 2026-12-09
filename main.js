@@ -2390,6 +2390,32 @@ function abdAdd(link, headers, downloadPage) {
   });
 }
 
+const nameFromUrl = (u) => {
+  try {
+    const p = new URL(u).pathname.split('/').filter(Boolean).pop();
+    return p ? decodeURIComponent(p) : 'download';
+  } catch { return 'download'; }
+};
+
+// One place for a handoff: send, log a row, toast. The will-download bridge
+// and the three context-menu actions all use it, so every handoff is visible
+// in the Downloads panel and can be retried.
+async function abdHandoff(link, headers, page, name) {
+  const ok = await abdAdd(link, headers, page);
+  if (!ok) return false;
+  const label = name || nameFromUrl(link);
+  const id = ++dlId;
+  dlLog.unshift({
+    id, name: label, url: link, path: '', state: 'abd',
+    received: 0, total: 0, ts: Date.now(),
+    referrer: /^https?:/i.test(page || '') ? page : ''
+  });
+  if (dlLog.length > DL_LOG_MAX) dlLog.length = DL_LOG_MAX;
+  saveDlLog();
+  sendDlAll({ kind: 'toast', text: '\u21E3 Sent to AB Download Manager: ' + label });
+  return true;
+}
+
 // The downloads bar in the shell is transient; this file is the record the
 // Downloads panel shows. Only built-in downloads land here: a transfer handed
 // to AB Download Manager never becomes an Electron item, so it cannot be listed.
@@ -2420,12 +2446,12 @@ function wireDownloads(sess) {
     item.setSavePath(save);
     if (settings.downloadsUseAbd !== false) {
       item.pause(); // hold while we ask AB DM
-      const sent = await abdAdd(url, {}, wc ? wc.getURL() : '');
+      const page = wc && /^https?:/i.test(wc.getURL()) ? wc.getURL() : '';
+      const sent = await abdHandoff(url, {}, page, item.getFilename());
       if (sent) {
         const partial = item.getSavePath();
         item.cancel();
         if (partial) { try { fs.unlinkSync(partial); } catch {} }
-        sendDlAll({ kind: 'toast', text: '\u21E3 Sent to AB Download Manager: ' + item.getFilename() });
         return;
       }
     }
@@ -2435,7 +2461,8 @@ function wireDownloads(sess) {
     dlItems.set(id, item);
     const entry = {
       id, name: item.getFilename(), url, path: item.getSavePath(),
-      state: 'progress', received: 0, total: item.getTotalBytes(), ts: Date.now()
+      state: 'progress', received: 0, total: item.getTotalBytes(), ts: Date.now(),
+      referrer: wc && /^https?:/i.test(wc.getURL()) ? wc.getURL() : ''
     };
     dlLog.unshift(entry);
     if (dlLog.length > DL_LOG_MAX) dlLog.length = DL_LOG_MAX;
@@ -2467,6 +2494,23 @@ ipcMain.handle('dl:remove', (_e, id) => {
   dlLog = dlLog.filter((d) => d.id !== Number(id));
   saveDlLog();
   return true;
+});
+ipcMain.handle('dl:retry', async (_e, id) => {
+  const d = dlLog.find((x) => x.id === Number(id));
+  if (!d || !/^https?:/i.test(String(d.url || ''))) return false;
+  if (d.state === 'progress' || d.state === 'done') return false;
+  if (d.state === 'abd') {
+    const ok = await abdAdd(d.url, {}, d.referrer || '');
+    if (ok) { d.ts = Date.now(); saveDlLog(); }
+    return ok;
+  }
+  try {
+    const opts = d.referrer ? { headers: { referer: d.referrer } } : undefined;
+    await session.fromPartition('persist:main').downloadURL(d.url, opts);
+    dlLog = dlLog.filter((x) => x.id !== d.id);
+    saveDlLog();
+    return true;
+  } catch { return false; }
 });
 ipcMain.on('dl:cancel', (_e, id) => {
   const item = dlItems.get(Number(id));
@@ -2782,7 +2826,7 @@ function contextMenuTemplate(info, host) {
     items.push(
       { label: 'Copy media address', click: () => copyText(src) },
       { label: 'Open media in new tab', click: () => open(src) },
-      { label: 'Save media with AB Download Manager', click: () => abdAdd(src, {}, p.pageURL || '') }
+      { label: 'Save media with AB Download Manager', click: () => abdHandoff(src, {}, p.pageURL || '') }
     );
     sep();
   } else if (isImage) {
@@ -2791,7 +2835,7 @@ function contextMenuTemplate(info, host) {
       { label: 'Copy image', click: () => copyImage(src, p.pageURL || '', wc) },
       { label: 'Save image as…', click: () => session.fromPartition('persist:main').downloadURL(src) },
       { label: 'Search this image on Google', click: () => open('https://www.google.com/searchbyimage?image_url=' + encodeURIComponent(src)) },
-      { label: 'Download image with AB Download Manager', click: () => abdAdd(src, {}, p.pageURL || '') }
+      { label: 'Download image with AB Download Manager', click: () => abdHandoff(src, {}, p.pageURL || '') }
     );
     sep();
   }
@@ -2803,7 +2847,7 @@ function contextMenuTemplate(info, host) {
       { label: 'Copy link address', click: () => copyText(link) }
     );
     if (linkText) items.push({ label: 'Copy link text', click: () => copyText(linkText) });
-    items.push({ label: 'Save link with AB Download Manager', click: () => abdAdd(link, {}, p.pageURL || '') });
+    items.push({ label: 'Save link with AB Download Manager', click: () => abdHandoff(link, {}, p.pageURL || '') });
     sep();
   }
 

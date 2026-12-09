@@ -102,6 +102,7 @@
       return fmt(d.received) + ' of ' + fmt(d.total) + ' · ' + Math.round((d.received / d.total) * 100) + '%';
     }
     if (d.state === 'done') return 'Done' + (d.total ? ' · ' + fmt(d.total) : '');
+    if (d.state === 'abd') return 'Sent to AB Download Manager';
     if (d.state === 'interrupted') return 'Stopped';
     if (d.state === 'cancelled') return 'Cancelled';
     return '';
@@ -138,6 +139,19 @@
       el.querySelector('.track').hidden = true;
       if (d.state === 'done' && d.path) add('Open', 'Open file', () => api.call('openfile', d.path));
       if (d.path) add('Show', 'Show in folder', () => api.call('open', d.path));
+      if (d.state === 'abd' || d.state === 'interrupted' || d.state === 'cancelled') {
+        add('Retry', 'Retry download', async (b) => {
+          b.disabled = true;
+          const ok = await api.call('retry', d.id);
+          if (!ok) {
+            b.disabled = false;
+            $('count').textContent = 'Retry failed';
+            setTimeout(refresh, 2000);
+            return;
+          }
+          refresh();
+        });
+      }
       add('✕', 'Remove from list', async () => {
         await api.call('remove', d.id);
         refresh();
@@ -169,9 +183,14 @@
     box.replaceChildren(...items.map(row));
   }
 
+  // a slow list can land after a newer one: only the newest answer may render,
+  // or an old empty list would blank a row that just arrived
+  let refreshSeq = 0;
   async function refresh() {
+    const seq = ++refreshSeq;
     try {
       const d = await api.call('list');
+      if (seq !== refreshSeq) return;
       items = (d && d.items) || [];
       abd = !!(d && d.abd);
       port = (d && d.port) || 0;
