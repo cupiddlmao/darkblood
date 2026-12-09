@@ -1,0 +1,246 @@
+// End-to-end UI smoke test: starts the real app headless, drives it over the
+// DevTools protocol, and checks the Bookmarks and Downloads side panels.
+// Run with: npm run test:ui   (needs Node 22+ for the global WebSocket)
+const { spawn } = require('child_process');
+const fs = require('fs');
+const http = require('http');
+const net = require('net');
+const os = require('os');
+const path = require('path');
+
+const ROOT = path.join(__dirname, '..');
+const electron = require('electron');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let fail = 0;
+const check = (name, cond, extra) => {
+  console.log((cond ? 'ok   ' : 'FAIL ') + name + (cond || !extra ? '' : ' — ' + extra));
+  if (!cond) fail++;
+};
+
+if (typeof WebSocket !== 'function') {
+  console.error('test:ui needs Node 22 or newer (global WebSocket)');
+  process.exit(1);
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+async function targetList(port) {
+  const r = await fetch(`http://127.0.0.1:${port}/json/list`);
+  return r.json();
+}
+
+async function waitFor(fn, timeout = 10000, step = 150) {
+  const end = Date.now() + timeout;
+  let last;
+  while (Date.now() < end) {
+    try {
+      const v = await fn();
+      if (v) return v;
+      last = v;
+    } catch (e) { last = e; }
+    await sleep(step);
+  }
+  return last;
+}
+
+function connect(wsUrl) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    let seq = 0;
+    const pending = new Map();
+    ws.onopen = () => resolve({
+      eval(expression) {
+        return new Promise((res, rej) => {
+          const id = ++seq;
+          pending.set(id, { res, rej });
+          ws.send(JSON.stringify({
+            id, method: 'Runtime.evaluate',
+            params: { expression, returnByValue: true, awaitPromise: true, userGesture: true }
+          }));
+        });
+      },
+      close() { try { ws.close(); } catch {} }
+    });
+    ws.onerror = () => reject(new Error('CDP socket failed'));
+    ws.onmessage = (ev) => {
+      let m;
+      try { m = JSON.parse(ev.data); } catch { return; }
+      const p = m.id && pending.get(m.id);
+      if (!p) return;
+      pending.delete(m.id);
+      if (m.error) return p.rej(new Error(m.error.message));
+      if (m.result && m.result.exceptionDetails) {
+        return p.rej(new Error(m.result.exceptionDetails.exception?.description || 'page exception'));
+      }
+      p.res(m.result && m.result.result ? m.result.result.value : undefined);
+    };
+  });
+}
+
+async function waitTarget(port, needle, timeout = 12000) {
+  let hit = null;
+  await waitFor(async () => {
+    const list = await targetList(port);
+    hit = list.find((t) => t.url.includes(needle));
+    return !!hit;
+  }, timeout);
+  return hit;
+}
+
+async function main() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dbui-'));
+  const config = path.join(tmp, 'config');
+  const home = path.join(tmp, 'home');
+  const profile = path.join(config, 'darkblood-browser');
+  fs.mkdirSync(profile, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  // the app must keep the download in this test profile, not hand it to AB DM
+  fs.writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({ downloadsUseAbd: false }));
+
+  const testPage = '<!doctype html><title>UI Test Page</title><h1>UI Test Page</h1>';
+  const blob = Buffer.alloc(100 * 1024, 7);
+  const server = http.createServer((req, res) => {
+    if (req.url === '/page.html') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(testPage);
+    } else if (req.url === '/file.bin') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': blob.length });
+      res.end(blob);
+    } else {
+      res.writeHead(404); res.end('not found');
+    }
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const srvPort = server.address().port;
+
+  const cdpPort = await freePort();
+  let log = '';
+  const env = {
+    ...process.env,
+    HOME: home,
+    XDG_CONFIG_HOME: config,
+    XDG_CACHE_HOME: path.join(tmp, 'cache')
+  };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const app = spawn(electron, [
+    '--ozone-platform=headless', '--disable-gpu',
+    `--remote-debugging-port=${cdpPort}`, ROOT
+  ], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  app.stdout.on('data', (d) => { log += d; });
+  app.stderr.on('data', (d) => { log += d; });
+
+  let shell = null, bm = null, dl = null;
+  try {
+    const shellTarget = await waitFor(async () => {
+      const list = await targetList(cdpPort);
+      return list.find((t) => t.type === 'page' && t.url.includes('index.html'));
+    }, 20000);
+    check('app starts and exposes the shell', !!shellTarget);
+    if (!shellTarget) throw new Error('no shell target');
+    shell = await connect(shellTarget.webSocketDebuggerUrl);
+    const ready = await waitFor(async () =>
+      await shell.eval("typeof navigate === 'function' && !!document.getElementById('btn-star')"));
+    check('shell UI is ready', !!ready);
+    if (!ready) throw new Error('shell UI did not become ready');
+
+    // ---------- bookmarks ----------
+    await shell.eval(`navigate('http://127.0.0.1:${srvPort}/page.html').then(() => 'ok')`);
+    const titled = await waitFor(async () =>
+      (await shell.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'UI Test Page');
+    check('test page opens', !!titled);
+    if (!titled) throw new Error('test page did not open');
+
+    await shell.eval("document.getElementById('btn-star').click(); 'ok'");
+    const marked = await waitFor(async () =>
+      await shell.eval("document.getElementById('btn-star').classList.contains('marked')"));
+    check('star bookmarks the page', !!marked);
+
+    await shell.eval("document.getElementById('btn-side-bookmarks').click(); 'ok'");
+    const bmTarget = await waitTarget(cdpPort, 'bookmarks.html');
+    check('bookmarks panel opens', !!bmTarget);
+    if (!bmTarget) throw new Error('no bookmarks target');
+    bm = await connect(bmTarget.webSocketDebuggerUrl);
+
+    const oneRow = await waitFor(async () =>
+      (await bm.eval("document.querySelectorAll('.row').length")) === 1);
+    check('bookmarks panel lists the page', !!oneRow);
+    if (oneRow) {
+      const title = await bm.eval("document.querySelector('.row .ttl').textContent");
+      check('bookmark row shows the page title', title === 'UI Test Page', String(title));
+    } else {
+      check('bookmark row shows the page title', false, 'no row');
+    }
+
+    if (oneRow) {
+      await bm.eval("document.querySelector('.row .del').click(); 'ok'");
+      const empty = await waitFor(async () =>
+        /No bookmarks yet/.test(await bm.eval("document.querySelector('.empty') ? document.querySelector('.empty').textContent : ''")));
+      check('removing the bookmark shows the empty state', !!empty);
+    }
+
+    // ---------- downloads ----------
+    await shell.eval(`navigate('http://127.0.0.1:${srvPort}/file.bin').then(() => 'ok').catch(() => 'ok')`);
+    const saved = await waitFor(() =>
+      fs.existsSync(path.join(home, 'file.bin')) || fs.existsSync(path.join(home, 'Downloads', 'file.bin')), 15000);
+    check('file downloads into the test profile', !!saved);
+
+    await shell.eval("document.getElementById('btn-side-downloads').click(); 'ok'");
+    const dlTarget = await waitTarget(cdpPort, 'downloads.html');
+    check('downloads panel opens', !!dlTarget);
+    if (!dlTarget) throw new Error('no downloads target');
+    dl = await connect(dlTarget.webSocketDebuggerUrl);
+
+    const dlRow = await waitFor(async () =>
+      (await dl.eval("document.querySelectorAll('.row').length")) >= 1);
+    check('downloads panel lists the file', !!dlRow);
+
+    if (dlRow) {
+      const labels = await dl.eval("[...document.querySelectorAll('.row button')].map((b) => b.textContent)");
+      check('finished row offers Open, Show and Remove',
+        Array.isArray(labels) && labels.includes('Open') && labels.includes('Show') && labels.includes('✕'),
+        JSON.stringify(labels));
+      const remove = await dl.eval(
+        "[...document.querySelectorAll('.row button')].some((b) => b.title === 'Remove from list')");
+      check('finished row has a remove button', !!remove);
+      if (remove) {
+        await dl.eval("[...document.querySelectorAll('.row button')].find((b) => b.title === 'Remove from list').click(); 'ok'");
+        const dlEmpty = await waitFor(async () =>
+          /No downloads yet/.test(await dl.eval("document.querySelector('.empty') ? document.querySelector('.empty').textContent : ''")));
+        check('removing the download shows the empty state', !!dlEmpty);
+      }
+    }
+  } catch (e) {
+    console.log('FAIL test run — ' + e.message);
+    fail++;
+  } finally {
+    try { shell && shell.close(); } catch {}
+    try { bm && bm.close(); } catch {}
+    try { dl && dl.close(); } catch {}
+    try { app.kill('SIGTERM'); } catch {}
+    await sleep(800);
+    try { if (!app.killed) app.kill('SIGKILL'); } catch {}
+    await new Promise((r) => server.close(r));
+    if (fail) {
+      const tail = log.trim().split('\n').slice(-30).join('\n');
+      if (tail) console.log('\n--- app log (last lines) ---\n' + tail);
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  console.log(fail ? `\n${fail} check(s) failed` : '\nall checks passed');
+  process.exit(fail ? 1 : 0);
+}
+
+main().catch((e) => {
+  console.error(e && e.stack || e);
+  process.exit(1);
+});
