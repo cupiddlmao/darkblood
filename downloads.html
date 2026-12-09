@@ -54,6 +54,8 @@
   .fill { height: 100%; width: 0; background: var(--red); }
   .fill.indet { width: 30%; opacity: .6; }
   .time { width: 44px; flex: none; color: var(--muted); font-size: 11px; text-align: right; font-variant-numeric: tabular-nums; }
+  .acts { display: flex; gap: 5px; flex: none; }
+  .acts button { padding: 4px 8px; }
   .empty { color: var(--muted); font-size: 13px; margin: 26px 0; }
 </style>
 </head>
@@ -109,34 +111,39 @@
     const el = document.createElement('div');
     el.className = 'row' + (d.state === 'progress' ? '' : ' gone');
     el.innerHTML = '<div class="main"><div class="ttl"></div><div class="meta"></div></div>' +
-      '<div class="track"><div class="fill"></div></div><span class="time"></span><button></button>';
+      '<div class="track"><div class="fill"></div></div><span class="time"></span><div class="acts"></div>';
     el.querySelector('.ttl').textContent = d.name || 'download';
     el.querySelector('.meta').textContent = label(d);
     el.querySelector('.time').textContent = timeOf(d.ts);
     el.title = d.path || d.url || '';
-    const fill = el.querySelector('.fill');
-    const btn = el.querySelector('button');
+    const acts = el.querySelector('.acts');
+    const add = (text, title, fn) => {
+      const b = document.createElement('button');
+      b.textContent = text;
+      b.title = title;
+      b.addEventListener('click', (e) => { e.stopPropagation(); fn(b); });
+      acts.append(b);
+      return b;
+    };
     if (d.state === 'progress') {
+      const fill = el.querySelector('.fill');
       if (d.total) fill.style.width = Math.round((d.received / d.total) * 100) + '%';
       else fill.classList.add('indet');
-      btn.textContent = '✕';
-      btn.title = 'Cancel';
-      btn.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        btn.disabled = true;
+      add('✕', 'Cancel', async (b) => {
+        b.disabled = true;
         await api.call('cancel', d.id);
         refresh();
       });
     } else {
       el.querySelector('.track').hidden = true;
-      btn.textContent = 'Show';
-      btn.title = 'Show in folder';
-      btn.disabled = !d.path;
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (d.path) api.call('open', d.path);
+      if (d.state === 'done' && d.path) add('Open', 'Open file', () => api.call('openfile', d.path));
+      if (d.path) add('Show', 'Show in folder', () => api.call('open', d.path));
+      add('✕', 'Remove from list', async () => {
+        await api.call('remove', d.id);
+        refresh();
       });
-      if (d.path) el.addEventListener('click', () => api.call('open', d.path));
+      if (d.state === 'done' && d.path) el.addEventListener('click', () => api.call('openfile', d.path));
+      else if (d.path) el.addEventListener('click', () => api.call('open', d.path));
     }
     return el;
   }

@@ -53,8 +53,8 @@ they hold pictures: drop one off a page, paste a screenshot, or pick a file.
 Each picture is kept in the notes database, so it stays when the page that
 served it is gone, and it can be resized or removed. A note exports to `.md`
 with its pictures inlined. The panel width and open state are remembered, and
-the same rail holds History and Downloads, so either opens beside the page
-instead of taking a tab.
+the same rail holds Bookmarks, History and Downloads, so each opens beside the
+page instead of taking a tab.
 
 **An AI panel that reads the page.** The ✦ button opens ChatGPT, Claude,
 Perplexity, Grok or DeepSeek (Settings picks one) beside the page. Type a
@@ -92,9 +92,9 @@ selections each get their own actions.
 
 ## Everything is reachable by mouse
 
-Settings, history, notes, the userscript editor and the passkey vault are
-internal pages served by the app itself. Nothing important hides behind a
-shortcut.
+Settings, bookmarks, history, notes, the userscript editor and the passkey
+vault are internal pages served by the app itself. Nothing important hides
+behind a shortcut.
 
 ## Layout
 
@@ -108,6 +108,7 @@ index.html   the shell
 newtab.html  start page
 settings.html  settings, userscripts, passkeys, import
 history.html browsing history
+bookmarks.html  the bookmarks manager
 scripts.html userscript editor
 notes.html   the Notes editor and preview
 downloads.html  the Downloads panel

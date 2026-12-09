@@ -1668,6 +1668,11 @@ ipcMain.handle('bookmark:scroll', (_e, url, scrollY) => {
 ipcMain.handle('bookmark:get', (_e, url) => bookmarks.find((b) => b.url === url) || null);
 ipcMain.handle('bookmark:state', (_e, url) => bookmarks.some((b) => b.url === url));
 ipcMain.handle('bookmark:list', () => bookmarks);
+ipcMain.handle('bookmark:delete', (_e, url) => {
+  bookmarks = bookmarks.filter((b) => b.url !== url);
+  writeJsonSoon('bookmarks.json', bookmarks);
+  return bookmarks;
+});
 
 // OAuth callbacks carry live one-time auth codes/tokens — keep the page but
 // drop the sensitive query params so they never land in history/suggestions.
@@ -2138,6 +2143,9 @@ if (!Array.isArray(dlLog)) dlLog = [];
 dlLog = dlLog
   .filter((d) => d && typeof d === 'object')
   .map((d) => (d.state === 'progress' ? { ...d, state: 'interrupted' } : d));
+// ids must keep counting from the saved log: dl:remove matches by id, and a
+// reused id would delete both the new entry and the old one after a restart
+dlId = dlLog.reduce((max, d) => Math.max(max, Number(d.id) || 0), 0);
 const saveDlLog = () => writeJsonSoon('downloads.json', dlLog);
 
 function wireDownloads(sess) {
@@ -2196,6 +2204,13 @@ function wireDownloads(sess) {
 }
 
 ipcMain.on('dl:open', (_e, p) => p && shell.showItemInFolder(p));
+ipcMain.handle('dl:open-file', (_e, p) =>
+  p ? shell.openPath(String(p)).then((err) => !err).catch(() => false) : false);
+ipcMain.handle('dl:remove', (_e, id) => {
+  dlLog = dlLog.filter((d) => d.id !== Number(id));
+  saveDlLog();
+  return true;
+});
 ipcMain.on('dl:cancel', (_e, id) => {
   const item = dlItems.get(Number(id));
   if (item) { item.cancel(); dlItems.delete(Number(id)); }

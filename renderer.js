@@ -1160,6 +1160,7 @@ $('btn-scripts').addEventListener('click', () => createTab(SCRIPTS_URL));
 $('btn-settings').addEventListener('click', () => createTab(SETTINGS_URL));
 $('btn-history')?.addEventListener('click', () => createTab(HISTORY_URL));
 $('btn-side-ai').addEventListener('click', () => toggleSide('ai'));
+$('btn-side-bookmarks').addEventListener('click', () => toggleSide('bookmarks'));
 $('btn-notes').addEventListener('click', () => toggleSide('notes'));
 $('btn-side-history').addEventListener('click', () => toggleSide('history'));
 $('btn-side-downloads').addEventListener('click', () => toggleSide('downloads'));
@@ -1400,12 +1401,14 @@ const SETTINGS_URL = new URL('settings.html', window.location.href).href;
 const HISTORY_URL = new URL('history.html', window.location.href).href;
 const NOTES_URL = new URL('notes.html', window.location.href).href;
 const DOWNLOADS_URL = new URL('downloads.html', window.location.href).href;
+const BOOKMARKS_URL = new URL('bookmarks.html', window.location.href).href;
 
 // the left rail: each button shows one internal page in the panel. A page is
 // created on first use and then kept, so switching away and back keeps its
 // scroll position (and, for Notes, the text that was not saved yet).
 const SIDE_TOOLS = {
   notes:     { title: 'Notes',     url: NOTES_URL },
+  bookmarks: { title: 'Bookmarks', url: BOOKMARKS_URL },
   history:   { title: 'History',   url: HISTORY_URL },
   downloads: { title: 'Downloads', url: DOWNLOADS_URL },
   // the AI tool loads a public chat site, not a dbapp page (see aiHome)
@@ -2011,10 +2014,22 @@ async function answerPageRequest(webview, kind, req) {
       if (req.op === 'clear') return await reply(true, await window.darkblood.historyClear());
       if (req.op === 'open') { createTab(req.payload); return await reply(true, true); }
     }
+    if (kind === 'bookmarks') {
+      if (req.op === 'list') return await reply(true, await window.darkblood.bookmarksList());
+      if (req.op === 'remove') {
+        const list = await window.darkblood.bookmarkDelete(req.payload);
+        renderBookmarkBar();
+        refreshBookmark();
+        return await reply(true, list);
+      }
+      if (req.op === 'open') { createTab(req.payload); return await reply(true, true); }
+    }
     if (kind === 'downloads') {
       if (req.op === 'list') return await reply(true, await window.darkblood.dlList());
       if (req.op === 'clear') return await reply(true, await window.darkblood.dlClear());
       if (req.op === 'open') { window.darkblood.dlOpen(String(req.payload || '')); return await reply(true, true); }
+      if (req.op === 'openfile') { await window.darkblood.dlOpenFile(String(req.payload || '')); return await reply(true, true); }
+      if (req.op === 'remove') { await window.darkblood.dlRemove(Number(req.payload) || 0); return await reply(true, true); }
       if (req.op === 'cancel') { window.darkblood.dlCancel(Number(req.payload) || 0); return await reply(true, true); }
     }
     return await reply(false, 'unknown op');
@@ -2427,6 +2442,7 @@ async function bookmarkTab(t) {
   const marked = await window.darkblood.bookmarkToggle(url, t.title, y);
   if (t.id === active) $('btn-star').classList.toggle('marked', marked);
   renderBookmarkBar();
+  refreshSide('bookmarks');
 }
 
 function toggleBookmark() {

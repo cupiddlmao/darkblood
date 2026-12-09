@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Bookmarks</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #171321; --surface: #262032; --surface-2: #2f2842;
+    --fg: #e8def5; --muted: #70627e; --red: #eb6f92; --purple: #c4a7e7;
+    --border: #3a3350;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px 18px 40px;
+    background: var(--bg); color: var(--fg);
+    font: 13px/1.5 "Inter", "Segoe UI", system-ui, sans-serif;
+    user-select: none;
+  }
+  .wrap { max-width: 860px; }
+  header { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  h1 { margin: 0; font-size: 17px; font-weight: 500; letter-spacing: .5px; flex-shrink: 0; }
+  h1 span { color: var(--red); }
+  #q {
+    flex: 1; min-width: 0;
+    background: var(--surface); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 14px;
+    padding: 6px 12px; font: inherit; font-size: 12px; outline: none; user-select: text;
+  }
+  #q:focus { border-color: var(--red); background: var(--surface-2); }
+  #q::placeholder { color: var(--muted); }
+  .bar {
+    display: flex; align-items: center; gap: 12px;
+    padding-bottom: 12px; margin-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .count { color: var(--muted); font-size: 12px; }
+  .row {
+    display: flex; align-items: center; gap: 12px;
+    padding: 9px 12px; margin-bottom: 4px;
+    background: var(--surface); border: 1px solid transparent;
+    border-radius: 9px; cursor: pointer;
+  }
+  .row:hover { background: var(--surface-2); border-color: var(--border); }
+  .star { color: var(--yellow, #f6c177); flex: none; font-size: 12px; }
+  .main { flex: 1; min-width: 0; }
+  .ttl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .host { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .del {
+    width: 26px; height: 26px; flex-shrink: 0; padding: 0;
+    background: none; border: none; border-radius: 7px;
+    color: var(--muted); font-size: 13px; cursor: pointer;
+  }
+  .del:hover { background: #3a2a3c; color: var(--red); }
+  .empty { color: var(--muted); font-size: 13px; margin: 26px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1><span>★</span> bookmarks</h1>
+    <input id="q" type="text" placeholder="Search bookmarks" spellcheck="false" autofocus />
+  </header>
+
+  <div class="bar"><span class="count" id="count"></span></div>
+  <div id="list"></div>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  // The host injects window.dbPage at dom-ready; poll to cover the race.
+  function relayReady(timeoutMs = 8000) {
+    return new Promise((resolve, reject) => {
+      if (window.dbPage) return resolve(window.dbPage);
+      const started = Date.now();
+      const t = setInterval(() => {
+        if (window.dbPage) { clearInterval(t); resolve(window.dbPage); }
+        else if (Date.now() - started > timeoutMs) { clearInterval(t); reject(new Error('host relay not ready')); }
+      }, 50);
+    });
+  }
+
+  let api = null;
+  let all = [];
+
+  const hostOf = (u) => {
+    try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return u; }
+  };
+
+  function render() {
+    const q = $('q').value.trim().toLowerCase();
+    const shown = all
+      .filter((b) => !q || ((b.title || '') + ' ' + b.url).toLowerCase().includes(q))
+      .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    const noun = all.length === 1 ? ' bookmark' : ' bookmarks';
+    $('count').textContent = all.length
+      ? shown.length === all.length ? all.length + noun : shown.length + ' of ' + all.length
+      : '';
+    const box = $('list');
+    if (!shown.length) {
+      const p = document.createElement('p');
+      p.className = 'empty';
+      p.textContent = all.length ? 'Nothing matches that search.' : 'No bookmarks yet. Press the star in the address bar to save a page.';
+      box.replaceChildren(p);
+      return;
+    }
+    box.replaceChildren(...shown.map((b) => {
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.title = b.url;
+      row.innerHTML = '<span class="star">★</span><div class="main">' +
+        '<div class="ttl"></div><div class="host"></div></div>' +
+        '<button class="del" title="Remove bookmark">✕</button>';
+      row.querySelector('.ttl').textContent = b.title || b.url;
+      row.querySelector('.host').textContent = hostOf(b.url);
+      row.addEventListener('click', () => api.call('open', b.url));
+      row.querySelector('.del').addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        all = (await api.call('remove', b.url)) || [];
+        render();
+      });
+      return row;
+    }));
+  }
+
+  // the host calls this when the tool is shown again or a bookmark changes
+  window.__dbRefresh = async () => {
+    if (!api) return;
+    try { all = (await api.call('list')) || []; render(); } catch {}
+  };
+
+  let qT = null;
+  $('q').addEventListener('input', () => {
+    clearTimeout(qT);
+    qT = setTimeout(render, 80);
+  });
+
+  (async () => {
+    try {
+      api = await relayReady();
+      all = (await api.call('list')) || [];
+    } catch (e) { $('count').textContent = 'Load failed: ' + e.message; }
+    render();
+  })();
+</script>
+</body>
+</html>
