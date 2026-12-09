@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard, safeStorage, nativeImage, ClipboardItem, screen, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard, safeStorage, nativeImage, ClipboardItem, screen, powerSaveBlocker } = require('electron');
 
 // Startup tracing: silent unless DB_TRACE=1. Every line carries the process
 // clock (ms since spawn), so phases can be compared across runs.
@@ -827,9 +827,16 @@ ipcMain.handle('settings:get', () => settingsView());
 ipcMain.handle('clip:write', (_e, text) => { copyText(text); return true; });
 // settings page "Check for updates": asks GitHub for the latest published release
 ipcMain.handle('update:check', () => checkForUpdate({ fetch: net.fetch, current: app.getVersion() }));
-ipcMain.handle('settings:set', (_e, patch) => {
-  if (!patch || typeof patch !== 'object') return settingsView();
+// One validator for the settings page and a restored backup: a file must not
+// set fields the page itself cannot write.
+const SETTINGS_PATCH_KEYS = new Set([
+  'searchEngine', 'aiSite', 'sleepMinutes', 'accent',
+  'downloadsUseAbd', 'downloadsPort', 'startup'
+]);
+function sanitizeSettingsPatch(patch, onlyKnown = false) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return {};
   const next = { ...patch };
+  if (onlyKnown) for (const k of Object.keys(next)) if (!SETTINGS_PATCH_KEYS.has(k)) delete next[k];
   // only the reset handler and the prompt write these; a page patch must not
   if ('sitePermissions' in next) delete next.sitePermissions;
   if ('searchEngine' in next && !SEARCH_ENGINES[next.searchEngine]) delete next.searchEngine;
@@ -844,8 +851,16 @@ ipcMain.handle('settings:set', (_e, patch) => {
   }
   if ('accent' in next && !/^#[0-9a-f]{6}$/i.test(String(next.accent))) delete next.accent;
   if ('downloadsUseAbd' in next) next.downloadsUseAbd = !!next.downloadsUseAbd;
-  settings = { ...settings, ...next };
-  saveSettings();
+  if ('startup' in next && !/^(resume|fresh)$/.test(String(next.startup))) delete next.startup;
+  return next;
+}
+
+ipcMain.handle('settings:set', (_e, patch) => {
+  const next = sanitizeSettingsPatch(patch);
+  if (Object.keys(next).length) {
+    settings = { ...settings, ...next };
+    saveSettings();
+  }
   return settingsView();
 });
 
@@ -1797,6 +1812,111 @@ ipcMain.handle('us:save', (_e, scripts) => {
   catch { return false; }
   return true;
 });
+
+// ---------- profile backup ----------
+// A backup carries what is painful to recreate and safe to move: settings,
+// bookmarks and userscripts. Passkeys are sealed to this machine's keyring,
+// cookies are live credentials, and history/tabs are private, so they stay out.
+const BACKUP_APP = 'darkblood';
+const BACKUP_MAX_BYTES = 5 * 1024 * 1024;
+const BACKUP_SETTINGS_KEYS = ['searchEngine', 'aiSite', 'sleepMinutes', 'accent', 'downloadsUseAbd', 'downloadsPort', 'startup'];
+const backupSettingValues = () => Object.fromEntries(
+  BACKUP_SETTINGS_KEYS.filter((k) => k in settings).map((k) => [k, settings[k]])
+);
+const backupPayload = () => {
+  const scripts = usScripts();
+  return {
+    app: BACKUP_APP,
+    version: app.getVersion(),
+    created: new Date().toISOString(),
+    settings: backupSettingValues(),
+    bookmarks: bookmarks.filter((b) => b && typeof b.url === 'string')
+      .slice(0, 10000).map(({ url, title, ts, scrollY }) => ({ url, title, ts, scrollY })),
+    userscripts: (Array.isArray(scripts) ? scripts : []).slice(0, 500)
+  };
+};
+const saveDialog = (owner, opts) => owner ? dialog.showSaveDialog(owner, opts) : dialog.showSaveDialog(opts);
+const openDialog = (owner, opts) => owner ? dialog.showOpenDialog(owner, opts) : dialog.showOpenDialog(opts);
+
+ipcMain.handle('backup:export', async () => {
+  const name = 'darkblood-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+  const r = await saveDialog(BrowserWindow.getFocusedWindow(), {
+    title: 'Export backup',
+    defaultPath: path.join(app.getPath('downloads'), name),
+    filters: [{ name: 'JSON', extensions: ['json'] }]
+  });
+  if (r.canceled || !r.filePath) return { canceled: true };
+  const data = backupPayload();
+  writeFileAtomic(r.filePath, JSON.stringify(data, null, 2));
+  return {
+    canceled: false, file: r.filePath, settings: Object.keys(data.settings).length,
+    bookmarks: data.bookmarks.length, userscripts: data.userscripts.length
+  };
+});
+
+ipcMain.handle('backup:import', async () => {
+  const r = await openDialog(BrowserWindow.getFocusedWindow(), {
+    title: 'Restore backup',
+    properties: ['openFile'],
+    filters: [{ name: 'JSON', extensions: ['json'] }]
+  });
+  if (r.canceled || !r.filePaths?.[0]) return { canceled: true };
+  const file = r.filePaths[0];
+  if (fs.statSync(file).size > BACKUP_MAX_BYTES) throw new Error('backup is larger than 5 MB');
+  let data;
+  try { data = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch { throw new Error('backup is not valid JSON'); }
+  if (!data || data.app !== BACKUP_APP) throw new Error('not a darkblood backup');
+
+  const next = sanitizeSettingsPatch(data.settings, true);
+  if (Object.keys(next).length) {
+    settings = { ...settings, ...next };
+    saveSettings();
+  }
+
+  const isHttp = (u) => typeof u === 'string' && u.length <= 2048 && /^https?:\/\//i.test(u);
+  const haveBm = new Set(bookmarks.map((b) => b && b.url));
+  let addedBm = 0;
+  for (const b of Array.isArray(data.bookmarks) ? data.bookmarks.slice(0, 10000) : []) {
+    if (!b || !isHttp(b.url) || haveBm.has(b.url)) continue;
+    bookmarks.push({
+      url: b.url,
+      title: typeof b.title === 'string' ? b.title.slice(0, 300) : b.url,
+      ts: Number.isFinite(Number(b.ts)) ? Number(b.ts) : Date.now(),
+      scrollY: Number.isFinite(Number(b.scrollY)) ? Math.max(0, Number(b.scrollY)) : 0
+    });
+    haveBm.add(b.url);
+    addedBm++;
+  }
+  if (addedBm) writeJsonSoon('bookmarks.json', bookmarks);
+
+  const stored = usScripts();
+  const scripts = Array.isArray(stored) ? stored : [];
+  const haveUs = new Set(scripts.map((s) => s && s.id));
+  const validScript = (s) => s && typeof s === 'object' &&
+    typeof s.id === 'string' && s.id.length > 0 && s.id.length <= 200 &&
+    typeof s.name === 'string' &&
+    typeof s.code === 'string' && s.code.length <= 500000 &&
+    Array.isArray(s.matches) && s.matches.length <= 200 &&
+    s.matches.every((m) => typeof m === 'string' && m.length <= 500) &&
+    (s.enabled === undefined || typeof s.enabled === 'boolean');
+  let addedUs = 0;
+  for (const s of Array.isArray(data.userscripts) ? data.userscripts.slice(0, 200) : []) {
+    if (!validScript(s) || haveUs.has(s.id)) continue;
+    scripts.push({
+      id: s.id, name: s.name.slice(0, 200), code: s.code,
+      matches: s.matches.slice(0, 200), enabled: s.enabled !== false
+    });
+    haveUs.add(s.id);
+    addedUs++;
+  }
+  if (addedUs) writeFileAtomicKeepBackup(DATA('userscripts.json'), JSON.stringify(scripts, null, 2));
+
+  return {
+    canceled: false, settings: Object.keys(next).length,
+    bookmarks: addedBm, userscripts: addedUs, view: settingsView()
+  };
+});
 ipcMain.handle('us:for-url', (_e, url) => {
   if (!/^https?:\/\//i.test(url || '')) return [];
   const gm = readJson('gmstore.json', {});
@@ -2225,6 +2345,44 @@ ipcMain.handle('dl:clear', () => {
   dlLog = dlLog.filter((d) => d.state === 'progress');   // keep what is still running
   saveDlLog();
   return dlLog;
+});
+
+// Settings -> Privacy. Bookmarks, notes, passkeys and preferences stay; only
+// the chosen data goes. A running transfer stays in the list so its Cancel
+// button does not disappear mid-download.
+ipcMain.handle('privacy:clear', async (_e, cats) => {
+  const wanted = new Set(Array.isArray(cats) ? cats : []);
+  const out = {};
+  const sess = session.fromPartition('persist:main');
+  if (wanted.has('cookies')) {
+    // 'indexdb' is deliberately absent: notes.html keeps the notes and their
+    // images in IndexedDB on this same dbapp origin. Clearing it would erase
+    // notes, and the page promises they stay.
+    await sess.clearStorageData({ storages: [
+      'cookies', 'localstorage', 'serviceworkers',
+      'cachestorage', 'websql', 'filesystem', 'appcache'
+    ] });
+    try { await sess.clearAuthCache(); } catch {}
+    // the saved session-cookie snapshot would put cleared logins back on the
+    // next start; drop it too, or the clear only lasts until the app restarts
+    try { fs.rmSync(COOKIE_FILE(), { force: true }); } catch {}
+    out.cookies = true;
+  }
+  if (wanted.has('cache')) {
+    await sess.clearCache();
+    out.cache = true;
+  }
+  if (wanted.has('history')) {
+    history = [];
+    writeJsonSoon('history.json', history);
+    out.history = true;
+  }
+  if (wanted.has('downloads')) {
+    dlLog = dlLog.filter((d) => d.state === 'progress');
+    saveDlLog();
+    out.downloads = true;
+  }
+  return out;
 });
 
 let chromeExtensions = null;

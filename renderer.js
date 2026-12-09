@@ -2206,6 +2206,24 @@ async function answerPageRequest(webview, kind, req) {
         createTab(req.payload);
         return await reply(true, true);
       }
+      // Privacy / Backup. Clearing history or downloads also refreshes an open
+      // panel; a restore updates the bar and the open Bookmark panel.
+      if (req.op === 'clear-data') {
+        const r = await window.darkblood.privacyClear(req.payload);
+        refreshSide('history');
+        refreshSide('downloads');
+        return await reply(true, r);
+      }
+      if (req.op === 'backup-export') return await reply(true, await window.darkblood.backupExport());
+      if (req.op === 'backup-import') {
+        const r = await window.darkblood.backupImport();
+        if (r && r.view) {
+          applyPrefs(r.view);
+          renderBookmarkBar();
+          refreshSide('bookmarks');
+        }
+        return await reply(true, r);
+      }
       // passkey management: list / pull from the live authenticator / delete
       if (req.op === 'passkey-list') return await reply(true, await window.darkblood.passkeyList());
       if (req.op === 'passkey-refresh') return await reply(true, await window.darkblood.passkeyRefresh());

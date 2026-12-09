@@ -151,6 +151,12 @@ async function main() {
       await shell.eval("typeof navigate === 'function' && !!document.getElementById('btn-star')"));
     check('shell UI is ready', !!ready);
     if (!ready) throw new Error('shell UI did not become ready');
+    // the first guest can still be attaching when the shell script is ready;
+    // navigating before dom-ready throws "WebView must be attached"
+    const guestReady = await waitFor(async () => await shell.eval(
+      "(() => { try { const t = tabs.find((x) => x.id === active); return !!(t && t.webview && t.webview.getWebContentsId()); } catch { return false; } })()"), 10000);
+    check('first tab is ready', !!guestReady);
+    if (!guestReady) throw new Error('first tab did not become ready');
 
     // ---------- bookmarks ----------
     await shell.eval(`navigate('http://127.0.0.1:${srvPort}/page.html').then(() => 'ok')`);
@@ -216,6 +222,44 @@ async function main() {
         const dlEmpty = await waitFor(async () =>
           /No downloads yet/.test(await dl.eval("document.querySelector('.empty') ? document.querySelector('.empty').textContent : ''")));
         check('removing the download shows the empty state', !!dlEmpty);
+      }
+    }
+
+    // ---------- clear browsing data ----------
+    await shell.eval("createTab(new URL('settings.html', location.href).href); 'ok'");
+    const settingsTarget = await waitTarget(cdpPort, 'settings.html', 12000);
+    check('settings page opens', !!settingsTarget);
+    if (settingsTarget) {
+      const settings = await connect(settingsTarget.webSocketDebuggerUrl);
+      try {
+        const ready = await waitFor(async () =>
+          /Installed v/.test(await settings.eval("document.getElementById('upd-status').textContent")), 10000);
+        check('privacy controls are ready', !!ready);
+        const backupReady = await settings.eval(
+          "!!document.getElementById('btn-backup') && !!document.getElementById('btn-restore')");
+        check('backup controls are present', !!backupReady);
+        if (ready) {
+          await settings.eval(
+            "document.getElementById('clear-cookies').checked = false;" +
+            "document.getElementById('clear-cache').checked = false;" +
+            "document.getElementById('clear-history').checked = true; 'ok'");
+          await settings.eval("document.getElementById('btn-clear').click(); 'ok'");
+          await settings.eval("document.getElementById('btn-clear').click(); 'ok'");
+          const status = await waitFor(async () => {
+            const t = await settings.eval("document.getElementById('clear-status').textContent");
+            return /Cleared/.test(t) ? t : '';
+          }, 8000);
+          check('clearing history reports success', !!status, String(status));
+          const clean = await waitFor(() => {
+            try {
+              const list = JSON.parse(fs.readFileSync(path.join(profile, 'history.json'), 'utf8'));
+              return Array.isArray(list) && !list.some((e) => String(e.url).includes('127.0.0.1'));
+            } catch { return false; }
+          }, 8000);
+          check('history.json drops the test page', !!clean);
+        }
+      } finally {
+        settings.close();
       }
     }
   } catch (e) {

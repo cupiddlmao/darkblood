@@ -54,6 +54,12 @@
     border-radius: 8px; padding: 7px 13px; cursor: pointer; font: inherit; white-space: nowrap;
   }
   .btn:hover { border-color: var(--red); color: var(--red); }
+  .opts {
+    display: flex; flex-wrap: wrap; gap: 9px 18px;
+    padding: 0 4px 12px; color: var(--muted); font-size: 13px;
+  }
+  .opts label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+  .note { color: var(--muted); font-size: 12px; min-height: 16px; margin: -2px 0 12px; }
 </style>
 </head>
 <body>
@@ -147,6 +153,27 @@
       <option value="fresh">Start with a fresh tab</option>
     </select>
   </div>
+
+  <div class="field" style="margin-top: 22px">
+    <div class="lbl"><b>Privacy</b><small>Notes keep their IndexedDB store; bookmarks, passkeys and settings stay</small></div>
+    <button id="btn-clear" class="btn">Clear data</button>
+  </div>
+  <div class="opts">
+    <label><input id="clear-cookies" type="checkbox" checked /> Cookies and most site data</label>
+    <label><input id="clear-cache" type="checkbox" checked /> Cache</label>
+    <label><input id="clear-history" type="checkbox" /> History</label>
+    <label><input id="clear-downloads" type="checkbox" /> Downloads list</label>
+  </div>
+  <div id="clear-status" class="note"></div>
+
+  <div class="field">
+    <div class="lbl"><b>Backup</b><small>Settings, bookmarks and userscripts. No passkeys, cookies or tabs.</small></div>
+    <div class="inline">
+      <button id="btn-backup" class="btn">Export</button>
+      <button id="btn-restore" class="btn">Restore</button>
+    </div>
+  </div>
+  <div id="backup-status" class="note"></div>
 
   <div class="field" style="margin-top: 22px">
     <div class="lbl"><b>Site permissions</b><small id="perm-count"></small></div>
@@ -285,6 +312,81 @@
   $('f-abd').addEventListener('change', () => save({ downloadsUseAbd: $('f-abd').checked }));
   $('f-port').addEventListener('change', () => save({ downloadsPort: $('f-port').value }));
   $('f-startup').addEventListener('change', () => save({ startup: $('f-startup').value }));
+
+  // Clear browsing data: the second click confirms. The arm is disarmed after
+  // a few seconds, so a stray click later cannot clear anything.
+  let clearArm = 0;
+  function disarmClear() {
+    clearTimeout(clearArm);
+    clearArm = 0;
+    $('btn-clear').textContent = 'Clear data';
+  }
+  $('btn-clear').addEventListener('click', async () => {
+    if (!api) return;
+    const cats = [];
+    if ($('clear-cookies').checked) cats.push('cookies');
+    if ($('clear-cache').checked) cats.push('cache');
+    if ($('clear-history').checked) cats.push('history');
+    if ($('clear-downloads').checked) cats.push('downloads');
+    if (!cats.length) { $('clear-status').textContent = 'Pick at least one item.'; return; }
+    if (!clearArm) {
+      $('btn-clear').textContent = 'Click again to confirm';
+      $('clear-status').textContent = 'Will clear: ' + cats.join(', ') + '.';
+      clearArm = setTimeout(disarmClear, 4000);
+      return;
+    }
+    clearTimeout(clearArm);
+    clearArm = 0;
+    $('btn-clear').disabled = true;
+    $('btn-clear').textContent = 'Clearing…';
+    try {
+      const r = await api.call('clear-data', cats);
+      const done = [];
+      if (r && r.cookies) done.push('cookies and site data');
+      if (r && r.cache) done.push('cache');
+      if (r && r.history) done.push('history');
+      if (r && r.downloads) done.push('downloads list');
+      $('clear-status').textContent = done.length ? 'Cleared ' + done.join(', ') + '.' : 'Nothing was selected.';
+      say('Browsing data cleared');
+    } catch (e) {
+      $('clear-status').textContent = 'Clear failed: ' + e.message;
+    } finally {
+      $('btn-clear').disabled = false;
+      disarmClear();
+    }
+  });
+
+  $('btn-backup').addEventListener('click', async () => {
+    if (!api) return;
+    $('btn-backup').disabled = true;
+    try {
+      const r = await api.call('backup-export');
+      if (r && !r.canceled) {
+        $('backup-status').textContent = 'Saved ' + (r.bookmarks || 0) + ' bookmarks and ' +
+          (r.userscripts || 0) + ' userscripts.';
+        say('Backup saved');
+      }
+    } catch (e) {
+      $('backup-status').textContent = 'Export failed: ' + e.message;
+    } finally { $('btn-backup').disabled = false; }
+  });
+
+  $('btn-restore').addEventListener('click', async () => {
+    if (!api) return;
+    $('btn-restore').disabled = true;
+    try {
+      const r = await api.call('backup-import');
+      if (r && !r.canceled) {
+        if (r.view) apply(r.view);
+        $('backup-status').textContent = 'Restored ' + (r.bookmarks || 0) + ' bookmarks, ' +
+          (r.userscripts || 0) + ' userscripts and ' + (r.settings || 0) + ' settings.';
+        say('Backup restored');
+        renderScripts();
+      }
+    } catch (e) {
+      $('backup-status').textContent = 'Restore failed: ' + e.message;
+    } finally { $('btn-restore').disabled = false; }
+  });
 
   $('perm-reset').addEventListener('click', async () => {
     if (!api) return;
