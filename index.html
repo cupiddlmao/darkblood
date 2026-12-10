@@ -216,6 +216,21 @@
   </div>
   <div id="shot-region" hidden><div id="shot-sel" hidden></div></div>
 
+  <!-- small floating panel: Downloads, History and Bookmarks over the page -->
+  <aside id="pop-panel" hidden role="dialog" aria-label="Browser panel">
+    <div id="pop-head">
+      <span id="pop-title">Downloads</span>
+      <button id="pop-close" title="Close (Esc)">✕</button>
+    </div>
+    <div id="pop-tabs" role="tablist">
+      <button data-pop="downloads" role="tab">Downloads</button>
+      <button data-pop="history" role="tab">History</button>
+      <button data-pop="bookmarks" role="tab">Bookmarks</button>
+    </div>
+    <div id="pop-body"></div>
+    <div id="pop-grip" title="Resize"></div>
+  </aside>
+
   <!-- find in page -->
   <div id="findbar">
     <input id="find-input" type="text" placeholder="Find in page" />

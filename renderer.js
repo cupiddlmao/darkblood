@@ -1219,13 +1219,62 @@ async function navigate(input) {
 $('btn-new-tab').addEventListener('click', () => createTab());
 $('btn-scripts').addEventListener('click', () => createTab(SCRIPTS_URL));
 $('btn-settings').addEventListener('click', () => createTab(PRIVATE ? SETTINGS_URL + '?private=1' : SETTINGS_URL));
-$('btn-history')?.addEventListener('click', () => createTab(HISTORY_URL));
+$('btn-history')?.addEventListener('click', (e) => togglePop('history', e.currentTarget));
 $('btn-side-ai').addEventListener('click', () => toggleSide('ai'));
-$('btn-side-bookmarks').addEventListener('click', () => toggleSide('bookmarks'));
+$('btn-side-bookmarks').addEventListener('click', (e) => togglePop('bookmarks', e.currentTarget));
 $('btn-notes').addEventListener('click', () => toggleSide('notes'));
-$('btn-side-history').addEventListener('click', () => toggleSide('history'));
-$('btn-side-downloads').addEventListener('click', () => toggleSide('downloads'));
+$('btn-side-history').addEventListener('click', (e) => togglePop('history', e.currentTarget));
+$('btn-side-downloads').addEventListener('click', (e) => togglePop('downloads', e.currentTarget));
 $('side-close').addEventListener('click', closeSide);
+
+// the floating panel's own controls
+$('pop-close').addEventListener('click', closePop);
+$('pop-tabs').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-pop]');
+  if (b) showPop(b.dataset.pop, b);
+});
+// clicking the page (a guest) never reaches this window, so main reports guest
+// focus; a guest that is not one of the panel's pages means "outside"
+window.darkblood?.onGuestFocus?.((wcId) => {
+  if (!popOpen) return;
+  for (const tool of POP_TOOLS) {
+    const wv = sideViews.get(tool);
+    try { if (wv && wv.getWebContentsId() === Number(wcId)) return; } catch {}
+  }
+  closePop();
+});
+document.addEventListener('pointerdown', (e) => {
+  if ($('pop-panel').hidden) return;
+  if ($('pop-panel').contains(e.target)) return;
+  // these buttons toggle the panel themselves; closing first would reopen it
+  if (e.target.closest && (e.target.closest('#side-rail button') || e.target.closest('#btn-history'))) return;
+  closePop();
+}, true);
+
+// drag the bottom-right corner; the size is remembered for the next opening
+$('pop-grip').addEventListener('pointerdown', (e) => {
+  const grip = e.currentTarget, panel = $('pop-panel');
+  const sx = e.clientX, sy = e.clientY, sw = panel.offsetWidth, sh = panel.offsetHeight;
+  grip.setPointerCapture(e.pointerId);
+  document.body.classList.add('pop-resizing');
+  const move = (ev) => {
+    panel.style.width = popClamp(sw + ev.clientX - sx, 360, Math.min(560, innerWidth - 16)) + 'px';
+    panel.style.height = popClamp(sh + ev.clientY - sy, 420, Math.min(680, innerHeight - 16)) + 'px';
+  };
+  const end = () => {
+    grip.removeEventListener('pointermove', move);
+    grip.removeEventListener('pointerup', end);
+    grip.removeEventListener('pointercancel', end);
+    document.body.classList.remove('pop-resizing');
+    if (!panel.hidden) {
+      localStorage.setItem('pop-size', JSON.stringify({ w: panel.offsetWidth, h: panel.offsetHeight }));
+      placePop(null);
+    }
+  };
+  grip.addEventListener('pointermove', move);
+  grip.addEventListener('pointerup', end);
+  grip.addEventListener('pointercancel', end);
+});
 
 // drag the panel's right edge to resize it; pointer capture keeps the drag
 // alive even when the cursor crosses the page's webview
@@ -1280,6 +1329,11 @@ function runShortcut(act) {
     window.darkblood?.mpvOpen?.(navWcId(t))?.catch?.(() => {});
   }
   else if (act === 'shift+s') openShotMenu();
+  else if (act === 'escape') {
+    // a page's own key stream (main forwards Escape from a guest)
+    if (!$('shot-menu').hidden) closeShotMenu();
+    closePop();
+  }
   else if (act === 'shift+a') toggleTabSearch();
   else if (act === 'f') openFind();
   else if (act === '0') resetZoom();
@@ -1302,6 +1356,9 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.key === 'Escape' && !$('shot-menu').hidden) {
     e.preventDefault(); closeShotMenu(); return;
+  }
+  if (e.key === 'Escape' && !$('pop-panel').hidden) {
+    e.preventDefault(); closePop(); return;
   }
   if (e.key === 'Escape' && !$('tab-search').hidden) {
     e.preventDefault(); closeTabSearch(); return;
@@ -1852,8 +1909,13 @@ const SIDE_TOOLS = {
   // the AI tool loads a public chat site, not a dbapp page (see aiHome)
   ai:        { title: 'AI chat',   url: '' }
 };
+// Downloads, History and Bookmarks open in a small floating panel over the
+// page; Notes and AI keep the wider docked panel.
+const POP_TOOLS = ['downloads', 'history', 'bookmarks'];
+const POP_DEFAULT = { w: 400, h: 520 };
 const sideViews = new Map();
 let sideOpen = '';
+let popOpen = '';
 
 function sideWebview(name, url) {
   const kept = sideViews.get(name);
@@ -1871,7 +1933,7 @@ function sideWebview(name, url) {
   } else {
     wv.src = url || SIDE_TOOLS[name].url;
   }
-  $('side-body').appendChild(wv);
+  (POP_TOOLS.includes(name) ? $('pop-body') : $('side-body')).appendChild(wv);
   sideViews.set(name, wv);
   // these pages have no preload, so their privileged calls go through the same
   // relay the tab versions use (see attachPageRelay)
@@ -1888,7 +1950,7 @@ function sideGo(wv, url) {
 // ask a kept tool page to reread its data; History and Downloads opt in with
 // __dbRefresh. Never run page-defined code on the public AI site.
 function refreshSide(name) {
-  if (name === 'ai' || sideOpen !== name) return;
+  if (name === 'ai' || (sideOpen !== name && popOpen !== name)) return;
   const wv = sideViews.get(name);
   if (!wv) return;
   try { wv.executeJavaScript('window.__dbRefresh && window.__dbRefresh()', false).catch(() => {}); } catch {}
@@ -1896,6 +1958,7 @@ function refreshSide(name) {
 
 function showSide(name, url) {
   if (!SIDE_TOOLS[name]) return null;
+  closePop();   // only one panel at a time
   // unhide first: a webview that is created inside a display:none panel does
   // not attach its guest until the panel is shown
   $('side-panel').hidden = false;
@@ -1925,6 +1988,84 @@ function closeSide() {
 function toggleSide(name) {
   if (sideOpen === name) closeSide();
   else showSide(name);
+}
+
+/* ---------- floating panel: Downloads / History / Bookmarks ---------- */
+
+const popClamp = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(n) || 0)));
+
+function savedPopSize() {
+  try {
+    const s = JSON.parse(localStorage.getItem('pop-size') || '');
+    if (s && Number.isFinite(s.w) && Number.isFinite(s.h)) {
+      return { w: popClamp(s.w, 360, 560), h: popClamp(s.h, 420, 680) };
+    }
+  } catch {}
+  return { ...POP_DEFAULT };
+}
+
+function applyPopSize() {
+  const s = savedPopSize();
+  $('pop-panel').style.width = s.w + 'px';
+  $('pop-panel').style.height = s.h + 'px';
+}
+
+// keep the rectangle on screen, preferably next to the button that opened it
+function placePop(anchor) {
+  const p = $('pop-panel');
+  const w = p.offsetWidth || POP_DEFAULT.w;
+  const h = p.offsetHeight || POP_DEFAULT.h;
+  let x = 56, y = 92;
+  let r = null;
+  try { r = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : null; } catch {}
+  if (r && r.width) { x = Math.round(r.right + 10); y = Math.round(r.top); }
+  x = Math.max(8, Math.min(x, innerWidth - w - 8));
+  y = Math.max(8, Math.min(y, innerHeight - h - 8));
+  p.style.left = x + 'px';
+  p.style.top = y + 'px';
+}
+
+function showPop(name, anchor) {
+  if (!SIDE_TOOLS[name] || !POP_TOOLS.includes(name)) return null;
+  // Notes and AI must not stay open behind the floating panel
+  $('side-panel').hidden = true;
+  $('ai-ask').hidden = true;
+  sideOpen = '';
+  // the last panel used is the floating one, not the docked page behind it
+  localStorage.setItem('side-tool', '');
+  const panel = $('pop-panel');
+  const wasHidden = panel.hidden;
+  panel.hidden = false;   // unhide before a new webview is created, so its guest attaches
+  applyPopSize();
+  if (wasHidden) placePop(anchor);
+  for (const [tool, wv] of sideViews) {
+    if (POP_TOOLS.includes(tool)) wv.classList.toggle('hidden', tool !== name);
+  }
+  const wv = sideWebview(name);
+  wv.classList.remove('hidden');
+  popOpen = name;
+  refreshSide(name);
+  $('pop-title').textContent = SIDE_TOOLS[name].title;
+  for (const b of document.querySelectorAll('#pop-tabs button')) b.classList.toggle('on', b.dataset.pop === name);
+  for (const btn of document.querySelectorAll('#side-rail button')) btn.classList.toggle('on', btn.dataset.tool === name);
+  localStorage.setItem('pop-tool', name);
+  return wv;
+}
+
+function closePop() {
+  const panel = $('pop-panel');
+  if (panel.hidden && !popOpen) return;
+  panel.hidden = true;
+  popOpen = '';
+  for (const b of document.querySelectorAll('#pop-tabs button')) b.classList.remove('on');
+  for (const btn of document.querySelectorAll('#side-rail button')) {
+    if (POP_TOOLS.includes(btn.dataset.tool)) btn.classList.remove('on');
+  }
+}
+
+function togglePop(name, anchor) {
+  if (popOpen === name) closePop();
+  else showPop(name, anchor);
 }
 
 /* ---------- AI chat panel ---------- */
@@ -2254,7 +2395,10 @@ function applyPrefs(view) {
 
 // restore the last tool; after prefs, because the AI tool reads aiSite from it
 const savedSideTool = localStorage.getItem('side-tool');
-if (savedSideTool && SIDE_TOOLS[savedSideTool]) showSide(savedSideTool);
+const savedPopTool = localStorage.getItem('pop-tool');
+if (savedSideTool && SIDE_TOOLS[savedSideTool] && !POP_TOOLS.includes(savedSideTool)) showSide(savedSideTool);
+// the last floating panel he used comes back, at the remembered size
+else if (savedPopTool && POP_TOOLS.includes(savedPopTool)) showPop(savedPopTool);
 // before 'side-tool' existed only Notes could be open; honour that once, not
 // every start (closeSide writes '' and ends the fallback)
 else if (savedSideTool === null && localStorage.getItem('notes-open') === '1') showSide('notes');

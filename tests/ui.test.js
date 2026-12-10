@@ -317,6 +317,40 @@ async function main() {
       }
     }
 
+    // ---------- the floating panel ----------
+    const popBox = await shell.eval(`(() => {
+      const r = document.getElementById('pop-panel').getBoundingClientRect();
+      return { w: r.width, h: r.height, winW: innerWidth, winH: innerHeight,
+        hidden: document.getElementById('pop-panel').hidden };
+    })()`);
+    check('the panel is a small floating rectangle',
+      popBox && !popBox.hidden && popBox.w >= 380 && popBox.w <= 560 &&
+      popBox.h >= 480 && popBox.h <= 680 && popBox.w <= popBox.winW * 0.75,
+      JSON.stringify(popBox));
+    const pageWidthOpen = await shell.eval("document.getElementById('views').getBoundingClientRect().width");
+    await shell.eval("document.getElementById('pop-close').click(); 'ok'");
+    const pageWidthClosed = await shell.eval("document.getElementById('views').getBoundingClientRect().width");
+    check('the panel does not resize the page',
+      Math.abs(pageWidthOpen - pageWidthClosed) < 2, pageWidthOpen + ' vs ' + pageWidthClosed);
+
+    await shell.eval("document.getElementById('btn-side-downloads').click(); 'ok'");
+    await shell.eval("document.querySelector('#pop-tabs button[data-pop=\"history\"]').click(); 'ok'");
+    const popTab = await shell.eval("document.querySelector('#pop-tabs button.on')?.dataset.pop");
+    const popTitle = await shell.eval("document.getElementById('pop-title').textContent");
+    check('the panel switches to History', popTab === 'history' && popTitle === 'History', String(popTab) + ' / ' + String(popTitle));
+
+    await shell.eval("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); 'ok'");
+    const escClosed = await waitFor(async () => await shell.eval("document.getElementById('pop-panel').hidden"), 4000);
+    check('Escape closes the panel', !!escClosed);
+
+    await shell.eval("document.getElementById('btn-side-downloads').click(); 'ok'");
+    await shell.eval("document.getElementById('btn-side-downloads').click(); 'ok'");
+    check('the same button closes the panel', !!await shell.eval("document.getElementById('pop-panel').hidden"));
+
+    await shell.eval("document.getElementById('btn-side-bookmarks').click(); 'ok'");
+    await shell.eval("document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); 'ok'");
+    check('a click outside closes the panel', !!await shell.eval("document.getElementById('pop-panel').hidden"));
+
     // ---------- PDF viewer ----------
     await shell.eval(`navigate('http://127.0.0.1:${srvPort}/sample.pdf').then(() => 'ok').catch(() => 'ok')`);
     const pdfUrl = await waitFor(async () => {
@@ -355,9 +389,10 @@ async function main() {
       const newestShot = (skip) => {
         try {
           const list = fs.readdirSync(shotDir)
-            .filter((f) => /^darkblood-\d{8}-\d{6}(-\d+)?\.png$/.test(f)).sort();
-          const last = list.length ? path.join(shotDir, list[list.length - 1]) : null;
-          return last && last !== skip ? last : null;
+            .filter((f) => /^darkblood-\d{8}-\d{6}(-\d+)?\.png$/.test(f))
+            .map((f) => path.join(shotDir, f))
+            .filter((f) => f !== skip);
+          return list.length ? list[list.length - 1] : null;
         } catch { return null; }
       };
       await shell.eval("window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, shiftKey: true })); 'ok'");
@@ -377,9 +412,13 @@ async function main() {
       await waitFor(async () =>
         (await shell.eval("(tabs.find((x) => x.id === active) || {}).title || ''")) === 'Tall Page', 10000);
       await shell.eval("window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, shiftKey: true })); 'ok'");
-      await shell.eval("document.querySelector('#shot-menu button[data-shot=\"full\"]').click(); 'ok'");
+      const picker2 = await waitFor(async () =>
+        await shell.eval("!document.getElementById('shot-menu').hidden"), 5000);
+      check('the picker opens on the tall page', !!picker2);
+      if (picker2) await shell.eval("document.querySelector('#shot-menu button[data-shot=\"full\"]').click(); 'ok'");
       const fullShot = await waitFor(() => newestShot(visibleShot), 15000);
-      check('a full-page screenshot is saved', !!fullShot, 'no file');
+      const shotToast = await shell.eval("document.querySelector('.host-toast') ? document.querySelector('.host-toast').textContent : ''");
+      check('a full-page screenshot is saved', !!fullShot, 'no file; toast: ' + String(shotToast));
       if (fullShot) {
         const size = pngSize(fullShot);
         check('the full-page mode reaches the capture', !!size && size.width === 400 && size.height === 1200, JSON.stringify(size));
@@ -528,7 +567,7 @@ async function main() {
     // ---------- AB Download Manager row and retry ----------
     // the settings tab took the focus and hid the panel: show it again so its
     // relay answers and the list is live before we read the row
-    await shell.eval("if (document.getElementById('side-panel').hidden) document.getElementById('btn-side-downloads').click(); 'ok'");
+    await shell.eval("if (document.getElementById('pop-panel').hidden) document.getElementById('btn-side-downloads').click(); 'ok'");
     await shell.eval(`navigate('http://127.0.0.1:${srvPort}/file2.bin').then(() => 'ok').catch(() => 'ok')`);
     // the panel's own 1.2 s timer is paused while the window is not shown, so
     // ask it to reread the list before each read and click

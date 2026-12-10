@@ -3127,6 +3127,12 @@ function wireGuest(contents, opts = {}) {
   // display sleep: per-tab playback tracking (media events, navigation, crash
   // and close all release the blocker)
   mediaSleep.attach(contents);
+  // a click in a page moves focus out of the shell; the floating panel uses
+  // this as "clicked outside" (page clicks never reach the shell's DOM)
+  contents.on('focus', () => {
+    const host = contents.hostWebContents;
+    if (host && !host.isDestroyed()) host.send('guest-focus', contents.id);
+  });
   contents.on('devtools-opened', () => detachAuthenticator(contents));
   contents.on('devtools-closed', () => attachAuthenticator(contents));
   // no allowpopups route existed before: every open request now reaches main,
@@ -3176,6 +3182,12 @@ function wireGuest(contents, opts = {}) {
     }, 800);
   });
   contents.on('before-input-event', (event, input) => {
+    // Escape inside a page must still close the shell's floating panels. The
+    // page keeps the key (no preventDefault): it may have its own dialog.
+    if (input.type === 'keyDown' && input.key === 'Escape') {
+      const host = contents.hostWebContents;
+      if (host && !host.isDestroyed()) host.send('shortcut', 'escape');
+    }
     // F11 in a guest never reaches the shell's keydown handler, so toggle the
     // embedding window from the guest's own input stream
     if (input.type === 'keyDown' && input.key === 'F11') {

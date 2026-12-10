@@ -124,10 +124,21 @@
     }));
   }
 
+  // a slow list can land after a newer one: only the newest answer may render,
+  // or an old empty list would blank a row that just arrived
+  let loadSeq = 0;
+  async function load() {
+    const seq = ++loadSeq;
+    const list = (await api.call('list')) || [];
+    if (seq !== loadSeq) return;
+    all = list;
+    render();
+  }
+
   // the host calls this when the tool is shown again or a bookmark changes
   window.__dbRefresh = async () => {
     if (!api) return;
-    try { all = (await api.call('list')) || []; render(); } catch {}
+    try { await load(); } catch {}
   };
 
   let qT = null;
@@ -139,7 +150,7 @@
   (async () => {
     try {
       api = await relayReady();
-      all = (await api.call('list')) || [];
+      await load();
     } catch (e) { $('count').textContent = 'Load failed: ' + e.message; }
     render();
   })();
