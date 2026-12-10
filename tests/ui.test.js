@@ -168,6 +168,12 @@ async function main() {
     } else if (req.url === '/sample.pdf') {
       res.writeHead(200, { 'content-type': 'application/pdf', 'content-length': pdf.length });
       res.end(pdf);
+    } else if (req.url === '/login.html') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><title>Login Page</title>' +
+        '<form><input name="email" type="email" autocomplete="username">' +
+        '<input name="password" type="password" autocomplete="current-password">' +
+        '<button>Sign in</button></form>');
     } else if (req.url === '/tall.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><title>Tall Page</title><body style="margin:0">' +
@@ -249,6 +255,30 @@ async function main() {
       "(() => { try { const t = tabs.find((x) => x.id === active); return !!(t && t.webview && t.webview.getWebContentsId()); } catch { return false; } })()"), 10000);
     check('first tab is ready', !!guestReady);
     if (!guestReady) throw new Error('first tab did not become ready');
+
+    // ---------- Proton Pass (only when the extension is fetched) ----------
+    const ppDir = path.join(ROOT, 'extensions', 'proton-pass');
+    const hasPP = fs.existsSync(path.join(ppDir, 'manifest.json'));
+    if (hasPP) {
+      // Electron 45 does not inject extension content scripts into <webview>
+      // guests (checked with a two-line MV3 content script too), so the in-page
+      // autofill icon cannot appear in a tab. The extension, its popup and its
+      // pages load; the browser side is ready for the day tabs move off
+      // <webview>.
+      await shell.eval("createTab('chrome-extension://ghmbeldphafepmbegfdlkpapadhbakde/popup.html'); 'ok'");
+      const ppUrl = await waitFor(async () => {
+        const u = await shell.eval("(() => { try { const t = tabs.find((x) => x.id === active); return t.webview.getURL(); } catch { return ''; } })()");
+        return /^chrome-extension:\/\//.test(String(u)) ? u : '';
+      }, 15000);
+      check('the Proton Pass popup opens', !!ppUrl, String(ppUrl));
+      const ppText = await waitFor(async () => {
+        const t = await shell.eval("(() => { try { const t = tabs.find((x) => x.id === active); return t.webview.executeJavaScript('document.body.innerText.slice(0, 300)').catch(() => ''); } catch (e) { return ''; } })()");
+        return /Proton|Sign in/i.test(String(t)) ? t : '';
+      }, 10000);
+      check('the popup shows the Proton Pass sign-in', !!ppText, String(ppText).slice(0, 80));
+    } else {
+      console.log('skip Proton Pass checks (extensions/proton-pass is not fetched)');
+    }
 
     // ---------- bookmarks ----------
     await shell.eval(`navigate('http://127.0.0.1:${srvPort}/page.html').then(() => 'ok')`);
@@ -531,6 +561,10 @@ async function main() {
         const ready = await waitFor(async () =>
           /Installed v/.test(await settings.eval("document.getElementById('upd-status').textContent")), 10000);
         check('privacy controls are ready', !!ready);
+        if (hasPP) {
+          const ppState = await settings.eval("document.getElementById('pp-state').textContent");
+          check('Settings shows Proton Pass loaded', /Loaded/.test(String(ppState)), String(ppState));
+        }
         const backupReady = await settings.eval(
           "!!document.getElementById('btn-backup') && !!document.getElementById('btn-restore')");
         check('backup controls are present', !!backupReady);

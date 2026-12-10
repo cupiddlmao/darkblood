@@ -92,6 +92,13 @@
   </div>
 
   <div class="field">
+    <div class="lbl"><b>Proton Pass</b><small id="pp-state">Not checked yet</small></div>
+    <div class="opts" style="padding: 0 4px">
+      <label><input id="f-proton" type="checkbox" /> Load the Proton Pass extension (autofill and save logins)</label>
+    </div>
+  </div>
+
+  <div class="field">
     <div class="lbl"><b>mpv</b><small>Right-click a video or a video link to open it in mpv</small></div>
     <div class="inline">
       <input id="f-mpv" type="text" spellcheck="false" style="width: 250px" placeholder="mpv" />
@@ -302,6 +309,13 @@
     $('f-engine').value = v.searchEngine || 'ddg';
     $('f-ai').value = v.aiSite || 'chatgpt';
     $('f-sleep').value = v.sleepMinutes ?? 15;
+    const pp = v.protonPass || {};
+    $('f-proton').checked = pp.enabled !== false;
+    $('pp-state').textContent = pp.enabled === false
+      ? 'Off \u2014 logins will not autofill'
+      : pp.loaded
+        ? 'Loaded, version ' + (pp.version || 'unknown')
+        : 'Not loaded: ' + (pp.error || pp.reason || 'unknown reason');
     $('f-mpv').value = v.mpvPath || 'mpv';
     $('f-mpvargs').value = v.mpvArgs || '';
     $('f-mpvkey').checked = !!v.mpvShortcut;
@@ -339,6 +353,7 @@
   $('f-engine').addEventListener('change', () => save({ searchEngine: $('f-engine').value }));
   $('f-ai').addEventListener('change', () => save({ aiSite: $('f-ai').value }));
   $('f-sleep').addEventListener('change', () => save({ sleepMinutes: $('f-sleep').value }));
+  $('f-proton').addEventListener('change', () => save({ protonPass: $('f-proton').checked }));
   $('f-mpv').addEventListener('change', () => save({ mpvPath: $('f-mpv').value }));
   $('f-mpvargs').addEventListener('change', () => save({ mpvArgs: $('f-mpvargs').value }));
   $('f-mpvkey').addEventListener('change', () => save({ mpvShortcut: $('f-mpvkey').checked }));

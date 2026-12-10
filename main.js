@@ -34,6 +34,7 @@ const { isGoogleUrl } = require('./lib/google-host.js');
 const { createMediaSleepTracker } = require('./lib/media-sleep.js');
 const { openInMpv, isMpvUrl, isVideoFileUrl, usableVideoAddress, copyableVideoAddress } = require('./lib/mpv.js');
 const { saveShot } = require('./lib/screenshot.js');
+const { PROTON_PASS_ID, loadForSession, installPolyfill } = require('./lib/extensions.js');
 const { spawn } = require('child_process');
 trace('boot:requires-done');
 // electron-chrome-extensions touches guest webContents that may already be
@@ -864,6 +865,7 @@ const SETTINGS_DEFAULTS = {
   downloadsUseAbd: true,     // hand downloads to AB Download Manager
   downloadsPort: 15151,      // AB DM REST port
   startup: 'resume',         // 'resume' saved session | 'fresh' new tab
+  protonPass: true,          // load the real Proton Pass extension in the normal session
   mpvPath: 'mpv',            // command used for "open video in mpv"
   mpvArgs: '',               // extra arguments before the address
   mpvShortcut: false,        // Ctrl+Shift+M opens the page video in mpv
@@ -904,6 +906,7 @@ const settingsView = () => {
   return {
     ...settings, searchUrl: eng.url, searchName: eng.name,
     sitePermissions: normalizeSitePermissions(settings.sitePermissions),
+    protonPass: { ...protonPass },
     version: app.getVersion(), keyring: keyringStatus()
   };
 };
@@ -919,7 +922,7 @@ ipcMain.handle('update:check', () => checkForUpdate({ fetch: net.fetch, current:
 const SETTINGS_PATCH_KEYS = new Set([
   'searchEngine', 'aiSite', 'sleepMinutes', 'accent',
   'downloadsUseAbd', 'downloadsPort', 'startup',
-  'mpvPath', 'mpvArgs', 'mpvShortcut', 'screenshotDir'
+  'mpvPath', 'mpvArgs', 'mpvShortcut', 'screenshotDir', 'protonPass'
 ]);
 function sanitizeSettingsPatch(patch, onlyKnown = false) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return {};
@@ -943,6 +946,7 @@ function sanitizeSettingsPatch(patch, onlyKnown = false) {
   if ('mpvPath' in next) next.mpvPath = String(next.mpvPath || '').trim().slice(0, 400) || 'mpv';
   if ('mpvArgs' in next) next.mpvArgs = String(next.mpvArgs || '').slice(0, 400);
   if ('mpvShortcut' in next) next.mpvShortcut = !!next.mpvShortcut;
+  if ('protonPass' in next) next.protonPass = !!next.protonPass;
   if ('screenshotDir' in next) {
     const d = String(next.screenshotDir || '').trim();
     next.screenshotDir = d && path.isAbsolute(d) ? d : path.join(app.getPath('pictures'), 'darkblood');
@@ -950,11 +954,13 @@ function sanitizeSettingsPatch(patch, onlyKnown = false) {
   return next;
 }
 
-ipcMain.handle('settings:set', (_e, patch) => {
+ipcMain.handle('settings:set', async (_e, patch) => {
   const next = sanitizeSettingsPatch(patch);
   if (Object.keys(next).length) {
     settings = { ...settings, ...next };
     saveSettings();
+    // the Proton Pass switch takes effect at once, not after a restart
+    if ('protonPass' in next) await applyProtonPass(settings.protonPass);
   }
   return settingsView();
 });
@@ -2323,6 +2329,43 @@ ipcMain.handle('notes:image', async (_e, url) => {
 const EXT_DIR = () => path.join(app.getPath('userData'), 'extensions');
 const extensions = new Map();   // id -> Extension
 
+// ---------- Proton Pass (real extension, normal session only) ----------
+// The vault stays inside Proton's extension. darkblood only loads the Chrome
+// Web Store build and adds the Chrome APIs it needs; no password is kept here.
+const PROTON_PASS_DIR = path.join(__dirname, 'extensions', 'proton-pass');
+let normalSession = null;   // persist:main; private windows use their own session
+let protonPass = { enabled: true, loaded: false, skipped: false, reason: '', version: '', error: '' };
+
+async function applyProtonPass(enabled) {
+  const on = !!enabled;
+  if (!normalSession) { protonPass = { ...protonPass, enabled: on }; return protonPass; }
+  const ses = normalSession;
+  if (!on) {
+    const have = ses.extensions && ses.extensions.getExtension ? ses.extensions.getExtension(PROTON_PASS_ID) : null;
+    if (have) {
+      try { await ses.extensions.removeExtension(have.id); console.log('[proton-pass] unloaded'); }
+      catch (e) { console.log('[proton-pass] unload failed:', e.message); }
+    }
+    protonPass = { enabled: false, loaded: false, skipped: true, reason: 'off in Settings', version: '', error: '' };
+    return protonPass;
+  }
+  const r = await loadForSession(ses, {
+    dir: PROTON_PASS_DIR,
+    enabled: true,
+    log: (m) => console.log(m)
+  });
+  protonPass = {
+    enabled: true,
+    loaded: !!r.ok,
+    skipped: !!r.skipped,
+    reason: r.reason || '',
+    version: r.version || '',
+    error: r.error || ''
+  };
+  if (!r.ok) console.log('[proton-pass] not loaded: ' + (r.error || r.reason));
+  return protonPass;
+}
+
 async function loadAllExtensions() {
   const tExt = process.uptime() * 1000;
   trace('ext:start');
@@ -3127,6 +3170,9 @@ function wireGuest(contents, opts = {}) {
   // display sleep: per-tab playback tracking (media events, navigation, crash
   // and close all release the blocker)
   mediaSleep.attach(contents);
+  // Proton Pass needs a few missing Chrome APIs in its own pages (popup,
+  // settings); normal web pages are left alone
+  installPolyfill(contents, PROTON_PASS_ID);
   // a click in a page moves focus out of the shell; the floating panel uses
   // this as "clicked outside" (page clicks never reach the shell's DOM)
   contents.on('focus', () => {
@@ -3268,10 +3314,13 @@ app.whenReady().then(async () => {
   // the session must exist (and its webRequest listeners must be registered)
   // before any tab can navigate; creating it costs a few ms and is not optional
   const mainSession = session.fromPartition('persist:main');
+  normalSession = mainSession;   // the only session Proton Pass may load into
   initPermissions(session.defaultSession);
   initPermissions(mainSession);
   initShields(mainSession);
   loadAllExtensions();
+  await applyProtonPass(settings.protonPass);
+  trace('extensions:proton-pass');
   wireDownloads(session.defaultSession);
   wireDownloads(mainSession);
 

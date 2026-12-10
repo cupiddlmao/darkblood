@@ -1,6 +1,10 @@
 # dependencies — huge binaries, must never be committed
 node_modules/
 
+# Proton Pass extension (28 MB, GPLv3): fetched with
+# scripts/fetch-proton-pass.js, never committed
+extensions/proton-pass/
+
 # local logs & scratch
 *.log
 npm-debug.log*
