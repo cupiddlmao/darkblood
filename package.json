@@ -5,7 +5,7 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node tests/store.test.js && node tests/update.test.js && node tests/security.test.js && node tests/permissions.test.js && node tests/gmxhr.test.js && node tests/media-sleep.test.js && node tests/mpv.test.js",
+    "test": "node tests/store.test.js && node tests/update.test.js && node tests/security.test.js && node tests/permissions.test.js && node tests/gmxhr.test.js && node tests/media-sleep.test.js && node tests/mpv.test.js && node tests/screenshot.test.js",
     "test:ui": "node tests/ui.test.js"
   },
   "devDependencies": {

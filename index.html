@@ -103,6 +103,26 @@
     #page-menu button:hover:not(:disabled) { background: var(--surface-2); }
     #page-menu button:disabled { color: var(--muted); cursor: default; }
     #page-menu .pm-sep { height: 1px; margin: 4px 6px; background: var(--border); }
+
+    /* screenshot picker + region drag live in the shell, above the webview */
+    #shot-menu {
+      position: fixed; z-index: 96; min-width: 210px; padding: 5px;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 9px; box-shadow: 0 16px 44px rgba(0, 0, 0, .55);
+    }
+    #shot-menu[hidden], #shot-region[hidden], #shot-sel[hidden] { display: none; }
+    #shot-menu button {
+      display: block; width: 100%; padding: 7px 10px; border-radius: 5px;
+      text-align: left; color: var(--fg);
+    }
+    #shot-menu button:hover { background: var(--surface-2); }
+    #shot-menu .shot-hint { padding: 4px 10px 6px; color: var(--muted); font-size: 11px; }
+    #shot-region { position: fixed; inset: 0; z-index: 98; cursor: crosshair; }
+    #shot-sel {
+      position: absolute; pointer-events: none;
+      border: 1px solid var(--red); background: rgba(235, 111, 146, .12);
+      box-shadow: 0 0 0 9999px rgba(10, 8, 16, .35);
+    }
   </style>
 </head>
 <body>
@@ -186,6 +206,15 @@
 
   <!-- host page menu: Notes/AI plus the native menu under More actions -->
   <div id="page-menu" hidden tabindex="-1" role="menu" aria-label="Page actions"></div>
+
+  <!-- screenshot: pick a kind, then drag the region when asked -->
+  <div id="shot-menu" hidden role="dialog" aria-label="Screenshot">
+    <div class="shot-hint">Screenshot</div>
+    <button data-shot="visible">Visible page</button>
+    <button data-shot="full">Full page</button>
+    <button data-shot="region">Drag a region</button>
+  </div>
+  <div id="shot-region" hidden><div id="shot-sel" hidden></div></div>
 
   <!-- find in page -->
   <div id="findbar">

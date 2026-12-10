@@ -32,7 +32,8 @@ const { keyringState } = require('./lib/keyring.js');
 const { readCapped } = require('./lib/read-capped.js');
 const { isGoogleUrl } = require('./lib/google-host.js');
 const { createMediaSleepTracker } = require('./lib/media-sleep.js');
-const { openInMpv, isMpvUrl, isVideoFileUrl } = require('./lib/mpv.js');
+const { openInMpv, isMpvUrl, isVideoFileUrl, usableVideoAddress, copyableVideoAddress } = require('./lib/mpv.js');
+const { saveShot } = require('./lib/screenshot.js');
 const { spawn } = require('child_process');
 trace('boot:requires-done');
 // electron-chrome-extensions touches guest webContents that may already be
@@ -866,6 +867,7 @@ const SETTINGS_DEFAULTS = {
   mpvPath: 'mpv',            // command used for "open video in mpv"
   mpvArgs: '',               // extra arguments before the address
   mpvShortcut: false,        // Ctrl+Shift+M opens the page video in mpv
+  screenshotDir: path.join(app.getPath('pictures'), 'darkblood'),   // PNG files go here
   windowBounds: null,        // last primary-window geometry + maximized flag
   sitePermissions: {}        // origin -> { camera|microphone|clipboard|location: 'allow'|'block' }
 };
@@ -917,7 +919,7 @@ ipcMain.handle('update:check', () => checkForUpdate({ fetch: net.fetch, current:
 const SETTINGS_PATCH_KEYS = new Set([
   'searchEngine', 'aiSite', 'sleepMinutes', 'accent',
   'downloadsUseAbd', 'downloadsPort', 'startup',
-  'mpvPath', 'mpvArgs', 'mpvShortcut'
+  'mpvPath', 'mpvArgs', 'mpvShortcut', 'screenshotDir'
 ]);
 function sanitizeSettingsPatch(patch, onlyKnown = false) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return {};
@@ -941,6 +943,10 @@ function sanitizeSettingsPatch(patch, onlyKnown = false) {
   if ('mpvPath' in next) next.mpvPath = String(next.mpvPath || '').trim().slice(0, 400) || 'mpv';
   if ('mpvArgs' in next) next.mpvArgs = String(next.mpvArgs || '').slice(0, 400);
   if ('mpvShortcut' in next) next.mpvShortcut = !!next.mpvShortcut;
+  if ('screenshotDir' in next) {
+    const d = String(next.screenshotDir || '').trim();
+    next.screenshotDir = d && path.isAbsolute(d) ? d : path.join(app.getPath('pictures'), 'darkblood');
+  }
   return next;
 }
 
@@ -2836,7 +2842,9 @@ function contextMenuTemplate(info, host) {
   const httpSrc = /^https?:/i.test(src);
   const videoSrc = String(info?.videoSrc || '').trim();
   // the address mpv can really fetch: the menu's srcURL, else what the page reports
-  const mpvSrc = isMpvUrl(src) ? src : (isMpvUrl(videoSrc) ? videoSrc : '');
+  const mpvSrc = usableVideoAddress(src, videoSrc);
+  // a blob: address only lives inside the page, so it is never offered to copy
+  const copySrc = copyableVideoAddress(src, videoSrc);
   const mediaType = p.mediaType === 'video' || p.mediaType === 'audio' ? p.mediaType : '';
   const isMedia = !!mediaType;
   const isImage = httpSrc && !isMedia;
@@ -2861,11 +2869,11 @@ function contextMenuTemplate(info, host) {
       // a real address, offer to copy it.
       if (mpvSrc) {
         items.push({ label: 'Open video in mpv', click: () => mpvOpenUrl(mpvSrc) });
-      } else if (src || videoSrc) {
-        items.push({ label: 'Copy video address', click: () => copyText(src || videoSrc) });
+      } else if (copySrc) {
+        items.push({ label: 'Copy video address', click: () => copyText(copySrc) });
         items.push({ label: 'This video has no direct address for mpv', enabled: false });
       } else {
-        items.push({ label: 'This video has no address to copy', enabled: false });
+        items.push({ label: 'This video has no direct file address', enabled: false });
       }
     }
     sep();
@@ -2920,6 +2928,7 @@ function contextMenuTemplate(info, host) {
       // no image src to copy, but still needs a meaningful copy action
       { label: 'Copy page address', enabled: !!(p.pageURL || wc.getURL()), click: () => copyText(p.pageURL || wc.getURL()) }
     );
+    items.push({ label: 'Screenshot…', click: () => sendCtxAction({ action: 'screenshot' }, host) });
   }
   sep();
   items.push({
@@ -2966,6 +2975,108 @@ ipcMain.handle('mpv:open', async (_e, wcId) => {
     return { ok: false, error: 'no direct video address' };
   }
   return mpvOpenUrl(src);
+});
+
+// ---------- screenshots ----------
+// The visible page comes straight from capturePage. A full page needs the CDP
+// session that already exists for every guest (the passkey authenticator holds
+// it), because capturePage only sees the viewport. If that path is unavailable
+// (DevTools open, capture failed) the shot falls back to the visible part and
+// says so, never to an error alone.
+const shotDir = () => settings.screenshotDir || path.join(app.getPath('pictures'), 'darkblood');
+
+// One CDP shot through the session the passkey authenticator already holds.
+// It also works when the window is hidden: capturePage then returns an empty
+// image, while Chromium still paints a frame on request.
+async function cdpShot(wc, clip) {
+  try {
+    if (!wc.debugger.isAttached()) return null;
+    try { await wc.debugger.sendCommand('Page.enable'); } catch {}
+    const params = { format: 'png' };
+    if (clip) { params.clip = { ...clip, scale: 1 }; params.captureBeyondViewport = true; }
+    const { data } = await wc.debugger.sendCommand('Page.captureScreenshot', params);
+    const img = nativeImage.createFromBuffer(Buffer.from(data, 'base64'));
+    return img.isEmpty() ? null : img;
+  } catch (e) {
+    console.log('[shot] cdp:', e.message);
+    return null;
+  }
+}
+
+async function captureFullPage(wc) {
+  const size = await wc.executeJavaScript(
+    '(() => ({ w: Math.max(document.documentElement.scrollWidth, document.body ? document.body.scrollWidth : 0),' +
+    ' h: Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0) }))()', true
+  ).catch(() => null);
+  if (size && Number(size.h) > 0) {
+    const img = await cdpShot(wc, {
+      x: 0, y: 0,
+      width: Math.min(Math.max(1, Math.round(size.w || 1)), 8000),
+      height: Math.min(Math.round(size.h), 20000)
+    });
+    if (img) return { image: img };
+  }
+  const vis = await wc.capturePage();
+  if (vis.isEmpty()) throw new Error('the page had nothing to capture');
+  return { image: vis, partial: true };
+}
+
+async function captureShot(wc, mode, rect) {
+  // The UI test runs an ozone-headless window that never paints, so capturePage
+  // and CDP both return nothing there. This hook fakes only the capture; the
+  // save, clipboard and toast paths stay real.
+  if (process.env.DB_SHOT_FAKE === '1') {
+    const w = mode === 'full' ? 400 : 200;
+    const h = mode === 'full' ? 1200 : 150;
+    return { image: nativeImage.createFromBitmap(Buffer.alloc(w * h * 4, 40), { width: w, height: h }) };
+  }
+  if (mode === 'full') return captureFullPage(wc);
+  if (mode === 'region') {
+    const r = rect && {
+      x: Math.max(0, Math.round(Number(rect.x) || 0)),
+      y: Math.max(0, Math.round(Number(rect.y) || 0)),
+      width: Math.round(Number(rect.width) || 0),
+      height: Math.round(Number(rect.height) || 0)
+    };
+    if (!r || r.width < 2 || r.height < 2) throw new Error('pick a larger region');
+    const img = await wc.capturePage(r);
+    if (!img.isEmpty()) return { image: img };
+    const off = await wc.executeJavaScript('({ x: window.scrollX, y: window.scrollY })', true).catch(() => null);
+    const cdp = await cdpShot(wc, {
+      x: (Number(off && off.x) || 0) + r.x,
+      y: (Number(off && off.y) || 0) + r.y,
+      width: r.width, height: r.height
+    });
+    if (cdp) return { image: cdp };
+    throw new Error('the region had nothing to capture');
+  }
+  const img = await wc.capturePage();
+  if (!img.isEmpty()) return { image: img };
+  const cdp = await cdpShot(wc, null);
+  if (cdp) return { image: cdp };
+  throw new Error('the page had nothing to capture');
+}
+
+ipcMain.handle('shot:capture', async (_e, req) => {
+  const wc = wcFromId(Number(req && req.wcId));
+  if (!wc) return { ok: false, error: 'no page to capture' };
+  const mode = req && (req.mode === 'full' || req.mode === 'region') ? req.mode : 'visible';
+  try {
+    const { image, partial } = await captureShot(wc, mode, req && req.rect);
+    const r = saveShot({ image, dir: shotDir(), date: new Date(), fs, clipboard, path });
+    return { ok: true, file: r.file, name: r.name, bytes: r.bytes, partial: !!partial };
+  } catch (e) {
+    console.log('[shot]', e.message);
+    return { ok: false, error: e.message };
+  }
+});
+// only a shot inside the screenshot folder can be revealed from a page
+ipcMain.handle('shot:show', (_e, file) => {
+  if (typeof file !== 'string' || !path.isAbsolute(file)) return false;
+  const rel = path.relative(shotDir(), file);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  shell.showItemInFolder(file);
+  return true;
 });
 
 ipcMain.on('ctx:show', (e, info) => {
@@ -3087,6 +3198,7 @@ function wireGuest(contents, opts = {}) {
           else if (input.shift && k === 'b') act = 'shift+b';
           else if (input.shift && k === 'n') act = 'shift+n';
           else if (input.shift && k === 'm') act = 'shift+m';
+          else if (input.shift && k === 's') act = 'shift+s';
         } else if (input.alt && !input.control && !input.shift && !input.meta) {
           if (input.key === 'ArrowLeft') act = 'back';
           else if (input.key === 'ArrowRight') act = 'forward';

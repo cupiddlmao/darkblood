@@ -64,7 +64,6 @@ contextBridge.exposeInMainWorld('darkblood', {
   dlClear: () => ipcRenderer.invoke('dl:clear'),
   onDownload: (cb) => ipcRenderer.on('dl:update', (_e, d) => cb(d)),
   mpvOpen: (wcId) => ipcRenderer.invoke('mpv:open', wcId),
-  mpvOpenUrl: (url) => ipcRenderer.invoke('mpv:open-url', url),
   shotCapture: (req) => ipcRenderer.invoke('shot:capture', req),
   shotShow: (file) => ipcRenderer.invoke('shot:show', file),
   ctxShow: (info) => ipcRenderer.send('ctx:show', info),

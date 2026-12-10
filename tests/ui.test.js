@@ -45,6 +45,13 @@ if (typeof WebSocket !== 'function') {
   process.exit(1);
 }
 
+// PNG size from the IHDR chunk: width at 16, height at 20 (big endian)
+function pngSize(file) {
+  const b = fs.readFileSync(file);
+  if (b.length < 24 || b.slice(0, 8).toString('hex') !== '89504e470d0a1a0a') return null;
+  return { width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+}
+
 function freePort() {
   return new Promise((resolve, reject) => {
     const s = net.createServer();
@@ -126,8 +133,12 @@ async function main() {
   const profile = path.join(config, 'darkblood-browser');
   fs.mkdirSync(profile, { recursive: true });
   fs.mkdirSync(home, { recursive: true });
+  // screenshots go to the test profile, not the real Pictures folder
+  const shotDir = path.join(tmp, 'shots');
   // the app must keep the download in this test profile, not hand it to AB DM
-  fs.writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({ downloadsUseAbd: false }));
+  fs.writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({
+    downloadsUseAbd: false, screenshotDir: shotDir
+  }));
 
   const testPage = '<!doctype html><title>UI Test Page</title><h1>UI Test Page</h1>';
   const blob = Buffer.alloc(100 * 1024, 7);
@@ -157,6 +168,10 @@ async function main() {
     } else if (req.url === '/sample.pdf') {
       res.writeHead(200, { 'content-type': 'application/pdf', 'content-length': pdf.length });
       res.end(pdf);
+    } else if (req.url === '/tall.html') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><title>Tall Page</title><body style="margin:0">' +
+        '<div style="height:3000px;background:linear-gradient(#123,#abc)"></div></body>');
     } else if (req.url === '/video.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><title>Video Test Page</title>' +
@@ -204,7 +219,8 @@ async function main() {
     HOME: home,
     XDG_CONFIG_HOME: config,
     XDG_CACHE_HOME: path.join(tmp, 'cache'),
-    DB_ABD_PORT: String(abdPort)
+    DB_ABD_PORT: String(abdPort),
+    DB_SHOT_FAKE: '1'   // headless window never paints: fake only the capture
   };
   delete env.ELECTRON_RUN_AS_NODE;
   const app = spawn(electron, [
@@ -332,6 +348,42 @@ async function main() {
       check('pausing the video releases display sleep', !!released);
     } else {
       console.log('skip display-sleep video checks (no ffmpeg clip)');
+    }
+
+    // ---------- screenshots ----------
+    {
+      const newestShot = (skip) => {
+        try {
+          const list = fs.readdirSync(shotDir)
+            .filter((f) => /^darkblood-\d{8}-\d{6}(-\d+)?\.png$/.test(f)).sort();
+          const last = list.length ? path.join(shotDir, list[list.length - 1]) : null;
+          return last && last !== skip ? last : null;
+        } catch { return null; }
+      };
+      await shell.eval("window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, shiftKey: true })); 'ok'");
+      const picker = await waitFor(async () =>
+        await shell.eval("!document.getElementById('shot-menu').hidden"), 5000);
+      check('Ctrl+Shift+S opens the screenshot picker', !!picker);
+      await shell.eval("document.querySelector('#shot-menu button[data-shot=\"visible\"]').click(); 'ok'");
+      const visibleShot = await waitFor(() => newestShot(null), 10000);
+      check('a visible-page screenshot is saved', !!visibleShot, 'no file');
+      if (visibleShot) {
+        const size = pngSize(visibleShot);
+        check('the saved screenshot is a real PNG', !!size && size.width === 200 && size.height === 150, JSON.stringify(size));
+      }
+
+      // full page: a 3000 px page must give a much taller image than the window
+      await shell.eval(`navigate('http://127.0.0.1:${srvPort}/tall.html').then(() => 'ok')`);
+      await waitFor(async () =>
+        (await shell.eval("(tabs.find((x) => x.id === active) || {}).title || ''")) === 'Tall Page', 10000);
+      await shell.eval("window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, shiftKey: true })); 'ok'");
+      await shell.eval("document.querySelector('#shot-menu button[data-shot=\"full\"]').click(); 'ok'");
+      const fullShot = await waitFor(() => newestShot(visibleShot), 15000);
+      check('a full-page screenshot is saved', !!fullShot, 'no file');
+      if (fullShot) {
+        const size = pngSize(fullShot);
+        check('the full-page mode reaches the capture', !!size && size.width === 400 && size.height === 1200, JSON.stringify(size));
+      }
     }
 
     // ---------- private window ----------

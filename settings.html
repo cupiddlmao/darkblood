@@ -113,6 +113,13 @@
   </div>
 
   <div class="field">
+    <div class="lbl"><b>Screenshots</b><small>Ctrl+Shift+S picks visible page, full page or a dragged region</small></div>
+    <div class="inline">
+      <input id="f-shotdir" type="text" spellcheck="false" style="width: 330px" placeholder="~/Pictures/darkblood" />
+    </div>
+  </div>
+
+  <div class="field">
     <div class="lbl"><b>Accent color</b><small>Highlights, links and toggles in browser chrome</small></div>
     <input id="f-accent" type="color" />
   </div>
@@ -298,6 +305,7 @@
     $('f-mpv').value = v.mpvPath || 'mpv';
     $('f-mpvargs').value = v.mpvArgs || '';
     $('f-mpvkey').checked = !!v.mpvShortcut;
+    $('f-shotdir').value = v.screenshotDir || '';
     $('f-accent').value = v.accent || '#eb6f92';
     $('f-abd').checked = v.downloadsUseAbd !== false;
     $('f-port').value = v.downloadsPort ?? 15151;
@@ -335,6 +343,7 @@
   $('f-mpvargs').addEventListener('change', () => save({ mpvArgs: $('f-mpvargs').value }));
   $('f-mpvkey').addEventListener('change', () => save({ mpvShortcut: $('f-mpvkey').checked }));
   $('f-accent').addEventListener('change', () => save({ accent: $('f-accent').value }));
+  $('f-shotdir').addEventListener('change', () => save({ screenshotDir: $('f-shotdir').value }));
   $('f-abd').addEventListener('change', () => save({ downloadsUseAbd: $('f-abd').checked }));
   $('f-port').addEventListener('change', () => save({ downloadsPort: $('f-port').value }));
   $('f-startup').addEventListener('change', () => save({ startup: $('f-startup').value }));

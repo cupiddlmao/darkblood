@@ -1149,6 +1149,7 @@ window.darkblood?.onCtxAction?.((a) => {
     case 'close-others': closeMany(tabs.filter((t) => t.id !== a.id)); break;
     case 'close-right': closeMany(tabs.slice(tabs.indexOf(tab) + 1).filter((t) => !t.pinned)); break;
     case 'reopen': reopenClosed(); break;
+    case 'screenshot': openShotMenu(); break;
   }
 });
 
@@ -1278,6 +1279,7 @@ function runShortcut(act) {
     const t = tabs.find((x) => x.id === active);
     window.darkblood?.mpvOpen?.(navWcId(t))?.catch?.(() => {});
   }
+  else if (act === 'shift+s') openShotMenu();
   else if (act === 'shift+a') toggleTabSearch();
   else if (act === 'f') openFind();
   else if (act === '0') resetZoom();
@@ -1298,6 +1300,9 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('page-menu').hidden) {
     e.preventDefault(); closePageMenu(); return;
   }
+  if (e.key === 'Escape' && !$('shot-menu').hidden) {
+    e.preventDefault(); closeShotMenu(); return;
+  }
   if (e.key === 'Escape' && !$('tab-search').hidden) {
     e.preventDefault(); closeTabSearch(); return;
   }
@@ -1316,6 +1321,7 @@ window.addEventListener('keydown', (e) => {
   else if (mod && e.shiftKey && k === 'b') act = 'shift+b';
   else if (mod && e.shiftKey && k === 'n') act = 'shift+n';
   else if (mod && e.shiftKey && k === 'm') act = 'shift+m';
+  else if (mod && e.shiftKey && k === 's') act = 'shift+s';
   else if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.key === 'ArrowLeft') act = 'back';
   else if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.key === 'ArrowRight') act = 'forward';
   if (act) { e.preventDefault(); runShortcut(act); }
@@ -1525,6 +1531,8 @@ function showPageMenu(webview, info) {
   pageMenuButton(menu, 'Reload', () => { try { webview.reload(); } catch {} });
   if (sel) pageMenuButton(menu, 'Copy page address', () => copyText(pageUrl));
   pageMenuSeparator(menu);
+  pageMenuButton(menu, 'Screenshot…', () => { closePageMenu(); openShotMenu(); });
+  pageMenuSeparator(menu);
   pageMenuButton(menu, 'More actions…', () => window.darkblood?.ctxShow?.(info));
   menu.hidden = false;
   const pad = 8;
@@ -1542,6 +1550,102 @@ $('page-menu').addEventListener('blur', () => setTimeout(() => {
   if (!m.hidden && !m.contains(document.activeElement)) closePageMenu();
 }, 0));
 window.addEventListener('blur', closePageMenu);
+
+/* ---------- screenshots ---------- */
+
+function openShotMenu() {
+  const t = tabs.find((x) => x.id === active);
+  if (!t?.webview) { hostToast('Open a web page first'); return; }
+  const m = $('shot-menu');
+  m.hidden = false;
+  const w = m.offsetWidth || 210;
+  m.style.left = Math.max(8, Math.round((innerWidth - w) / 2)) + 'px';
+  m.style.top = '96px';
+  m.querySelector('button')?.focus();
+}
+
+function closeShotMenu() { $('shot-menu').hidden = true; }
+
+async function shotSave(mode, rect) {
+  const t = tabs.find((x) => x.id === active);
+  if (!t?.webview) { hostToast('Open a web page first'); return; }
+  let r = null;
+  try {
+    r = await window.darkblood.shotCapture({ mode, wcId: navWcId(t), rect });
+  } catch (e) { r = { ok: false, error: e.message }; }
+  if (!r || !r.ok) { hostToast('Screenshot failed: ' + ((r && r.error) || 'unknown error')); return; }
+  // the toast is also the way to the folder: paste now, or click to open it
+  hostToast((r.partial ? 'Saved the visible part — ' : 'Screenshot saved — ') + r.name,
+    () => window.darkblood.shotShow(r.file));
+}
+
+// Drag a box over the page. The overlay is in the shell; the rect is converted
+// to the guest's own coordinates before it reaches capturePage.
+function shotRegion() {
+  const t = tabs.find((x) => x.id === active);
+  const wv = t?.webview;
+  if (!wv) { hostToast('Open a web page first'); return; }
+  const ov = $('shot-region');
+  const sel = $('shot-sel');
+  ov.hidden = false;
+  sel.hidden = true;
+  let sx = 0, sy = 0, dragging = false;
+  const draw = (e) => {
+    const x = Math.min(sx, e.clientX), y = Math.min(sy, e.clientY);
+    sel.style.left = x + 'px';
+    sel.style.top = y + 'px';
+    sel.style.width = Math.abs(e.clientX - sx) + 'px';
+    sel.style.height = Math.abs(e.clientY - sy) + 'px';
+  };
+  const cleanup = () => {
+    ov.hidden = true;
+    sel.hidden = true;
+    ov.removeEventListener('pointerdown', down);
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', up);
+    window.removeEventListener('keydown', esc, true);
+  };
+  const down = (e) => {
+    if (e.button !== 0) { cleanup(); return; }
+    dragging = true;
+    sx = e.clientX; sy = e.clientY;
+    sel.hidden = false;
+    draw(e);
+    e.preventDefault();
+  };
+  const move = (e) => { if (dragging) draw(e); };
+  const up = (e) => {
+    if (!dragging) { cleanup(); return; }
+    dragging = false;
+    const b = wv.getBoundingClientRect();
+    const left = Math.max(b.left, Math.min(sx, e.clientX));
+    const top = Math.max(b.top, Math.min(sy, e.clientY));
+    const right = Math.min(b.right, Math.max(sx, e.clientX));
+    const bottom = Math.min(b.bottom, Math.max(sy, e.clientY));
+    cleanup();
+    const rect = { x: left - b.left, y: top - b.top, width: right - left, height: bottom - top };
+    if (rect.width < 4 || rect.height < 4) { hostToast('Screenshot cancelled'); return; }
+    shotSave('region', rect);
+  };
+  const esc = (e) => { if (e.key === 'Escape') cleanup(); };
+  ov.addEventListener('pointerdown', down);
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up);
+  window.addEventListener('keydown', esc, true);
+}
+
+$('shot-menu').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-shot]');
+  if (!b) return;
+  const mode = b.dataset.shot;
+  closeShotMenu();
+  if (mode === 'region') shotRegion();
+  else shotSave(mode);
+});
+document.addEventListener('pointerdown', (e) => {
+  const m = $('shot-menu');
+  if (!m.hidden && !m.contains(e.target)) closeShotMenu();
+});
 
 async function sendPageToNotes(selection) {
   const page = await readPage();
