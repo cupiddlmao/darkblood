@@ -91,7 +91,11 @@ function attachWebview(tab, url, opts = {}) {
       // dom-ready fires again on every reload; registering the same guest twice
       // stacks a listener per load in the extensions bridge
       if (!tab.extRegistered) { tab.extRegistered = true; window.darkblood?.extAddTab?.(id); }
-      if (tab.id === active) window.darkblood?.extSelectTab?.(id);
+      if (tab.id === active) {
+        window.darkblood?.extSelectTab?.(id);
+        // display sleep follows the tab on screen
+        window.darkblood?.mediaActive?.(id);
+      }
       if (tab.pendingExtReply) {
         const reqId = tab.pendingExtReply;
         tab.pendingExtReply = 0;
@@ -579,7 +583,12 @@ function veilViews() {
 
 function activate(id) {
   const t = tabs.find((x) => x.id === id);
-  if (t?.sleeping) { wakeTab(t); return; }   // switching to a sleeping tab wakes it
+  if (t?.sleeping) {
+    // the old guest is no longer on screen; the woken tab reports its own id
+    window.darkblood?.mediaActive?.(0);
+    wakeTab(t);
+    return;
+  }
   const switched = active !== id;
   active = id;
   const r = recent.indexOf(id);
@@ -602,6 +611,11 @@ function activate(id) {
   renderTabs();
   syncScrollSampler();
   armQuickSleep();
+  // the guest id only exists after this webview attached; 0 releases any
+  // blocker held for the tab we just left
+  let wcId = 0;
+  try { wcId = t?.webview?.getWebContentsId() || 0; } catch {}
+  window.darkblood?.mediaActive?.(wcId);
 }
 
 /* ---------- shields ---------- */

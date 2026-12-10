@@ -31,6 +31,7 @@ const { PromptBook } = require('./lib/permission-prompt.js');
 const { keyringState } = require('./lib/keyring.js');
 const { readCapped } = require('./lib/read-capped.js');
 const { isGoogleUrl } = require('./lib/google-host.js');
+const { createMediaSleepTracker } = require('./lib/media-sleep.js');
 trace('boot:requires-done');
 // electron-chrome-extensions touches guest webContents that may already be
 // destroyed (ExtensionStore.removeTab race): swallow only that, log the rest
@@ -261,6 +262,16 @@ function createWindow(opts = {}) {
   };
   w.webContents.on('will-navigate', guardShellNavigation);
   w.webContents.on('will-redirect', guardShellNavigation);
+  // display sleep follows the screen: a shown window can hold it for a video,
+  // a hidden or minimized one releases it. Hiding is not the same as closing:
+  // a video that resumes after restore must block again.
+  const shellShown = () => { visibleShells.add(w); syncShellVisible(); };
+  const shellHidden = () => { visibleShells.delete(w); syncShellVisible(); };
+  w.on('show', shellShown);
+  w.on('restore', shellShown);
+  w.on('hide', shellHidden);
+  w.on('minimize', shellHidden);
+  w.on('closed', shellHidden);
   w.webContents.once('dom-ready', () => trace('shell:dom-ready'));
   w.webContents.once('did-finish-load', () => trace('shell:did-finish-load'));
   w.loadURL('dbapp://browser/index.html' + (q.length ? '?' + q.join('&') : ''));
@@ -2896,23 +2907,23 @@ ipcMain.on('ctx:show', (e, info) => {
   Menu.buildFromTemplate(items).popup({ window: host });
 });
 
-// Chrome/Brave keep the display awake while a tab plays media. Electron apps
-// have to do this themselves: one shared 'prevent-display-sleep' blocker while
-// any guest plays (audio or video, muted or not - a music tab should not blank
-// the screen either), released when the last player stops, navigates away or
-// its tab closes.
-const mediaPlaying = new Set();   // webContents.id of guests currently playing
-let displayBlockId = null;
-function refreshDisplayBlock() {
-  const want = mediaPlaying.size > 0;
-  if (want && displayBlockId === null) {
-    displayBlockId = powerSaveBlocker.start('prevent-display-sleep');
-    console.log('[powersave] display sleep blocked (media playing)');
-  } else if (!want && displayBlockId !== null) {
-    powerSaveBlocker.stop(displayBlockId);
-    displayBlockId = null;
-    console.log('[powersave] display sleep released');
-  }
+// Chrome/Brave keep the display awake while the visible tab plays video.
+// Electron only has a process-wide blocker, so each guest is tracked on its own
+// and a blocker is held only for the tab on screen that plays video (see
+// lib/media-sleep.js). Audio-only playback leaves the screen free to sleep.
+const mediaSleep = createMediaSleepTracker(powerSaveBlocker, {
+  log: (m) => console.log('[powersave] ' + m)
+});
+// the guest the user is looking at, reported by the shell renderer
+ipcMain.on('media:active', (_e, wcId) => {
+  const id = Number(wcId) || 0;
+  if (id && !wcFromId(id)) return;
+  mediaSleep.setActive(id);
+});
+// only while a shell window is on screen; a hidden or minimized window releases
+const visibleShells = new Set();
+function syncShellVisible() {
+  mediaSleep.setWindowVisible(visibleShells.size > 0);
 }
 
 // every tab gets the built-in passkey provider; popups get this same wiring
@@ -2932,22 +2943,10 @@ function wireGuest(contents, opts = {}) {
   attachAuthenticator(contents);
   contents.once('destroyed', () => {
     authenticators.delete(contents.id);
-    mediaPlaying.delete(contents.id);
-    refreshDisplayBlock();
   });
-  // display sleep: track this guest's playback, and a top-level navigation
-  // ends whatever the old page was playing
-  contents.on('media-started-playing', () => {
-    mediaPlaying.add(contents.id);
-    refreshDisplayBlock();
-  });
-  contents.on('media-paused', () => {
-    mediaPlaying.delete(contents.id);
-    refreshDisplayBlock();
-  });
-  contents.on('did-navigate', () => {
-    if (mediaPlaying.delete(contents.id)) refreshDisplayBlock();
-  });
+  // display sleep: per-tab playback tracking (media events, navigation, crash
+  // and close all release the blocker)
+  mediaSleep.attach(contents);
   contents.on('devtools-opened', () => detachAuthenticator(contents));
   contents.on('devtools-closed', () => attachAuthenticator(contents));
   // no allowpopups route existed before: every open request now reaches main,
@@ -3228,10 +3227,7 @@ setInterval(saveSessionCookies, 30000).unref?.();
 // the snapshot is asynchronous, so let it finish before the process goes away
 let cookieSaveDone = false;
 app.on('before-quit', (e) => {
-  if (displayBlockId !== null) {
-    powerSaveBlocker.stop(displayBlockId);
-    displayBlockId = null;
-  }
+  mediaSleep.dispose();
   if (cookieSaveDone) return;
   flushDebouncedJson();
   e.preventDefault();

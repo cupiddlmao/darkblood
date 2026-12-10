@@ -132,6 +132,15 @@ async function main() {
   const testPage = '<!doctype html><title>UI Test Page</title><h1>UI Test Page</h1>';
   const blob = Buffer.alloc(100 * 1024, 7);
   const pdf = makePdf();
+  // a real 1 s WebM clip, so the display-sleep check plays actual video;
+  // skipped when ffmpeg is not installed
+  const clipFile = path.join(tmp, 'clip.webm');
+  await new Promise((resolve) => {
+    const ff = spawn('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'lavfi',
+      '-i', 'testsrc=size=160x120:rate=10', '-t', '1', '-c:v', 'libvpx', '-b:v', '150k', clipFile]);
+    ff.on('close', resolve);
+    ff.on('error', resolve);
+  });
   const server = http.createServer((req, res) => {
     if (req.url === '/page.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -148,6 +157,15 @@ async function main() {
     } else if (req.url === '/sample.pdf') {
       res.writeHead(200, { 'content-type': 'application/pdf', 'content-length': pdf.length });
       res.end(pdf);
+    } else if (req.url === '/video.html') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><title>Video Test Page</title>' +
+        '<video id="v" src="/clip.webm" autoplay muted loop playsinline></video>');
+    } else if (req.url === '/clip.webm') {
+      let data;
+      try { data = fs.readFileSync(clipFile); } catch { res.writeHead(404); res.end(); return; }
+      res.writeHead(200, { 'content-type': 'video/webm', 'content-length': data.length });
+      res.end(data);
     } else if (req.url === '/sample.user.js') {
       res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
       res.end(
@@ -190,7 +208,7 @@ async function main() {
   };
   delete env.ELECTRON_RUN_AS_NODE;
   const app = spawn(electron, [
-    '--ozone-platform=headless', '--disable-gpu',
+    '--ozone-platform=headless', '--disable-gpu', '--autoplay-policy=no-user-gesture-required',
     `--remote-debugging-port=${cdpPort}`, ROOT
   ], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   app.stdout.on('data', (d) => { log += d; });
@@ -295,6 +313,25 @@ async function main() {
       check('PDF viewer loads the document', pdfType === 'application/pdf', String(pdfType));
     } else {
       check('PDF viewer loads the document', false, 'no PDF tab');
+    }
+
+    // ---------- display sleep while a video plays ----------
+    if (fs.existsSync(clipFile) && fs.statSync(clipFile).size > 0) {
+      const logBefore = log.length;
+      await shell.eval(`navigate('http://127.0.0.1:${srvPort}/video.html').then(() => 'ok')`);
+      const blocked = await waitFor(() => /\[powersave\] blocked/.test(log.slice(logBefore)), 15000);
+      check('a playing video blocks display sleep', !!blocked);
+      const paused = await shell.eval(`(() => {
+        try {
+          const t = tabs.find((x) => x.id === active);
+          return t.webview.executeJavaScript('(() => { const v = document.querySelector("video"); if (!v) return "novideo"; v.pause(); return "paused"; })()');
+        } catch (e) { return 'error: ' + e.message; }
+      })()`);
+      check('the test page can pause its video', paused === 'paused', String(paused));
+      const released = await waitFor(() => /\[powersave\] released/.test(log.slice(logBefore)), 10000);
+      check('pausing the video releases display sleep', !!released);
+    } else {
+      console.log('skip display-sleep video checks (no ffmpeg clip)');
     }
 
     // ---------- private window ----------
