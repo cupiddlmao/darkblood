@@ -360,19 +360,23 @@ body.tab-detach #tabs { opacity: .7; }
 .sleeping .s-hint { font-size: 12px; }
 
 /* ---------- find in page ---------- */
+/* A native page view paints above shell HTML, so the find bar is a row of its
+   own above the page, like Chrome, not a floating card over it. */
 #findbar {
-  position: fixed;
-  top: 92px;
-  right: 16px;
+  position: relative;
+  top: auto;
+  right: auto;
+  z-index: 1;
+  width: 100%;
+  justify-content: flex-end;
   display: none;
   align-items: center;
   gap: 8px;
-  padding: 6px 8px 6px 12px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  box-shadow: 0 8px 24px rgba(0,0,0,.5);
-  z-index: 60;
+  padding: 5px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  box-shadow: none;
+  flex: none;
 }
 #findbar.open { display: flex; }
 #find-input {
@@ -416,7 +420,6 @@ body.tab-detach #tabs { opacity: .7; }
 }
 #side-grip:hover, body.side-resizing #side-grip { background: rgba(196, 167, 231, .35); }
 body.side-resizing { cursor: col-resize; user-select: none; }
-body.side-resizing webview { pointer-events: none; }
 #side-panel[hidden] { display: none; }
 #side-head {
   display: flex; align-items: center; justify-content: space-between;
@@ -426,10 +429,14 @@ body.side-resizing webview { pointer-events: none; }
 #side-close:hover { background: var(--surface-2); color: var(--fg); }
 #side-body { flex: 1; position: relative; min-height: 0; }
 
-/* ---------- floating panel (Downloads / History / Bookmarks) ---------- */
+/* ---------- docked panel (Downloads / History / Bookmarks) ---------- */
+/* The page view cannot be covered, so this panel takes its own column beside
+   the page. The hole shrinks while it is open. */
 #pop-panel {
-  position: fixed; z-index: 70; left: 56px; top: 92px;
-  width: 400px; height: 520px; display: flex; flex-direction: column; min-height: 0;
+  position: relative; z-index: 1; left: auto; top: auto;
+  flex: none; width: 400px; height: auto; align-self: stretch;
+  display: flex; flex-direction: column; min-height: 0;
+  margin: 8px 8px 8px 0;
   background: var(--bg); border: 1px solid var(--border); border-radius: 12px;
   box-shadow: 0 18px 50px rgba(0, 0, 0, .55); overflow: hidden;
 }
@@ -460,7 +467,6 @@ body.side-resizing webview { pointer-events: none; }
   border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted);
 }
 body.pop-resizing { cursor: nwse-resize; user-select: none; }
-body.pop-resizing webview { pointer-events: none; }
 /* Ask bar: only the AI tool shows it (renderer.js toggles the hidden attribute) */
 #ai-ask {
   display: flex; gap: 6px; padding: 8px 10px; flex: none;
@@ -479,23 +485,16 @@ body.pop-resizing webview { pointer-events: none; }
   padding: 6px 10px; font: inherit; font-size: 12px; cursor: pointer;
 }
 #ai-ask button:hover { border-color: var(--purple); color: var(--purple); }
-webview {
+/* side panels still use <webview> elements inside the shell; they live in a
+   docked column, so a tab view never covers them */
+#side-body webview, #pop-body webview {
   position: absolute; inset: 0; width: 100%; height: 100%;
-  /* Guest canvases composite over whatever is underneath, and the window base
-     is dark: a page that paints no background of its own (very common on
-     light-designed sites, e.g. body { color: #001D2F } with no background)
-     then shows dark text on dark. Every real browser paints the default white
-     canvas there; give guests the same base. Our own pages paint var(--bg)
-     themselves, so this never shows through the shell. */
   background-color: #fff;
 }
-webview.hidden { visibility: hidden; }
-#views::after {
-  content: ''; position: absolute; inset: 0; z-index: 4;
-  background: var(--bg); opacity: 0; pointer-events: none;
-}
-#views.switching::after { animation: view-veil .16s ease-out; }
-@keyframes view-veil { from { opacity: .55; } to { opacity: 0; } }
+#side-body webview.hidden, #pop-body webview.hidden { visibility: hidden; }
+/* while a tab is dragged, the shell shows a still of the page so the pointer
+   is not swallowed by the native view */
+#views.frozen { background-size: 100% 100%; background-repeat: no-repeat; }
 
 #statusbar {
   position: fixed;

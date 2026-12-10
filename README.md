@@ -108,8 +108,9 @@ behind a shortcut.
 ```
 main.js      browser process — windows, shields, menus, passkeys, downloads
 preload.js   the contextBridge the UI talks to
-renderer.js  the shell UI: tab strip, omnibox, toasts, webview wiring
+renderer.js  the shell UI: tab strip, omnibox, toasts, tab-view wiring
 hooks.js     code injected into pages (identity surface, shared by tabs and popups)
+lib/tabviews.js  one WebContentsView per tab, with the owner map
 lib/store.js atomic writes for the files that hold your state
 index.html   the shell
 newtab.html  start page

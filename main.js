@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard, safeStorage, nativeImage, ClipboardItem, screen, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, WebContentsView, dialog, ipcMain, session, net, webContents, protocol, shell, Menu, clipboard, safeStorage, nativeImage, ClipboardItem, screen, powerSaveBlocker } = require('electron');
 
 // Startup tracing: silent unless DB_TRACE=1. Every line carries the process
 // clock (ms since spawn), so phases can be compared across runs.
@@ -35,6 +35,7 @@ const { createMediaSleepTracker } = require('./lib/media-sleep.js');
 const { openInMpv, isMpvUrl, isVideoFileUrl, usableVideoAddress, copyableVideoAddress } = require('./lib/mpv.js');
 const { saveShot } = require('./lib/screenshot.js');
 const { PROTON_PASS_ID, loadForSession, installPolyfill } = require('./lib/extensions.js');
+const { TabViewStore, setOwner, ownerOf, isUserScriptUrl } = require('./lib/tabviews.js');
 const { spawn } = require('child_process');
 trace('boot:requires-done');
 // electron-chrome-extensions touches guest webContents that may already be
@@ -245,6 +246,27 @@ function createWindow(opts = {}) {
     }
   });
   if (!opts.detached && !opts.private) win = w;
+  // One view per tab, owned by this window. The shell's session decides: a
+  // normal window uses persist:main, a private window its in-memory session.
+  // Proton Pass is loaded in persist:main only, so a private view never sees it.
+  const tabSession = opts.private
+    ? (shellSession || getPrivateSession())
+    : (opts.session || normalSession || session.fromPartition('persist:main'));
+  const store = new TabViewStore({
+    win: w,
+    makeView: () => new WebContentsView({
+      webPreferences: { session: tabSession, plugins: true, sandbox: true }
+    }),
+    wire: (contents) => wireGuest(contents, { owner: w }),
+    onEvent: (tabId, type, payload) => {
+      if (!w.isDestroyed()) w.webContents.send('tabview:event', { tabId, type, payload });
+    },
+    addTab: (contents) => { try { if (chromeExtensions) chromeExtensions.addTab(contents, w); } catch {} },
+    selectTab: (contents) => { try { if (chromeExtensions) chromeExtensions.selectTab(contents); } catch {} },
+    removeTab: (contents) => { try { if (chromeExtensions) chromeExtensions.removeTab(contents, w); } catch {} }
+  });
+  tabStores.set(w.id, store);
+  w.on('closed', () => { store.destroyAll(); tabStores.delete(w.id); });
   const q = [];
   if (opts.url) q.push('url=' + encodeURIComponent(opts.url));
   if (opts.private) q.push('private=1', 'partition=' + encodeURIComponent(opts.partition || privatePartitionName));
@@ -362,6 +384,9 @@ function wantsPopup(details) {
 // for a shell page, and the primary window for windows without a tab strip
 function shellFor(contents) {
   if (!contents || contents.isDestroyed()) return win;
+  // a tab view has no hostWebContents; its owner window was recorded at create
+  const owned = ownerOf(contents);
+  if (owned && !owned.isDestroyed()) return owned;
   const host = contents.hostWebContents;
   if (host) {
     const hostWin = BrowserWindow.fromWebContents(host);
@@ -441,7 +466,9 @@ function adoptPopup(child, opener) {
   child.setMenuBarVisibility(false);
   // popups never had a tab's worth of wiring: same authenticator, hooks and
   // new-window routing as a guest, but no tab strip and no session entry
-  wireGuest(child.webContents, { injectIdentity: true });
+  const ownerWin = shellFor(opener);
+  setOwner(child.webContents, ownerWin);
+  wireGuest(child.webContents, { owner: ownerWin, injectIdentity: true });
   // destroy, not close(): a page with a beforeunload handler (any half-filled
   // sign-in form) can veto close(), and a popup must never outlive its opener
   const closeWithOpener = () => { if (!child.isDestroyed()) child.destroy(); };
@@ -768,9 +795,7 @@ function askPermission(contents, callback, kinds, origin) {
 
   // a popup has no shell of its own, but the primary window can still ask
   const shell = shellFor(contents);
-  let host = null;
-  try { host = contents.hostWebContents; } catch {}
-  if (!host || host.isDestroyed()) host = shell && !shell.isDestroyed() ? shell.webContents : null;
+  const host = shell && !shell.isDestroyed() ? shell.webContents : null;
   if (!host || host.isDestroyed()) return callback(false);
 
   // one card per window/origin/kind set: a page that asks twice while the user
@@ -2636,6 +2661,120 @@ ipcMain.handle('privacy:clear', async (_e, cats) => {
 });
 
 let chromeExtensions = null;
+
+// ---------- tab views ----------
+// Each tab is a WebContentsView, not a <webview> element: only a normal
+// webContents gets extension content scripts in Electron 45. The shell leaves a
+// hole (#views) and reports its rect; main keeps the active view in that hole.
+const tabStores = new Map();
+
+const storeForSender = (event) => {
+  const w = BrowserWindow.fromWebContents(event.sender);
+  return w && !w.isDestroyed() ? tabStores.get(w.id) || null : null;
+};
+
+// Plain page area: a native menu, because shell HTML cannot paint above a view.
+function pageMenuTemplate(info, host) {
+  const wc = wcFromId(info && info.wcId);
+  const items = [
+    { label: 'Add page to Notes', click: () => sendCtxAction({ action: 'page-notes' }, host) },
+    { label: 'Ask AI about this page', click: () => sendCtxAction({ action: 'page-ai' }, host) },
+    { label: 'Screenshot…', click: () => sendCtxAction({ action: 'screenshot' }, host) },
+    { type: 'separator' },
+    { role: 'copy' },
+    { role: 'selectAll' }
+  ];
+  if (wc) {
+    items.push({ type: 'separator' });
+    items.push({ label: 'Back', enabled: wc.navigationHistory.canGoBack(), click: () => wc.navigationHistory.goBack() });
+    items.push({ label: 'Forward', enabled: wc.navigationHistory.canGoForward(), click: () => wc.navigationHistory.goForward() });
+    items.push({ label: 'Reload', click: () => wc.reload() });
+    const x = Math.round((info.params && info.params.x) || 0);
+    const y = Math.round((info.params && info.params.y) || 0);
+    items.push({ type: 'separator' });
+    items.push({ label: 'Inspect element', click: () => { detachAuthenticator(wc); setTimeout(() => wc.inspectElement(x, y), 100); } });
+  }
+  return items;
+}
+
+ipcMain.handle('tabview:create', (event, req) => {
+  const store = storeForSender(event);
+  if (!store) return { ok: false, error: 'no shell window' };
+  const view = store.create(req && req.tabId);
+  if (!view) return { ok: false, error: 'could not create the page view' };
+  const wcId = view.webContents.id;
+  // an extension-initiated tab resolves its chrome.tabs.create call here
+  const extReq = Number(req && req.extReqId) || 0;
+  if (extReq) {
+    const pending = pendingCreateTabs.get(extReq);
+    if (pending) {
+      pendingCreateTabs.delete(extReq);
+      clearTimeout(pending.timer);
+      pending.resolve([view.webContents, store.win]);
+    }
+  }
+  return { ok: true, wcId };
+});
+
+ipcMain.on('tabview:show', (event, tabId) => { storeForSender(event)?.show(tabId); });
+ipcMain.on('tabview:hide', (event, tabId) => { storeForSender(event)?.hide(tabId); });
+ipcMain.on('tabview:close', (event, tabId) => { storeForSender(event)?.close(tabId); });
+ipcMain.on('tabview:sleep', (event, tabId) => { storeForSender(event)?.close(tabId); });
+ipcMain.on('tabview:bounds', (event, rect) => { storeForSender(event)?.setBounds(rect); });
+
+ipcMain.handle('tabview:js', (event, req) => {
+  const view = storeForSender(event)?.get(req && req.tabId);
+  if (!view || view.webContents.isDestroyed()) return Promise.reject(new Error('no page'));
+  return view.webContents.executeJavaScript(String((req && req.code) || ''), !!(req && req.userGesture));
+});
+
+ipcMain.on('tabview:navigate', (event, req) => {
+  const view = storeForSender(event)?.get(req && req.tabId);
+  const url = String((req && req.url) || '');
+  if (!view || !url) return;
+  try { view.webContents.loadURL(url); } catch (err) { console.log('[view] load:', err.message); }
+});
+ipcMain.on('tabview:reload', (event, tabId) => {
+  const wc = storeForSender(event)?.get(tabId)?.webContents;
+  try { if (wc && !wc.isDestroyed()) wc.reload(); } catch {}
+});
+ipcMain.on('tabview:stop', (event, tabId) => {
+  const wc = storeForSender(event)?.get(tabId)?.webContents;
+  try { if (wc && !wc.isDestroyed()) wc.stop(); } catch {}
+});
+ipcMain.on('tabview:find', (event, req) => {
+  const wc = storeForSender(event)?.get(req && req.tabId)?.webContents;
+  const text = String((req && req.text) || '');
+  if (!wc || wc.isDestroyed() || !text) return;
+  try { wc.findInPage(text, (req && req.opts) || {}); } catch {}
+});
+ipcMain.on('tabview:find-stop', (event, req) => {
+  const wc = storeForSender(event)?.get(req && req.tabId)?.webContents;
+  try { if (wc && !wc.isDestroyed()) wc.stopFindInPage((req && req.action) || 'clearSelection'); } catch {}
+});
+ipcMain.on('tabview:zoom', (event, req) => {
+  const wc = storeForSender(event)?.get(req && req.tabId)?.webContents;
+  if (!wc || wc.isDestroyed()) return;
+  const f = Math.min(5, Math.max(0.25, Number(req && req.factor) || 1));
+  try { wc.setZoomFactor(f); } catch {}
+});
+ipcMain.on('tabview:mute', (event, req) => {
+  const wc = storeForSender(event)?.get(req && req.tabId)?.webContents;
+  try { if (wc && !wc.isDestroyed()) wc.setAudioMuted(!!(req && req.muted)); } catch {}
+});
+ipcMain.on('tabview:focus', (event, tabId) => {
+  const wc = storeForSender(event)?.get(tabId)?.webContents;
+  try { if (wc && !wc.isDestroyed()) wc.focus(); } catch {}
+});
+ipcMain.handle('tabview:still', async (event, tabId) => {
+  const wc = storeForSender(event)?.get(tabId)?.webContents;
+  if (!wc || wc.isDestroyed()) return { ok: false };
+  try {
+    const img = await wc.capturePage();
+    if (img.isEmpty()) return { ok: false };
+    return { ok: true, dataUrl: img.toDataURL() };
+  } catch { return { ok: false }; }
+});
 // chrome.tabs.create waits for the renderer to report the new guest. Each call
 // gets an id the renderer echoes back, so a reply settles only its own call. A
 // call that gets no reply (no window, tab closed before dom-ready) times out
@@ -2655,12 +2794,13 @@ const wcFromId = (id) => {
 // owns that object, and main pushes the truth back on every navigation.
 const navGuest = (wcId) => {
   const wc = wcFromId(wcId);
-  return wc && !wc.isDestroyed() && wc.getType() === 'webview' ? wc : null;
+  return wc && !wc.isDestroyed() && !!ownerOf(wc) ? wc : null;
 };
 
 function pushNavState(contents) {
   if (!contents || contents.isDestroyed()) return;
-  const host = contents.hostWebContents;   // the window embedding this guest
+  const shell = shellFor(contents);
+  const host = shell && !shell.isDestroyed() ? shell.webContents : null;   // the window embedding this page
   if (!host || host.isDestroyed()) return;
   try {
     host.send('nav-state', {
@@ -3153,6 +3293,9 @@ function syncShellVisible() {
 // when they are adopted. The debugger (and with it the authenticator) dies with
 // the webContents, so nothing needs unwinding here.
 function wireGuest(contents, opts = {}) {
+  const ownerWin = opts.owner || ownerOf(contents);
+  if (ownerWin) setOwner(contents, ownerWin);
+  const hostOf = () => (ownerWin && !ownerWin.isDestroyed() ? ownerWin.webContents : null);
   // Node warns when one emitter carries more than 10 listeners for the same
   // event. A guest legitimately gets a fixed, bounded set here (one
   // did-stop-loading, two did-navigate, ...) on top of the ones the <webview>
@@ -3176,8 +3319,51 @@ function wireGuest(contents, opts = {}) {
   // a click in a page moves focus out of the shell; the floating panel uses
   // this as "clicked outside" (page clicks never reach the shell's DOM)
   contents.on('focus', () => {
-    const host = contents.hostWebContents;
+    const host = hostOf();
     if (host && !host.isDestroyed()) host.send('guest-focus', contents.id);
+  });
+  // Shell HTML cannot paint above a native view, so the page menu is native.
+  contents.on('context-menu', (_event, params) => {
+    const host = shellFor(contents);
+    if (!host || host.isDestroyed()) return;
+    const p = params || {};
+    (async () => {
+      let linkText = '';
+      if (p.linkURL) {
+        try {
+          linkText = await Promise.race([
+            contents.executeJavaScript(
+              '(() => { const el = document.elementFromPoint(' + Math.round(p.x || 0) + ', ' + Math.round(p.y || 0) + ');' +
+              ' const a = el && el.closest && el.closest("a");' +
+              ' return (a && (a.innerText || a.textContent || "").trim()) || ""; })()', true),
+            new Promise((r) => setTimeout(() => r(''), 600))
+          ]) || '';
+        } catch {}
+      }
+      let videoSrc = '';
+      if (p.mediaType === 'video') {
+        try {
+          videoSrc = await Promise.race([
+            contents.executeJavaScript(
+              '(() => { const v = [...document.querySelectorAll("video")].find((x) => (x.currentSrc || x.src));' +
+              ' return v ? String(v.currentSrc || v.src) : ""; })()', true),
+            new Promise((r) => setTimeout(() => r(''), 600))
+          ]) || '';
+        } catch {}
+      }
+      const info = {
+        wcId: contents.id, linkText, videoSrc,
+        params: {
+          x: p.x, y: p.y, linkURL: p.linkURL, srcURL: p.srcURL,
+          selectionText: p.selectionText, isEditable: p.isEditable,
+          pageURL: p.pageURL, mediaType: p.mediaType
+        }
+      };
+      const items = (!p.linkURL && !p.srcURL && !p.isEditable)
+        ? pageMenuTemplate(info, host)
+        : contextMenuTemplate(info, host);
+      if (items.length) Menu.buildFromTemplate(items).popup({ window: host });
+    })();
   });
   contents.on('devtools-opened', () => detachAuthenticator(contents));
   contents.on('devtools-closed', () => attachAuthenticator(contents));
@@ -3231,22 +3417,21 @@ function wireGuest(contents, opts = {}) {
     // Escape inside a page must still close the shell's floating panels. The
     // page keeps the key (no preventDefault): it may have its own dialog.
     if (input.type === 'keyDown' && input.key === 'Escape') {
-      const host = contents.hostWebContents;
+      const host = hostOf();
       if (host && !host.isDestroyed()) host.send('shortcut', 'escape');
     }
     // F11 in a guest never reaches the shell's keydown handler, so toggle the
     // embedding window from the guest's own input stream
     if (input.type === 'keyDown' && input.key === 'F11') {
       event.preventDefault();
-      const host = contents.hostWebContents;
-      const w = host && BrowserWindow.fromWebContents(host);
-      if (w) w.setFullScreen(!w.isFullScreen());
+      const w = ownerWin && !ownerWin.isDestroyed() ? ownerWin : shellFor(contents);
+      if (w && !w.isDestroyed()) w.setFullScreen(!w.isFullScreen());
       return;
     }
     // Shell shortcuts pressed while a guest <webview> has focus never reach
     // the shell's keydown handler, so forward them to the embedding window.
     if (input.type === 'keyDown') {
-      const host = contents.hostWebContents;
+      const host = hostOf();
       if (host && !host.isDestroyed()) {
         const k = input.key.toLowerCase();
         let act = '';
@@ -3284,17 +3469,7 @@ function wireGuest(contents, opts = {}) {
   });
 }
 
-// Ctrl+0 inside a guest page can't reach the host keydown handler, so reset
-// zoom from the guest's own input stream
-app.on('web-contents-created', (_e, contents) => {
-  if (contents.getType() !== 'webview') return;
-  trace('guest:created');
-  contents.once('did-start-loading', () => trace('guest:did-start-loading'));
-  contents.once('did-start-navigation', () => trace('guest:did-start-navigation'));
-  contents.once('dom-ready', () => trace('guest:dom-ready'));
-  contents.once('did-finish-load', () => trace('guest:did-finish-load'));
-  wireGuest(contents);
-});
+// Views are wired when the tab store creates them; popups when adopted.
 
 app.whenReady().then(async () => {
   if (!app.hasSingleInstanceLock()) return;   // losing second launch: quit pending

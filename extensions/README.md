@@ -21,7 +21,7 @@ The app loads this extension into the normal profile session only
 load it. darkblood does not store passwords: the vault and the sign-in belong to
 Proton Pass.
 
-Known limit: Electron does not inject extension content scripts into
-`<webview>` guests (checked with a minimal MV3 extension as well), so Proton
-Pass cannot draw its autofill icon inside a darkblood tab while tabs are
-`<webview>` elements. The extension, its popup and its own pages do load.
+Tabs are `WebContentsView` objects, so extension content scripts run in them.
+The UI test proves this with Proton Pass's own main-world script: the page's
+`navigator.credentials.get` is patched. The vault, the in-page icon and the
+save prompt appear after the user signs in to Proton Pass himself.

@@ -20,9 +20,154 @@ if (PRIVATE) {
   document.title = 'darkblood — private';
 }
 
+/* ---------- the page hole ---------- */
+// Every tab lives in a native view placed over #views. Report that hole to
+// main; the view follows the find bar, the docked panel, the omni list and the
+// bottom bars. Shell HTML can never paint over the view, so those are either
+// part of the layout or they hide the page while they are open.
+function computePageRect() {
+  const el = $('views');
+  if (!el) return { x: 0, y: 0, width: 1, height: 1 };
+  const r = el.getBoundingClientRect();
+  const omni = $('omni');
+  const omniH = omni && omni.classList.contains('open') ? omni.offsetHeight : 0;
+  const top = Math.max(0, Math.min(omniH, r.height - 40));
+  let bottom = 0;
+  const bars = [$('dlbar'), $('statusbar'), document.querySelector('.host-toast.show'), document.querySelector('.perm-prompt.show')];
+  for (const node of bars) {
+    if (!node) continue;
+    const s = getComputedStyle(node);
+    if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) continue;
+    const b = node.getBoundingClientRect();
+    if (b.height > 0) bottom = Math.max(bottom, Math.round(innerHeight - b.top));
+  }
+  return {
+    x: Math.round(r.left), y: Math.round(r.top + top),
+    width: Math.max(1, Math.round(r.width)),
+    height: Math.max(1, Math.round(r.height - top - bottom))
+  };
+}
+
+let lastRectJson = '';
+function reportBounds(force) {
+  const rect = computePageRect();
+  const json = JSON.stringify(rect);
+  if (!force && json === lastRectJson) return;
+  lastRectJson = json;
+  window.darkblood?.tabBounds?.(rect);
+}
+setInterval(reportBounds, 400);
+window.addEventListener('resize', () => reportBounds(true));
+try { new ResizeObserver(() => reportBounds(true)).observe($('views')); } catch {}
+reportBounds(true);
+
+// A modal that must cover the page hides the native view until it closes.
+let hiddenFor = '';
+function hidePage(reason) {
+  if (hiddenFor) return;
+  hiddenFor = reason;
+  if (active) window.darkblood?.tabHide?.(active);
+}
+function showPage(reason) {
+  if (hiddenFor !== reason) return;
+  hiddenFor = '';
+  if (active) window.darkblood?.tabShow?.(active);
+}
+
 let nextId = 0;
 let tabs = [];          // { id, webview, title, url }
 let active = null;
+
+/* ---------- tab views: a proxy for the WebContentsView in main ---------- */
+// A tab is a native view placed in the #views hole. This proxy keeps the old
+// webview-shaped API so the rest of the shell does not care where the page
+// lives, and forwards events main sends for one tab id.
+const guestByTab = new Map();
+
+window.darkblood?.onTabEvent?.((msg) => {
+  if (!msg) return;
+  const id = Number(msg.tabId);
+  const guest = guestByTab.get(id);
+  if (!guest) return;
+  const type = msg.type;
+  const p = msg.payload || {};
+  if ((type === 'did-navigate' || type === 'did-navigate-in-page') && p.url) guest._url = p.url;
+  if (type === 'media-started-playing') guest._audible = p.audible !== false;
+  if (type === 'media-paused') guest._audible = !!p.audible;
+  const listeners = guest._listeners.get(type);
+  if (listeners) for (const cb of [...listeners]) { try { cb(p); } catch (e) { console.error(e); } }
+});
+
+function createGuest(tab, url) {
+  const listeners = new Map();
+  const guest = {
+    _url: String(url || ''),
+    _zoom: 1,
+    _muted: false,
+    _audible: false,
+    _alive: true,
+    _listeners: listeners,
+    wcId: 0,
+    get isConnected() { return guest._alive; },
+    get src() { return guest._url; },
+    addEventListener(type, cb) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(cb);
+    },
+    removeEventListener(type, cb) { listeners.get(type)?.delete(cb); },
+    getURL() { return guest._url; },
+    getWebContentsId() { return guest.wcId; },
+    loadURL(u) { guest._url = String(u); window.darkblood.tabNav(tab.id, guest._url); },
+    reload() { window.darkblood.tabReload(tab.id); },
+    stop() { window.darkblood.tabStop(tab.id); },
+    focus() { window.darkblood.tabFocus(tab.id); },
+    executeJavaScript(code, userGesture) { return window.darkblood.tabJs(tab.id, code, !!userGesture); },
+    findInPage(text, opts) { window.darkblood.tabFind(tab.id, text, opts || null); },
+    stopFindInPage(action) { window.darkblood.tabFindStop(tab.id, action || 'clearSelection'); },
+    getZoomFactor() { return guest._zoom; },
+    setZoomFactor(f) { guest._zoom = Number(f) || 1; window.darkblood.tabZoom(tab.id, guest._zoom); },
+    isAudioMuted() { return guest._muted; },
+    setAudioMuted(m) { guest._muted = !!m; window.darkblood.tabMute(tab.id, guest._muted); },
+    isCurrentlyAudible() { return guest._audible; },
+    emitFail(message) {
+      const cbs = listeners.get('did-fail-load');
+      if (cbs) for (const cb of [...cbs]) { try { cb({ isMainFrame: true, errorDescription: message }); } catch {} }
+    },
+    remove() {
+      if (!guest._alive) return;
+      guest._alive = false;
+      guestByTab.delete(tab.id);
+      window.darkblood.tabSleep(tab.id);
+    }
+  };
+  guestByTab.set(tab.id, guest);
+  window.darkblood.tabCreate({ tabId: tab.id, extReqId: Number(tab.extReqId) || 0 })
+    .then((r) => {
+      if (!guest._alive) return;
+      if (!r || !r.ok) {
+        guest.emitFail((r && r.error) || 'could not create the page view');
+        return;
+      }
+      guest.wcId = r.wcId;
+      // the view exists and main can now load it; this also means the first
+      // event (dom-ready) can find the webContents id already set
+      if (guest._url) window.darkblood.tabNav(tab.id, guest._url);
+      // activate() may have run before this async create finished; the view is
+      // created hidden, so the active tab must claim the screen now
+      if (tab.id === active) {
+        window.darkblood.tabShow(tab.id);
+        window.darkblood.mediaActive(guest.wcId);
+      }
+    })
+    .catch((e) => guest.emitFail(String((e && e.message) || e)));
+  return guest;
+}
+
+function dropGuest(id) {
+  const g = guestByTab.get(Number(id));
+  if (g) g._alive = false;
+  guestByTab.delete(Number(id));
+}
 let bookmarkedUrls = new Set();   // for the will-navigate scroll save (sync check)
 let recent = [];        // tab ids in the order they were shown; the last one is the newest
 // Deliberately fixed (not a setting): a runaway session file must not open
@@ -37,7 +182,7 @@ window.darkblood?.onExtCreateTab?.((url, handoff, reqId) => {
   const t = createTab(url || undefined);
   // only extension-initiated tabs owe the extension API a reply; it echoes the
   // request id back so the reply settles this call and no other
-  if (!handoff) t.pendingExtReply = Number(reqId) || 0;
+  if (!handoff) t.extReqId = Number(reqId) || 0;
 });
 
 /* ---------- tab lifecycle ---------- */
@@ -69,42 +214,15 @@ function attachWebview(tab, url, opts = {}) {
     tab.sbVideo = null;
     tab.sbSegs = null;
   }
-  tab.extRegistered = false;   // a new webview is a new webContents id
   tab.audio = false;           // a new guest starts silent; media events update this
-  const webview = document.createElement('webview');
-  // without this Chromium blocks window.open() before any handler runs, so
-  // OAuth/passkey popups silently returned null; main.js routes every request
-  webview.setAttribute('allowpopups', '');
-  // Chromium's PDF viewer is a plugin; without this a PDF link downloads
-  webview.setAttribute('plugins', '');
-  webview.partition = PARTITION;   // must come before src
-  webview.classList.add('hidden');
-  $('views').appendChild(webview);
+  const webview = createGuest(tab, url);
 
   webview.addEventListener('dom-ready', () => {
-    // dom-ready fires for a page that finished loading in the background too.
-    // Revealing it here would stack it over the tab the user actually picked.
-    if (tab.id === active) webview.classList.remove('hidden');
-    // guest webContents id only resolves after dom-ready
-    try {
-      const id = webview.getWebContentsId();
-      // dom-ready fires again on every reload; registering the same guest twice
-      // stacks a listener per load in the extensions bridge
-      if (!tab.extRegistered) { tab.extRegistered = true; window.darkblood?.extAddTab?.(id); }
-      if (tab.id === active) {
-        window.darkblood?.extSelectTab?.(id);
-        // display sleep follows the tab on screen
-        window.darkblood?.mediaActive?.(id);
-      }
-      if (tab.pendingExtReply) {
-        const reqId = tab.pendingExtReply;
-        tab.pendingExtReply = 0;
-        window.darkblood?.extTabCreated?.(id, reqId);
-      }
-    } catch {}
-    // the guest id only exists now, so this is the first moment Back/Forward
-    // can be read for this tab
-    if (tab.id === active) updateNav();
+    if (tab.id === active) {
+      // display sleep follows the tab on screen
+      window.darkblood?.mediaActive?.(webview.getWebContentsId());
+      updateNav();
+    }
   });
   webview.addEventListener('page-title-updated', (e) => {
     const changed = e.title !== tab.title;
@@ -159,59 +277,9 @@ function attachWebview(tab, url, opts = {}) {
     if (t && Number.isFinite(t.lastScrollY))
       window.darkblood?.bookmarkScroll?.(cur, t.lastScrollY)?.catch?.(() => {});
   });
-  // a redirect can also land on a .user.js; intercept it before it renders
-  webview.addEventListener('will-redirect', (e) => {
-    if (!isUserScriptUrl(e.url)) return;
-    e.preventDefault();
-    offerUserscript(e.url);
-  });
-  webview.addEventListener('context-menu', async (e) => {
-    const p = e.params || {};
-    // the menu has a "Copy link text" item, but context-menu params carry no
-    // anchor text — read it from the element under the cursor first
-    let linkText = '';
-    if (p.linkURL) {
-      try {
-        // params.x/y arrive in host-window coordinates; elementFromPoint wants
-        // guest CSS pixels, so undo the webview's offset (and zoom, if any)
-        const wr = webview.getBoundingClientRect();
-        const z = (webview.getZoomFactor && webview.getZoomFactor()) || 1;
-        const gx = Math.round(((p.x || 0) - wr.left) / z);
-        const gy = Math.round(((p.y || 0) - wr.top) / z);
-        linkText = await withTimeout(webview.executeJavaScript(
-          '(() => { const el = document.elementFromPoint(' + gx + ', ' + gy + ');' +
-          ' const a = el && el.closest && el.closest("a");' +
-          ' return (a && (a.innerText || a.textContent || "").trim()) || ""; })()', true), 600) || '';
-      } catch {}
-    }
-    // a video player often reports only a blob: address; ask the page for the
-    // real source so main can offer mpv when one exists
-    let videoSrc = '';
-    if (p.mediaType === 'video') {
-      try {
-        videoSrc = await withTimeout(webview.executeJavaScript(
-          '(() => { const v = [...document.querySelectorAll("video")].find((x) => (x.currentSrc || x.src));' +
-          ' return v ? String(v.currentSrc || v.src) : ""; })()', true), 600) || '';
-      } catch {}
-    }
-    try {
-      const info = {
-        wcId: webview.getWebContentsId(),
-        linkText,
-        videoSrc,
-        params: {
-          x: p.x, y: p.y, linkURL: p.linkURL, srcURL: p.srcURL,
-          selectionText: p.selectionText, isEditable: p.isEditable,
-          pageURL: p.pageURL, mediaType: p.mediaType
-        }
-      };
-      // Links, pictures, media and fields keep the native menu: it has the
-      // actions for that target. A plain page area gets the host menu, which
-      // adds Notes and AI and opens the native menu as "More actions".
-      if (!p.linkURL && !p.srcURL && !p.isEditable) showPageMenu(webview, info);
-      else window.darkblood?.ctxShow?.(info);
-    } catch {}
-  });
+  // a .user.js reached by a redirect was already stopped in main, which sends
+  // this event instead of loading the file as a page
+  webview.addEventListener('userscript', (e) => { if (e.url) offerUserscript(e.url); });
   // ad suppression: cosmetic kill-list, in-stream ad finisher, SponsorBlock
   // skipping — the hook guards itself, so re-running it is cheap and makes a
   // freshly edited hook take effect on SPA navigations too
@@ -256,13 +324,9 @@ function attachWebview(tab, url, opts = {}) {
   });
   // every navigation or reload is a fresh viewport measurement, not just the
   // src set in attachWebview
-  webview.addEventListener('did-start-loading', () => markGuestLoad(webview));
   // the page has finished loading: if the window changed width while it was
   // loading, its first layout measured a viewport it no longer has
-  webview.addEventListener('did-stop-loading', () => {
-    const t = tabs.find((x) => x.webview === webview);
-    if (t) repairGuestWidth(t);
-  });
+
   webview.addEventListener('found-in-page', (e) => {
     if (tab.id === active) {
       const r = e.result;
@@ -289,82 +353,10 @@ function attachWebview(tab, url, opts = {}) {
 
   // the page measures this width when it starts loading; a later change means
   // it planned its layout against a viewport it no longer has (see resync)
-  markGuestLoad(webview);
-  // start the load only once every listener above is in place: a dbapp:// or
-  // file:// page can finish before a src set earlier would have been observed
-  // and its dom-ready would then be missed (relay never injected)
-  webview.src = url;
-
+  // createGuest already started the load once main returned the wc id; every
+  // listener above was registered before that happened
   return webview;
 }
-
-/* ---------- guest viewport resync ---------- */
-
-// A guest inherits its element's width when it attaches, and its page measures
-// that width when it starts loading. On a saved-maximized launch the shell is
-// still at its restored size for the first ~200ms, so a page that boots in that
-// gap plans a narrow layout (Pinterest: 4-5 fat columns) and a width-driven
-// masonry never re-measures — the wide empty bands. A height-only jiggle can
-// never repair that. This is a real WIDTH change, held while the element is on
-// screen and then released, so the page measures its true size again.
-const WIDTH_NUDGE = 96;   // wider than a column gutter: crosses a breakpoint
-const WIDTH_HOLD = 400;   // long enough for a debounced resize handler to run
-const BOOT_MS = 5000;     // a page can still be hydrating after did-stop-loading
-const widthNudgeTimers = new WeakMap();
-
-function nudgeGuestWidth(webview) {
-  if (!webview || !webview.isConnected) return;
-  if (!webview.clientWidth) return;   // no box: the guest cannot re-measure
-  const prev = webview.style.width;
-  webview.style.width = 'calc(100% - ' + WIDTH_NUDGE + 'px)';
-  clearTimeout(widthNudgeTimers.get(webview));
-  widthNudgeTimers.set(webview, setTimeout(() => {
-    webview.style.width = prev;
-    widthNudgeTimers.delete(webview);
-  }, WIDTH_HOLD));
-}
-
-// the width the page saw when it started loading; a later difference means it
-// planned against a viewport it no longer has. did-start-loading can fire more
-// than once per navigation, so the first width of a load is the one that counts
-function markGuestLoad(webview) {
-  if (!webview._loading) webview._loadW = webview.clientWidth;
-  webview._loading = true;
-  webview._stale = false;
-  clearTimeout(webview._bootTimer);
-  webview._bootTimer = setTimeout(() => { webview._loading = false; }, BOOT_MS);
-}
-
-// repair a guest that loaded at a different width, but only while its tab is
-// visible: a hidden element gives its guest no box to re-measure into, so the
-// tab is repaired when it is activated instead
-function repairGuestWidth(tab) {
-  const webview = tab?.webview;
-  if (!webview || tab.sleeping || !webview._stale) return;
-  if (!webview.clientWidth || webview.classList.contains('hidden')) return;
-  webview._stale = false;
-  nudgeGuestWidth(webview);
-}
-
-// only a load that straddled a resize can be stuck on the old width; a page
-// that already finished loading handles later resizes itself (verified on
-// maximize/unmaximize), so it is never squeezed again
-let guestSyncTimer = 0;
-function resyncGuestSizes() {
-  for (const tab of tabs) {
-    const webview = tab.webview;
-    if (!webview || tab.sleeping) continue;
-    if (webview._loading && Math.abs(webview.clientWidth - webview._loadW) >= 80) {
-      webview._loadW = webview.clientWidth;
-      webview._stale = true;
-    }
-    repairGuestWidth(tab);
-  }
-}
-window.addEventListener('resize', () => {
-  clearTimeout(guestSyncTimer);
-  guestSyncTimer = setTimeout(resyncGuestSizes, 180);
-});
 
 // hold the first guest until a saved-maximized shell has actually reached its
 // final width. Creating it earlier makes its page measure the 1280 restore size
@@ -437,8 +429,6 @@ function stopHostTimers(webview) {
     if (t) { clearInterval(t); map.delete(webview); }
   }
   if (webview._bootTimer) { clearTimeout(webview._bootTimer); webview._bootTimer = 0; }
-  clearTimeout(widthNudgeTimers.get(webview));
-  widthNudgeTimers.delete(webview);
 }
 
 function sleepTab(tab) {
@@ -529,8 +519,8 @@ async function closeTab(id) {
   if (i === -1) return;
   const tab = tabs[i];
   if (tab.webview) await saveScroll(tab.webview);
-  try { window.darkblood?.extRemoveTab?.(tabs[i].webview.getWebContentsId()); } catch {}
-  tabs[i].webview.remove();
+  dropGuest(id);
+  window.darkblood.tabClose(id);
   tabs.splice(i, 1);
   scheduleSave();
   if (tabs.length === 0) { window.darkblood.win('close'); return; }
@@ -583,15 +573,6 @@ function syncScrollSampler() {
 
 syncScrollSampler();
 
-// host-side veil fades out over the views on tab switch (webviews ignore opacity)
-function veilViews() {
-  if (REDUCED.matches) return;
-  const v = $('views');
-  v.classList.remove('switching');
-  void v.offsetWidth;
-  v.classList.add('switching');
-}
-
 function activate(id) {
   const t = tabs.find((x) => x.id === id);
   if (t?.sleeping) {
@@ -605,16 +586,11 @@ function activate(id) {
   const r = recent.indexOf(id);
   if (r !== -1) recent.splice(r, 1);
   recent.push(id);
-  if (switched) veilViews();
-  for (const x of tabs) {
-    x.webview?.classList.toggle('hidden', x.id !== id);
-    x.placeholder?.classList.toggle('hidden', x.id !== id);
-  }
-  // a tab that was hidden laid out for a zero/wrong box; give it its real size
-  // back as it comes to the front
-  if (switched && t && t.webview) repairGuestWidth(t);
+  for (const x of tabs) x.placeholder?.classList.toggle('hidden', x.id !== id);
+  // the native page view follows the active tab; background views stay alive
+  if (t && !t.sleeping) window.darkblood?.tabShow?.(id);
   $('url').value = t && t.url ? t.url : '';
-  $('url').placeholder = t?.webview?.src?.startsWith('file://') ? 'Search or enter address' : '';
+  $('url').placeholder = String(t?.url || '').startsWith('file://') ? 'Search or enter address' : '';
   if (t) t.lastActive = Date.now();
   updateNav();
   refreshShield();
@@ -732,10 +708,36 @@ $('tabs').addEventListener('pointerdown', (e) => {
   try { node.setPointerCapture(e.pointerId); } catch {}
 });
 
+// The page is a native view: it eats the pointer as soon as the drag leaves the
+// strip. Freeze it to a still and hide it for the drag, so tear-off and edge
+// scrolling keep their DOM pointer capture.
+function freezePage() {
+  const token = dragT;
+  const t = tabs.find((x) => x.id === active);
+  if (!t?.webview) return;
+  // hide at once: the pointer must not reach the native view even one frame
+  // before the still arrives
+  hidePage('tabdrag');
+  const v = $('views');
+  v.classList.add('frozen');
+  window.darkblood.tabStill(t.webview.getWebContentsId()).then((still) => {
+    if (dragT !== token) return;
+    if (still && still.ok) v.style.backgroundImage = 'url(' + still.dataUrl + ')';
+  }).catch(() => {});
+}
+
+function thawPage() {
+  const v = $('views');
+  v.classList.remove('frozen');
+  v.style.backgroundImage = '';
+  showPage('tabdrag');
+}
+
 // the press crossed the threshold: lift the tab out of the flow
 function beginDrag() {
   const d = dragT, strip = stripNode(), node = d.node;
   d.active = true;
+  freezePage();
   // a press that re-rendered the strip can have moved the node (which releases
   // its capture); take it back before the pointer can leave the strip
   try { node.setPointerCapture(d.pointerId); } catch {}
@@ -802,6 +804,7 @@ function endDrag(commit) {
   if (!d) return;
   dragT = null;
   dragEdge = 0;
+  thawPage();
   if (dragRAF) { cancelAnimationFrame(dragRAF); dragRAF = 0; }
   const strip = stripNode(), node = d.node;
   if (d.ghost) { d.ghost.remove(); d.ghost = null; }
@@ -1150,6 +1153,8 @@ window.darkblood?.onCtxAction?.((a) => {
     case 'close-right': closeMany(tabs.slice(tabs.indexOf(tab) + 1).filter((t) => !t.pinned)); break;
     case 'reopen': reopenClosed(); break;
     case 'screenshot': openShotMenu(); break;
+    case 'page-notes': sendPageToNotes(); break;
+    case 'page-ai': askPageFromMenu(); break;
   }
 });
 
@@ -1259,7 +1264,6 @@ $('pop-grip').addEventListener('pointerdown', (e) => {
   document.body.classList.add('pop-resizing');
   const move = (ev) => {
     panel.style.width = popClamp(sw + ev.clientX - sx, 360, Math.min(560, innerWidth - 16)) + 'px';
-    panel.style.height = popClamp(sh + ev.clientY - sy, 420, Math.min(680, innerHeight - 16)) + 'px';
   };
   const end = () => {
     grip.removeEventListener('pointermove', move);
@@ -1268,7 +1272,6 @@ $('pop-grip').addEventListener('pointerdown', (e) => {
     document.body.classList.remove('pop-resizing');
     if (!panel.hidden) {
       localStorage.setItem('pop-size', JSON.stringify({ w: panel.offsetWidth, h: panel.offsetHeight }));
-      placePop(null);
     }
   };
   grip.addEventListener('pointermove', move);
@@ -1436,12 +1439,14 @@ function pickTabSearch(i) {
   const t = tsItems[i];
   if (!t) return;
   $('tab-search').hidden = true;
+  showPage('tabsearch');
   activate(t.id);
   tabs.find((x) => x.id === active)?.webview?.focus();
 }
 
 function openTabSearch() {
   closePageMenu();
+  hidePage('tabsearch');
   tsSel = 0;
   $('ts-input').value = '';
   $('tab-search').hidden = false;
@@ -1453,6 +1458,7 @@ function openTabSearch() {
 function closeTabSearch(focus = true) {
   if ($('tab-search').hidden) return;
   $('tab-search').hidden = true;
+  showPage('tabsearch');
   if (focus) tabs.find((t) => t.id === active)?.webview?.focus();
 }
 
@@ -1487,6 +1493,7 @@ function closeUserscript() {
   if (!usPending) return;
   usPending = null;
   $('us-install').hidden = true;
+  showPage('userscript');
 }
 
 async function offerUserscript(url) {
@@ -1512,6 +1519,7 @@ async function offerUserscript(url) {
   }
   $('us-ok').disabled = false;
   $('us-install').hidden = false;
+  hidePage('userscript');
   $('us-ok').focus();
 }
 
@@ -1613,6 +1621,7 @@ window.addEventListener('blur', closePageMenu);
 function openShotMenu() {
   const t = tabs.find((x) => x.id === active);
   if (!t?.webview) { hostToast('Open a web page first'); return; }
+  hidePage('shotmenu');
   const m = $('shot-menu');
   m.hidden = false;
   const w = m.offsetWidth || 210;
@@ -1621,7 +1630,7 @@ function openShotMenu() {
   m.querySelector('button')?.focus();
 }
 
-function closeShotMenu() { $('shot-menu').hidden = true; }
+function closeShotMenu() { $('shot-menu').hidden = true; showPage('shotmenu'); }
 
 async function shotSave(mode, rect) {
   const t = tabs.find((x) => x.id === active);
@@ -1638,14 +1647,23 @@ async function shotSave(mode, rect) {
 
 // Drag a box over the page. The overlay is in the shell; the rect is converted
 // to the guest's own coordinates before it reaches capturePage.
-function shotRegion() {
+async function shotRegion() {
   const t = tabs.find((x) => x.id === active);
   const wv = t?.webview;
   if (!wv) { hostToast('Open a web page first'); return; }
+  // the page view covers the shell, so take a still, hide the view and drag on
+  // the still; the rect is then relative to the #views hole
+  const hole = $('views').getBoundingClientRect();
+  const still = await window.darkblood.tabStill(navWcId(t)).catch(() => null);
+  hidePage('shotregion');
   const ov = $('shot-region');
   const sel = $('shot-sel');
   ov.hidden = false;
   sel.hidden = true;
+  ov.style.backgroundImage = still && still.ok ? 'url(' + still.dataUrl + ')' : 'none';
+  ov.style.backgroundRepeat = 'no-repeat';
+  ov.style.backgroundPosition = Math.round(hole.left) + 'px ' + Math.round(hole.top) + 'px';
+  ov.style.backgroundSize = Math.round(hole.width) + 'px ' + Math.round(hole.height) + 'px';
   let sx = 0, sy = 0, dragging = false;
   const draw = (e) => {
     const x = Math.min(sx, e.clientX), y = Math.min(sy, e.clientY);
@@ -1657,6 +1675,8 @@ function shotRegion() {
   const cleanup = () => {
     ov.hidden = true;
     sel.hidden = true;
+    ov.style.backgroundImage = '';
+    showPage('shotregion');
     ov.removeEventListener('pointerdown', down);
     window.removeEventListener('pointermove', move);
     window.removeEventListener('pointerup', up);
@@ -1674,7 +1694,7 @@ function shotRegion() {
   const up = (e) => {
     if (!dragging) { cleanup(); return; }
     dragging = false;
-    const b = wv.getBoundingClientRect();
+    const b = $('views').getBoundingClientRect();
     const left = Math.max(b.left, Math.min(sx, e.clientX));
     const top = Math.max(b.top, Math.min(sy, e.clientY));
     const right = Math.min(b.right, Math.max(sx, e.clientX));
@@ -2006,8 +2026,8 @@ function savedPopSize() {
 
 function applyPopSize() {
   const s = savedPopSize();
+  // docked: width is remembered, height follows the page column
   $('pop-panel').style.width = s.w + 'px';
-  $('pop-panel').style.height = s.h + 'px';
 }
 
 // keep the rectangle on screen, preferably next to the button that opened it
@@ -2034,10 +2054,8 @@ function showPop(name, anchor) {
   // the last panel used is the floating one, not the docked page behind it
   localStorage.setItem('side-tool', '');
   const panel = $('pop-panel');
-  const wasHidden = panel.hidden;
   panel.hidden = false;   // unhide before a new webview is created, so its guest attaches
   applyPopSize();
-  if (wasHidden) placePop(anchor);
   for (const [tool, wv] of sideViews) {
     if (POP_TOOLS.includes(tool)) wv.classList.toggle('hidden', tool !== name);
   }
@@ -3136,6 +3154,7 @@ let omniGen = 0;
 function hideOmni() {
   omni.classList.remove('open');
   omniSel = -1;
+  requestAnimationFrame(() => reportBounds(true));
 }
 
 function pick(item) {
@@ -3147,6 +3166,7 @@ function pick(item) {
 function renderOmni() {
   if (!omniItems.length) { hideOmni(); return; }
   omni.classList.add('open');
+  requestAnimationFrame(() => reportBounds(true));
   const r = $('url-pill').getBoundingClientRect();
   omni.style.left = r.left + 'px';
   omni.style.right = (window.innerWidth - r.right) + 'px';

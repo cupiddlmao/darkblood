@@ -260,11 +260,15 @@ async function main() {
     const ppDir = path.join(ROOT, 'extensions', 'proton-pass');
     const hasPP = fs.existsSync(path.join(ppDir, 'manifest.json'));
     if (hasPP) {
-      // Electron 45 does not inject extension content scripts into <webview>
-      // guests (checked with a two-line MV3 content script too), so the in-page
-      // autofill icon cannot appear in a tab. The extension, its popup and its
-      // pages load; the browser side is ready for the day tabs move off
-      // <webview>.
+      // A tab is a WebContentsView now, so extension content scripts run in it.
+      // Proton Pass patches navigator.credentials from its MAIN-world script at
+      // document_start; that is proof its content script reached this page even
+      // when the vault is signed out (the orchestrator draws nothing then).
+      await shell.eval(`navigate('http://127.0.0.1:${srvPort}/login.html').then(() => 'ok')`);
+      const ppHook = await waitFor(async () => await shell.eval(
+        "(() => { const t = tabs.find((x) => x.id === active); if (!t || !t.webview) return false; " +
+        "return t.webview.executeJavaScript('String(navigator.credentials.get).indexOf(\"native code\") < 0').catch(() => false); })()"), 20000);
+      check('Proton Pass content script runs in a tab', !!ppHook);
       await shell.eval("createTab('chrome-extension://ghmbeldphafepmbegfdlkpapadhbakde/popup.html'); 'ok'");
       const ppUrl = await waitFor(async () => {
         const u = await shell.eval("(() => { try { const t = tabs.find((x) => x.id === active); return t.webview.getURL(); } catch { return ''; } })()");
@@ -286,6 +290,48 @@ async function main() {
       (await shell.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'UI Test Page');
     check('test page opens', !!titled);
     if (!titled) throw new Error('test page did not open');
+
+    // ---------- find in page (through the tab view) ----------
+    await shell.eval("openFind(); 'ok'");
+    check('find bar opens', !!await shell.eval("document.getElementById('findbar').classList.contains('open')"));
+    await shell.eval("const i = document.getElementById('find-input'); i.value = 'UI Test'; i.dispatchEvent(new Event('input')); 'ok'");
+    const findCount = await waitFor(async () => {
+      const c = await shell.eval("document.getElementById('find-count').textContent");
+      return /\d+\/\d+/.test(String(c)) ? c : '';
+    }, 8000);
+    check('find counts matches in the page', !!findCount, String(findCount));
+    await shell.eval("closeFind(); 'ok'");
+    check('find bar closes', !await shell.eval("document.getElementById('findbar').classList.contains('open')"));
+
+    // ---------- history for a tab view ----------
+    await shell.eval(`navigate('http://127.0.0.1:${srvPort}/tall.html').then(() => 'ok')`);
+    const tallOpen = await waitFor(async () =>
+      String(await shell.eval("(tabs.find((t) => t.id === active) || {}).url || ''")).endsWith('/tall.html'));
+    check('the next page opens', !!tallOpen);
+    await shell.eval("navStep('back'); 'ok'");
+    const backUrl = await waitFor(async () => {
+      const u = String(await shell.eval("(tabs.find((t) => t.id === active) || {}).url || ''"));
+      return u.endsWith('/page.html') ? u : '';
+    }, 8000);
+    check('back returns to the previous page', !!backUrl, String(backUrl));
+
+    // ---------- sleep and wake ----------
+    const keepTab = await shell.eval("active");
+    await shell.eval("prefs.sleepMinutes = -1; armQuickSleep(); 'ok'");
+    await shell.eval(`createTab('http://127.0.0.1:${srvPort}/tall.html', { background: true }); 'ok'`);
+    const slept = await waitFor(async () => await shell.eval(
+      "tabs.some((t) => t.sleeping)"), 12000);
+    check('an inactive tab falls asleep', !!slept);
+    const sleptId = await shell.eval("(tabs.find((t) => t.sleeping) || {}).id || 0");
+    if (sleptId) {
+      await shell.eval(`activate(${sleptId}); 'ok'`);
+      const woke = await waitFor(async () => await shell.eval(
+        `(() => { const t = tabs.find((x) => x.id === ${sleptId}); return !!t && !t.sleeping && !!t.webview && t.webview.getWebContentsId() > 0; })()`), 12000);
+      check('a sleeping tab wakes with a new view', !!woke);
+    } else {
+      check('a sleeping tab wakes with a new view', false, 'nothing slept');
+    }
+    await shell.eval(`activate(${keepTab}); prefs.sleepMinutes = 15; 'ok'`);
 
     await shell.eval("document.getElementById('btn-star').click(); 'ok'");
     const marked = await waitFor(async () =>
@@ -353,15 +399,15 @@ async function main() {
       return { w: r.width, h: r.height, winW: innerWidth, winH: innerHeight,
         hidden: document.getElementById('pop-panel').hidden };
     })()`);
-    check('the panel is a small floating rectangle',
-      popBox && !popBox.hidden && popBox.w >= 380 && popBox.w <= 560 &&
-      popBox.h >= 480 && popBox.h <= 680 && popBox.w <= popBox.winW * 0.75,
+    check('the panel is a docked column beside the page',
+      popBox && !popBox.hidden && popBox.w >= 360 && popBox.w <= 560 &&
+      popBox.w <= popBox.winW * 0.75,
       JSON.stringify(popBox));
     const pageWidthOpen = await shell.eval("document.getElementById('views').getBoundingClientRect().width");
     await shell.eval("document.getElementById('pop-close').click(); 'ok'");
     const pageWidthClosed = await shell.eval("document.getElementById('views').getBoundingClientRect().width");
-    check('the panel does not resize the page',
-      Math.abs(pageWidthOpen - pageWidthClosed) < 2, pageWidthOpen + ' vs ' + pageWidthClosed);
+    check('the panel takes its own column and shrinks the page',
+      pageWidthOpen < pageWidthClosed - 100, pageWidthOpen + ' vs ' + pageWidthClosed);
 
     await shell.eval("document.getElementById('btn-side-downloads').click(); 'ok'");
     await shell.eval("document.querySelector('#pop-tabs button[data-pop=\"history\"]').click(); 'ok'");
@@ -471,6 +517,11 @@ async function main() {
         const privTitle = await waitFor(async () =>
           (await priv.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'Private Test Page');
         check('private page opens', !!privTitle);
+        await priv.eval(`navigate('http://127.0.0.1:${srvPort}/login.html').then(() => 'ok')`);
+        const privateNativeCred = await waitFor(async () => await priv.eval(
+          "(() => { const t = tabs.find((x) => x.id === active); if (!t || !t.webview) return false; " +
+          "return t.webview.executeJavaScript('String(navigator.credentials.get).indexOf(\"native code\") >= 0').catch(() => false); })()"), 15000);
+        check('private tabs never get the Proton Pass content script', !!privateNativeCred);
         const histClean = await waitFor(() => {
           try {
             const list = JSON.parse(fs.readFileSync(path.join(profile, 'history.json'), 'utf8'));
