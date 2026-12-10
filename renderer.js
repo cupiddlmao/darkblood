@@ -184,10 +184,21 @@ function attachWebview(tab, url, opts = {}) {
           ' return (a && (a.innerText || a.textContent || "").trim()) || ""; })()', true), 600) || '';
       } catch {}
     }
+    // a video player often reports only a blob: address; ask the page for the
+    // real source so main can offer mpv when one exists
+    let videoSrc = '';
+    if (p.mediaType === 'video') {
+      try {
+        videoSrc = await withTimeout(webview.executeJavaScript(
+          '(() => { const v = [...document.querySelectorAll("video")].find((x) => (x.currentSrc || x.src));' +
+          ' return v ? String(v.currentSrc || v.src) : ""; })()', true), 600) || '';
+      } catch {}
+    }
     try {
       const info = {
         wcId: webview.getWebContentsId(),
         linkText,
+        videoSrc,
         params: {
           x: p.x, y: p.y, linkURL: p.linkURL, srcURL: p.srcURL,
           selectionText: p.selectionText, isEditable: p.isEditable,
@@ -1262,6 +1273,11 @@ function runShortcut(act) {
   else if (act === 'r') tabs.find((x) => x.id === active)?.webview.reload();
   else if (act === 'd') toggleBookmark();
   else if (act === 'shift+n') window.darkblood.newPrivateWindow();
+  else if (act === 'shift+m') {
+    // main checks the Settings switch and says so in a toast when it is off
+    const t = tabs.find((x) => x.id === active);
+    window.darkblood?.mpvOpen?.(navWcId(t))?.catch?.(() => {});
+  }
   else if (act === 'shift+a') toggleTabSearch();
   else if (act === 'f') openFind();
   else if (act === '0') resetZoom();
@@ -1299,6 +1315,7 @@ window.addEventListener('keydown', (e) => {
   else if (mod && e.shiftKey && k === 'a') act = 'shift+a';
   else if (mod && e.shiftKey && k === 'b') act = 'shift+b';
   else if (mod && e.shiftKey && k === 'n') act = 'shift+n';
+  else if (mod && e.shiftKey && k === 'm') act = 'shift+m';
   else if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.key === 'ArrowLeft') act = 'back';
   else if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.key === 'ArrowRight') act = 'forward';
   if (act) { e.preventDefault(); runShortcut(act); }

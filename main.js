@@ -32,6 +32,8 @@ const { keyringState } = require('./lib/keyring.js');
 const { readCapped } = require('./lib/read-capped.js');
 const { isGoogleUrl } = require('./lib/google-host.js');
 const { createMediaSleepTracker } = require('./lib/media-sleep.js');
+const { openInMpv, isMpvUrl, isVideoFileUrl } = require('./lib/mpv.js');
+const { spawn } = require('child_process');
 trace('boot:requires-done');
 // electron-chrome-extensions touches guest webContents that may already be
 // destroyed (ExtensionStore.removeTab race): swallow only that, log the rest
@@ -861,6 +863,9 @@ const SETTINGS_DEFAULTS = {
   downloadsUseAbd: true,     // hand downloads to AB Download Manager
   downloadsPort: 15151,      // AB DM REST port
   startup: 'resume',         // 'resume' saved session | 'fresh' new tab
+  mpvPath: 'mpv',            // command used for "open video in mpv"
+  mpvArgs: '',               // extra arguments before the address
+  mpvShortcut: false,        // Ctrl+Shift+M opens the page video in mpv
   windowBounds: null,        // last primary-window geometry + maximized flag
   sitePermissions: {}        // origin -> { camera|microphone|clipboard|location: 'allow'|'block' }
 };
@@ -911,7 +916,8 @@ ipcMain.handle('update:check', () => checkForUpdate({ fetch: net.fetch, current:
 // set fields the page itself cannot write.
 const SETTINGS_PATCH_KEYS = new Set([
   'searchEngine', 'aiSite', 'sleepMinutes', 'accent',
-  'downloadsUseAbd', 'downloadsPort', 'startup'
+  'downloadsUseAbd', 'downloadsPort', 'startup',
+  'mpvPath', 'mpvArgs', 'mpvShortcut'
 ]);
 function sanitizeSettingsPatch(patch, onlyKnown = false) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return {};
@@ -932,6 +938,9 @@ function sanitizeSettingsPatch(patch, onlyKnown = false) {
   if ('accent' in next && !/^#[0-9a-f]{6}$/i.test(String(next.accent))) delete next.accent;
   if ('downloadsUseAbd' in next) next.downloadsUseAbd = !!next.downloadsUseAbd;
   if ('startup' in next && !/^(resume|fresh)$/.test(String(next.startup))) delete next.startup;
+  if ('mpvPath' in next) next.mpvPath = String(next.mpvPath || '').trim().slice(0, 400) || 'mpv';
+  if ('mpvArgs' in next) next.mpvArgs = String(next.mpvArgs || '').slice(0, 400);
+  if ('mpvShortcut' in next) next.mpvShortcut = !!next.mpvShortcut;
   return next;
 }
 
@@ -2825,7 +2834,11 @@ function contextMenuTemplate(info, host) {
   const linkText = (info?.linkText || '').trim();
   const isLink = /^https?:/i.test(link);
   const httpSrc = /^https?:/i.test(src);
-  const isMedia = httpSrc && (p.mediaType === 'video' || p.mediaType === 'audio');
+  const videoSrc = String(info?.videoSrc || '').trim();
+  // the address mpv can really fetch: the menu's srcURL, else what the page reports
+  const mpvSrc = isMpvUrl(src) ? src : (isMpvUrl(videoSrc) ? videoSrc : '');
+  const mediaType = p.mediaType === 'video' || p.mediaType === 'audio' ? p.mediaType : '';
+  const isMedia = !!mediaType;
   const isImage = httpSrc && !isMedia;
   const open = (url, background) => sendCtxAction({ action: 'new-tab-url', url, background: !!background }, host);
   const items = [];
@@ -2834,11 +2847,27 @@ function contextMenuTemplate(info, host) {
   };
 
   if (isMedia) {
-    items.push(
-      { label: 'Copy media address', click: () => copyText(src) },
-      { label: 'Open media in new tab', click: () => open(src) },
-      { label: 'Save media with AB Download Manager', click: () => abdHandoff(src, {}, p.pageURL || '') }
-    );
+    // a blob: media address cannot leave the page, so the link rows stay away
+    if (httpSrc) {
+      items.push(
+        { label: 'Copy media address', click: () => copyText(src) },
+        { label: 'Open media in new tab', click: () => open(src) },
+        { label: 'Save media with AB Download Manager', click: () => abdHandoff(src, {}, p.pageURL || '') }
+      );
+    }
+    if (mediaType === 'video') {
+      // A page player often holds a blob: address that only works inside the
+      // page. Say so instead of handing mpv a dead link; when the page exposes
+      // a real address, offer to copy it.
+      if (mpvSrc) {
+        items.push({ label: 'Open video in mpv', click: () => mpvOpenUrl(mpvSrc) });
+      } else if (src || videoSrc) {
+        items.push({ label: 'Copy video address', click: () => copyText(src || videoSrc) });
+        items.push({ label: 'This video has no direct address for mpv', enabled: false });
+      } else {
+        items.push({ label: 'This video has no address to copy', enabled: false });
+      }
+    }
     sep();
   } else if (isImage) {
     items.push(
@@ -2858,6 +2887,9 @@ function contextMenuTemplate(info, host) {
       { label: 'Copy link address', click: () => copyText(link) }
     );
     if (linkText) items.push({ label: 'Copy link text', click: () => copyText(linkText) });
+    if (isVideoFileUrl(link)) {
+      items.push({ label: /(^|\.)m3u8$/i.test(link.split('?')[0]) ? 'Open live stream in mpv' : 'Open link in mpv', click: () => mpvOpenUrl(link) });
+    }
     items.push({ label: 'Save link with AB Download Manager', click: () => abdHandoff(link, {}, p.pageURL || '') });
     sep();
   }
@@ -2898,6 +2930,43 @@ function contextMenuTemplate(info, host) {
   });
   return items;
 }
+
+// ---------- mpv: open the page video in the user's player ----------
+// The address a page exposes is often a blob: that dies with the page. Take it
+// only when it is a real http(s) file, else say there is nothing to open.
+const MPV_SOURCE_JS = `(() => {
+  const vs = [...document.querySelectorAll('video')];
+  const v = vs.find((x) => !x.paused && !x.ended && (x.currentSrc || x.src)) ||
+            vs.find((x) => x.currentSrc || x.src);
+  return v ? String(v.currentSrc || v.src || '') : '';
+})()`;
+
+async function mpvOpenUrl(url) {
+  if (!isMpvUrl(url)) {
+    hostNotify('This address cannot open in mpv');
+    return { ok: false, error: 'this address cannot open in mpv' };
+  }
+  const r = await openInMpv({ command: settings.mpvPath, extraArgs: settings.mpvArgs, url, spawn });
+  if (!r.ok) hostNotify(r.error);
+  return r;
+}
+
+ipcMain.handle('mpv:open-url', (_e, url) => mpvOpenUrl(url));
+ipcMain.handle('mpv:open', async (_e, wcId) => {
+  if (!settings.mpvShortcut) {
+    hostNotify('The mpv shortcut is off — turn it on in Settings');
+    return { ok: false, error: 'shortcut off' };
+  }
+  const wc = wcFromId(wcId);
+  if (!wc) return { ok: false, error: 'no page' };
+  let src = '';
+  try { src = await wc.executeJavaScript(MPV_SOURCE_JS, true); } catch {}
+  if (!isMpvUrl(src)) {
+    hostNotify('No direct video address on this page — right-click the video to copy its address');
+    return { ok: false, error: 'no direct video address' };
+  }
+  return mpvOpenUrl(src);
+});
 
 ipcMain.on('ctx:show', (e, info) => {
   const host = BrowserWindow.fromWebContents(e.sender);
@@ -3017,6 +3086,7 @@ function wireGuest(contents, opts = {}) {
           else if (input.shift && k === 'a') act = 'shift+a';
           else if (input.shift && k === 'b') act = 'shift+b';
           else if (input.shift && k === 'n') act = 'shift+n';
+          else if (input.shift && k === 'm') act = 'shift+m';
         } else if (input.alt && !input.control && !input.shift && !input.meta) {
           if (input.key === 'ArrowLeft') act = 'back';
           else if (input.key === 'ArrowRight') act = 'forward';

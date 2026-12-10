@@ -92,6 +92,19 @@
   </div>
 
   <div class="field">
+    <div class="lbl"><b>mpv</b><small>Right-click a video or a video link to open it in mpv</small></div>
+    <div class="inline">
+      <input id="f-mpv" type="text" spellcheck="false" style="width: 250px" placeholder="mpv" />
+    </div>
+    <div class="inline" style="margin-top: 8px">
+      <input id="f-mpvargs" type="text" spellcheck="false" style="width: 250px" placeholder="extra arguments (optional)" />
+    </div>
+    <div class="opts" style="padding: 8px 4px 0">
+      <label><input id="f-mpvkey" type="checkbox" /> Ctrl+Shift+M opens the page video in mpv</label>
+    </div>
+  </div>
+
+  <div class="field">
     <div class="lbl"><b>Sleep timer</b><small>Park background tabs after this many minutes</small></div>
     <div class="inline">
       <input id="f-sleep" type="number" min="1" max="240" step="1" />
@@ -282,6 +295,9 @@
     $('f-engine').value = v.searchEngine || 'ddg';
     $('f-ai').value = v.aiSite || 'chatgpt';
     $('f-sleep').value = v.sleepMinutes ?? 15;
+    $('f-mpv').value = v.mpvPath || 'mpv';
+    $('f-mpvargs').value = v.mpvArgs || '';
+    $('f-mpvkey').checked = !!v.mpvShortcut;
     $('f-accent').value = v.accent || '#eb6f92';
     $('f-abd').checked = v.downloadsUseAbd !== false;
     $('f-port').value = v.downloadsPort ?? 15151;
@@ -315,6 +331,9 @@
   $('f-engine').addEventListener('change', () => save({ searchEngine: $('f-engine').value }));
   $('f-ai').addEventListener('change', () => save({ aiSite: $('f-ai').value }));
   $('f-sleep').addEventListener('change', () => save({ sleepMinutes: $('f-sleep').value }));
+  $('f-mpv').addEventListener('change', () => save({ mpvPath: $('f-mpv').value }));
+  $('f-mpvargs').addEventListener('change', () => save({ mpvArgs: $('f-mpvargs').value }));
+  $('f-mpvkey').addEventListener('change', () => save({ mpvShortcut: $('f-mpvkey').checked }));
   $('f-accent').addEventListener('change', () => save({ accent: $('f-accent').value }));
   $('f-abd').addEventListener('change', () => save({ downloadsUseAbd: $('f-abd').checked }));
   $('f-port').addEventListener('change', () => save({ downloadsPort: $('f-port').value }));
