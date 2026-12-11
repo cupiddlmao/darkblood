@@ -98,6 +98,7 @@ window.darkblood?.onTabEvent?.((msg) => {
   if ((type === 'did-navigate' || type === 'did-navigate-in-page') && p.url) guest._url = p.url;
   if (type === 'media-started-playing') guest._audible = p.audible !== false;
   if (type === 'media-paused') guest._audible = !!p.audible;
+  if (type === 'page-zoom') zoomToast(guest, p.factor);
   const listeners = guest._listeners.get(type);
   if (listeners) for (const cb of [...listeners]) { try { cb(p); } catch (e) { console.error(e); } }
 });
@@ -106,7 +107,6 @@ function createGuest(tab, url) {
   const listeners = new Map();
   const guest = {
     _url: String(url || ''),
-    _zoom: 1,
     _muted: false,
     _audible: false,
     _alive: true,
@@ -128,8 +128,6 @@ function createGuest(tab, url) {
     executeJavaScript(code, userGesture) { return window.darkblood.tabJs(tab.id, code, !!userGesture); },
     findInPage(text, opts) { window.darkblood.tabFind(tab.id, text, opts || null); },
     stopFindInPage(action) { window.darkblood.tabFindStop(tab.id, action || 'clearSelection'); },
-    getZoomFactor() { return guest._zoom; },
-    setZoomFactor(f) { guest._zoom = Number(f) || 1; window.darkblood.tabZoom(tab.id, guest._zoom); },
     isAudioMuted() { return guest._muted; },
     setAudioMuted(m) { guest._muted = !!m; window.darkblood.tabMute(tab.id, guest._muted); },
     isCurrentlyAudible() { return guest._audible; },
@@ -333,12 +331,6 @@ function attachWebview(tab, url, opts = {}) {
       }
     } catch {}
     injectUserScripts(webview);
-    applySiteZoom(webview);
-  });
-  // ctrl+wheel inside the guest asks for a zoom change; we own the factor
-  webview.addEventListener('zoom-changed', (e) => {
-    const cur = webview.getZoomFactor();
-    setZoom(webview, e.zoomDirection === 'in' ? cur + 0.1 : cur - 0.1);
   });
   webview.addEventListener('did-navigate', () => injectUserScripts(webview));
   webview.addEventListener('did-navigate-in-page', (e) => {
@@ -1413,7 +1405,9 @@ function runShortcut(act) {
   }
   else if (act === 'shift+a') toggleTabSearch();
   else if (act === 'f') openFind();
-  else if (act === '0') resetZoom();
+  else if (act === 'zoom-in' || act === 'zoom-out' || act === 'zoom-reset') {
+    window.darkblood.tabZoom(active, act);
+  }
   else if (act === 'shift+b') {
     const v = localStorage.getItem('bmbar-hidden') === '1' ? '0' : '1';
     localStorage.setItem('bmbar-hidden', v);
@@ -1450,7 +1444,10 @@ window.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey && !e.altKey && !e.metaKey;
   const k = e.key.toLowerCase();
   let act = '';
-  if (mod && !e.shiftKey && k.length === 1 && 'twlrdf0'.includes(k)) act = k;
+  if (mod && (k === '+' || k === '=')) act = 'zoom-in';
+  else if (mod && k === '-') act = 'zoom-out';
+  else if (mod && !e.shiftKey && k === '0') act = 'zoom-reset';
+  else if (mod && !e.shiftKey && k.length === 1 && 'twlrdf'.includes(k)) act = k;
   else if (mod && e.shiftKey && k === 'a') act = 'shift+a';
   else if (mod && e.shiftKey && k === 'b') act = 'shift+b';
   else if (mod && e.shiftKey && k === 'n') act = 'shift+n';
@@ -1834,16 +1831,6 @@ async function askPageFromMenu(selection) {
 if (window.darkblood?.onNewTab) window.darkblood.onNewTab((url) => createTab(url));
 else console.error('preload API missing — window.darkblood is undefined');
 window.darkblood?.shieldsState && refreshShield();
-
-// Ctrl+0 pressed inside a guest page: main already reset that webContents,
-// this just mirrors it in the tab and shows the toast
-window.darkblood?.onZoomReset?.((url) => {
-  const t = tabs.find((x) => {
-    if (!x.webview) return false;
-    try { return x.webview.getURL() === url; } catch { return false; }
-  });
-  if (t) { t.webview.setZoomFactor(1); zoomToast(t.webview, 1); }
-});
 
 // Shell shortcuts pressed while a web page had focus (main forwards them from the guest)
 window.darkblood?.onShortcut?.(runShortcut);
@@ -2508,10 +2495,6 @@ function syncNewtabPages() {
 
 /* ---------- per-site zoom ---------- */
 
-const siteHost = (url) => {
-  try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; }
-};
-
 function zoomToast(webview, factor) {
   const pct = Math.round(factor * 100) + '%';
   webview.executeJavaScript(`(() => {
@@ -2530,32 +2513,6 @@ function zoomToast(webview, factor) {
   clearTimeout(window.__dbZoomT);
   window.__dbZoomT = setTimeout(() => { el.style.opacity = '0'; }, 900);
 })();`, false).catch(() => {});
-}
-
-async function applySiteZoom(webview) {
-  let url = '';
-  try { url = webview.getURL(); } catch { return; }
-  if (!/^https?:/i.test(url)) return;
-  const host = siteHost(url);
-  if (!host) return;
-  let f = 1;
-  try { f = await window.darkblood.zoomGet(host); } catch {}
-  if (f !== webview.getZoomFactor()) webview.setZoomFactor(f);
-}
-
-function setZoom(webview, factor) {
-  const f = Math.min(5, Math.max(0.25, Math.round(factor * 10) / 10));
-  webview.setZoomFactor(f);
-  zoomToast(webview, f);
-  let url = '';
-  try { url = webview.getURL(); } catch {}
-  const host = siteHost(url);
-  if (host) window.darkblood?.zoomSet?.(host, f)?.catch?.(() => {});
-}
-
-function resetZoom() {
-  const t = tabs.find((x) => x.id === active);
-  if (t?.webview) setZoom(t.webview, 1);
 }
 
 // settings.html / history.html run in a webview (no IPC): same relay pattern as

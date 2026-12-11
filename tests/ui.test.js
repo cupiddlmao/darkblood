@@ -294,6 +294,59 @@ async function main() {
     check('first tab is ready', !!guestReady);
     if (!guestReady) throw new Error('first tab did not become ready');
 
+
+    // ---------- real page zoom through shell and guest input ----------
+    const zoomUrl = `http://127.0.0.1:${srvPort}/page.html`;
+    await shell.eval(`navigate(${JSON.stringify(zoomUrl)}).then(() => 'ok')`);
+    const zoomTarget = await waitTarget(cdpPort, zoomUrl);
+    check('zoom test page opens', !!zoomTarget);
+    if (!zoomTarget) throw new Error('no zoom test target');
+    const pageZoom = await connect(zoomTarget.webSocketDebuggerUrl);
+    const scaleOf = (cdp) => cdp.eval('window.devicePixelRatio');
+    const atScale = (cdp, scale) => waitFor(async () =>
+      Math.abs(await scaleOf(cdp) - scale) < 0.001, 3000);
+    const ctrlKey = async (cdp, key, code, vk, modifiers = 2) => {
+      const props = { key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers };
+      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...props });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...props });
+    };
+    try {
+      const base = await scaleOf(pageZoom);
+      await ctrlKey(pageZoom, '=', 'Equal', 187);
+      check('Ctrl+= in the page increases page zoom', !!await atScale(pageZoom, base * 1.1));
+      await ctrlKey(shell, '-', 'Minus', 189);
+      check('Ctrl+- in the shell changes the page, not the shell', !!await atScale(pageZoom, base));
+      await ctrlKey(pageZoom, '+', 'Equal', 187, 10);
+      check('Ctrl+Shift+= also increases zoom', !!await atScale(pageZoom, base * 1.1));
+      const otherHost = `http://localhost:${srvPort}/page.html`;
+      await shell.eval(`navigate(${JSON.stringify(otherHost)}).then(() => 'ok')`);
+      await waitTarget(cdpPort, otherHost);
+      check('an unzoomed site opens at its default scale', !!await atScale(pageZoom, base));
+      await shell.eval(`navigate(${JSON.stringify(zoomUrl)}).then(() => 'ok')`);
+      await waitTarget(cdpPort, zoomUrl);
+      check('returning to a site restores its remembered scale', !!await atScale(pageZoom, base * 1.1));
+      const sameHost = `http://127.0.0.1:${srvPort}/tall.html`;
+      await shell.eval(`createTab(${JSON.stringify(sameHost)}); 'ok'`);
+      const secondTarget = await waitTarget(cdpPort, sameHost);
+      check('a second tab on the site opens', !!secondTarget);
+      if (!secondTarget) throw new Error('no second zoom test target');
+      const secondZoom = await connect(secondTarget.webSocketDebuggerUrl);
+      try {
+        check('a new tab uses the saved site scale', !!await atScale(secondZoom, base * 1.1));
+        await ctrlKey(secondZoom, '0', 'Digit0', 48);
+        check('Ctrl+0 resets only the site and updates both tabs',
+          !!await atScale(secondZoom, base) && !!await atScale(pageZoom, base));
+      } finally {
+        secondZoom.close();
+        await shell.eval("requestClose(active); 'ok'");
+      }
+    } finally { pageZoom.close(); }
+
+    if (process.argv.includes('--zoom-only')) {
+      process.exitCode = fail ? 1 : 0;
+      return;
+    }
+
     // ---------- Proton Pass (only when the extension is fetched) ----------
     const ppDir = path.join(ROOT, 'extensions', 'proton-pass');
     const hasPP = fs.existsSync(path.join(ppDir, 'manifest.json'));

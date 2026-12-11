@@ -281,7 +281,10 @@ function createWindow(opts = {}) {
     makeView: () => new WebContentsView({
       webPreferences: { session: tabSession, plugins: true, sandbox: true }
     }),
-    wire: (contents) => wireGuest(contents, { owner: w }),
+    wire: (contents, send) => {
+      wirePageZoom(contents, (factor) => send('page-zoom', { factor }));
+      wireGuest(contents, { owner: w });
+    },
     onEvent: (tabId, type, payload) => {
       if (w.isDestroyed()) return;
       // A page's fullscreen button only reaches its own webContents. Electron
@@ -1071,21 +1074,6 @@ ipcMain.handle('settings:set', async (_e, patch) => {
 ipcMain.handle('permissions:reset', () => {
   saveSitePermissions({});
   return settingsView();
-});
-
-// per-site zoom lives beside the other settings as settings.zooms = { host: 1.25 }
-ipcMain.handle('zoom:get', (_e, host) => {
-  const z = (settings.zooms || {})[host];
-  return typeof z === 'number' ? z : 1;
-});
-ipcMain.handle('zoom:set', (_e, host, factor) => {
-  if (!host) return 1;
-  const f = Math.min(5, Math.max(0.25, Math.round(Number(factor) * 10) / 10));
-  const zooms = { ...(settings.zooms || {}) };
-  if (f === 1) delete zooms[host]; else zooms[host] = f;
-  settings = { ...settings, zooms };
-  saveSettings();
-  return f;
 });
 
 // ---------- cookies import (bootstrap a session from another browser) ----------
@@ -2886,11 +2874,80 @@ ipcMain.on('tabview:find-stop', (event, req) => {
   const wc = storeForSender(event)?.get(req && req.tabId)?.webContents;
   try { if (wc && !wc.isDestroyed()) wc.stopFindInPage((req && req.action) || 'clearSelection'); } catch {}
 });
+// Keep page zoom in main, where the live page, native wheel event and session are known.
+const pageZoomToast = new WeakMap();
+const privateSiteZooms = new WeakMap();
+const zoomSteps = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5];
+
+function zoomSite(url) {
+  try {
+    const u = new URL(url);
+    return /^https?:$/.test(u.protocol) ? u.hostname.replace(/^www\./, '') : '';
+  } catch { return ''; }
+}
+
+function lookupPageZoom(contents, host) {
+  const factor = privateSession === contents.session
+    ? privateSiteZooms.get(contents.session)?.get(host)
+    : (settings.zooms || {})[host];
+  return Number.isFinite(factor) ? Math.max(0.25, Math.min(5, factor)) : 1;
+}
+
+function changePageZoom(contents, action) {
+  if (!contents || contents.isDestroyed() || !pageZoomToast.has(contents)) return;
+  const cur = contents.getZoomFactor();
+  const factor = action === 'zoom-reset' ? 1
+    : action === 'zoom-in' ? zoomSteps.find((z) => z > cur + 0.001) ?? 5
+    : action === 'zoom-out' ? zoomSteps.findLast((z) => z < cur - 0.001) ?? 0.25
+    : null;
+  if (factor == null) return;
+  contents.setZoomFactor(factor);
+  const host = zoomSite(contents.getURL());
+  if (host) {
+    if (privateSession === contents.session) {
+      let zooms = privateSiteZooms.get(contents.session);
+      if (!zooms) privateSiteZooms.set(contents.session, zooms = new Map());
+      if (factor === 1) zooms.delete(host); else zooms.set(host, factor);
+    } else {
+      const zooms = { ...(settings.zooms || {}) };
+      if (factor === 1) delete zooms[host]; else zooms[host] = factor;
+      settings = { ...settings, zooms };
+      saveSettings();
+    }
+    for (const store of tabStores.values()) {
+      for (const view of store.views.values()) {
+        const other = view.webContents;
+        if (other !== contents && !other.isDestroyed() && other.session === contents.session
+            && zoomSite(other.getURL()) === host) other.setZoomFactor(factor);
+      }
+    }
+  }
+  pageZoomToast.get(contents)(factor);
+}
+
+function wirePageZoom(contents, notify) {
+  pageZoomToast.set(contents, notify);
+  contents.setZoomMode('isolated'); // apply real page zoom; Darkblood syncs the same site
+  contents.on('zoom-changed', (_e, direction) => {
+    if (direction === 'in' || direction === 'out') changePageZoom(contents, 'zoom-' + direction);
+  });
+  contents.on('did-navigate', (_e, url) => {
+    const host = zoomSite(url);
+    contents.setZoomFactor(host ? lookupPageZoom(contents, host) : 1);
+  });
+  contents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || !input.control || input.alt || input.meta) return;
+    const action = input.key === '+' || input.key === '=' ? 'zoom-in'
+      : input.key === '-' ? 'zoom-out'
+      : input.key === '0' && !input.shift ? 'zoom-reset' : null;
+    if (!action) return;
+    event.preventDefault();
+    changePageZoom(contents, action);
+  });
+}
+
 ipcMain.on('tabview:zoom', (event, req) => {
-  const wc = storeForSender(event)?.get(req && req.tabId)?.webContents;
-  if (!wc || wc.isDestroyed()) return;
-  const f = Math.min(5, Math.max(0.25, Number(req && req.factor) || 1));
-  try { wc.setZoomFactor(f); } catch {}
+  changePageZoom(storeForSender(event)?.get(req?.tabId)?.webContents, req?.action);
 });
 ipcMain.on('tabview:mute', (event, req) => {
   const wc = storeForSender(event)?.get(req && req.tabId)?.webContents;
@@ -3590,17 +3647,6 @@ function wireGuest(contents, opts = {}) {
         }
       }
     }
-    if (input.type !== 'keyDown' || !input.control || input.key !== '0') return;
-    event.preventDefault();
-    contents.setZoomFactor(1);
-    const host = hostOf(contents.getURL());
-    if (host) {
-      const zooms = { ...(settings.zooms || {}) };
-      delete zooms[host];
-      settings = { ...settings, zooms };
-      saveSettings();
-    }
-    win?.webContents.send('zoom-reset', contents.getURL());
   });
 }
 
