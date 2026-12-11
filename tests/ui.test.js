@@ -92,7 +92,12 @@ function connect(wsUrl) {
     ws.onopen = () => {
       const send = (method, params) => new Promise((res, rej) => {
         const id = ++seq;
-        pending.set(id, { res, rej });
+        if (ws.readyState !== WebSocket.OPEN) return rej(new Error('CDP target closed'));
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          rej(new Error('CDP request timed out: ' + method));
+        }, 15000);
+        pending.set(id, { res, rej, timer });
         ws.send(JSON.stringify({ id, method, params: params || {} }));
       });
       resolve({
@@ -111,12 +116,19 @@ function connect(wsUrl) {
       });
     };
     ws.onerror = () => reject(new Error('CDP socket failed'));
+    ws.onclose = () => {
+      const error = new Error('CDP target closed');
+      reject(error);
+      for (const p of pending.values()) { clearTimeout(p.timer); p.rej(error); }
+      pending.clear();
+    };
     ws.onmessage = (ev) => {
       let m;
       try { m = JSON.parse(ev.data); } catch { return; }
       const p = m.id && pending.get(m.id);
       if (!p) return;
       pending.delete(m.id);
+      clearTimeout(p.timer);
       if (m.error) return p.rej(new Error(m.error.message));
       p.res(m.result);
     };
@@ -1729,7 +1741,18 @@ async function main() {
           /^chrome-extension:\/\/[a-p]{32}\/control\.html/.test(t.url)), 10000);
       check('the proxy fixture control popup opens', !!controlTarget, controlTarget && controlTarget.url);
       if (controlTarget) {
-        const control = await connect(controlTarget.webSocketDebuggerUrl);
+        // Navigating a guest focuses it and legitimately closes the action popup.
+        // Keep the fixture controller in its own extension window.
+        const controllerUrl = controlTarget.url + '?controller=1';
+        const popup = await connect(controlTarget.webSocketDebuggerUrl);
+        try {
+          const launched = await waitFor(() => popup.eval("typeof chrome.windows?.create === 'function'"));
+          if (!launched) throw new Error('proxy fixture popup did not load its APIs');
+          await popup.eval(`chrome.windows.create({ url: ${JSON.stringify(controllerUrl)}, type: 'popup' }).then(() => 'ok')`);
+        } finally { popup.close(); }
+        const controller = await waitTarget(cdpPort, controllerUrl);
+        if (!controller) throw new Error('proxy fixture controller did not open');
+        const control = await connect(controller.webSocketDebuggerUrl);
         const send = (message) => control.eval(
           `new Promise((resolve) => { try { chrome.runtime.sendMessage(${JSON.stringify(message)}, (r) => resolve(r === undefined ? null : r)); } catch (e) { resolve({ ok: false, error: String(e && e.message || e) }); } })`);
         try {
@@ -1833,7 +1856,10 @@ async function main() {
             !!privacy && typeof privacy.value === 'string' && !!privacy.levelOfControl, JSON.stringify(privacy));
 
           await send({ op: 'proxy-clear' });
-        } finally { control.close(); }
+        } finally {
+          try { await control.eval("setTimeout(() => window.close(), 0); 'ok'"); } catch {}
+          control.close();
+        }
       }
     }
   } catch (e) {
