@@ -13,7 +13,7 @@
 # The Electron runtime comes from the Arch repos, so pacman keeps it updated.
 # Match the major currently published by the target Arch repositories.
 pkgname=darkblood
-pkgver=0.2.3
+pkgver=0.2.4
 pkgrel=1
 pkgdesc='A small, opinionated Electron browser for Linux: real ad blocking, built-in passkeys, userscripts'
 arch=('any')
