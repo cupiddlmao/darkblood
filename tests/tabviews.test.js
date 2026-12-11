@@ -1,7 +1,7 @@
 // Bounds, owner map and URL rules for tab views. No Electron needed.
 'use strict';
 const assert = require('assert');
-const { setOwner, ownerOf, forgetOwner, clampBounds, isUserScriptUrl, FullscreenState } = require('../lib/tabviews.js');
+const { setOwner, ownerOf, forgetOwner, clampBounds, isUserScriptUrl, FullscreenState, TabViewStore } = require('../lib/tabviews.js');
 
 let passed = 0;
 function ok(name, fn) {
@@ -127,6 +127,69 @@ ok('a page that raised the window leaves it on exit', () => {
   f.enterPage();
   f.leavePage();
   assert.strictEqual(f.pageOwnsWindow(true), true);   // caller lowers the window
+});
+
+ok('a requested exit restores chrome while native fullscreen still reports true', () => {
+  const f = new FullscreenState();
+  f.setUserWindow(true);
+  f.requestWindow(false);
+  assert.strictEqual(f.chromeHidden(true), false);
+  assert.strictEqual(f.acknowledgeWindow(true), false); // stale or reordered enter
+  assert.strictEqual(f.chromeHidden(true), false);
+  assert.strictEqual(f.acknowledgeWindow(false), true);
+  assert.strictEqual(f.pendingWindow, null);
+  assert.strictEqual(f.chromeHidden(false), false);
+});
+
+ok('a rapid exit can supersede an unacknowledged enter', () => {
+  const f = new FullscreenState();
+  f.enterPage();
+  f.requestWindow(true);
+  assert.strictEqual(f.chromeHidden(false), true);
+  f.leavePage();
+  f.requestWindow(false);
+  assert.strictEqual(f.acknowledgeWindow(true), false);
+  assert.strictEqual(f.chromeHidden(true), false);
+  assert.strictEqual(f.acknowledgeWindow(false), true);
+});
+
+ok('a denied entrance does not leave chrome stuck hidden', () => {
+  const f = new FullscreenState();
+  f.enterPage();
+  f.requestWindow(true);
+  f.cancelWindowRequest();
+  f.leaveWindow();
+  assert.strictEqual(f.chromeHidden(false), false);
+});
+
+ok('changing tabs resets only the fullscreen owner and ignores stale leaves', () => {
+  const { EventEmitter } = require('node:events');
+  const events = [];
+  let wcId = 51;
+  const store = new TabViewStore({
+    win: { getContentSize: () => [800, 600], contentView: { addChildView() {}, removeChildView() {} } },
+    makeView() {
+      const wc = new EventEmitter();
+      wc.id = wcId++;
+      wc.isDestroyed = () => false;
+      wc.executeJavaScript = async () => null;
+      wc.close = () => wc.emit('destroyed');
+      return { webContents: wc, setVisible() {}, setBounds() {} };
+    },
+    onEvent: (tab, type, payload) => { if (type === 'html-fullscreen') events.push([tab, payload.on]); }
+  });
+  const a = store.create(1).webContents;
+  const b = store.create(2).webContents;
+  store.show(1);
+  a.emit('enter-html-full-screen');
+  store.show(2);
+  b.emit('enter-html-full-screen');
+  a.emit('leave-html-full-screen'); // a late notification must not end b's session
+  assert.strictEqual(store.pageFullscreenContents(), b);
+  b.emit('did-navigate', {}, 'https://test.invalid/');
+  assert.strictEqual(store.pageFullscreenContents(), null);
+  assert.deepStrictEqual(events, [[1, true], [1, false], [2, true], [2, false]]);
+  store.destroyAll();
 });
 
 console.log('\nall checks passed');

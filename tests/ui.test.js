@@ -1080,6 +1080,33 @@ async function main() {
     const fsTitle = await waitFor(async () =>
       (await shell.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'Fullscreen Page');
     check('fullscreen test page opens', !!fsTitle);
+    const chromeVisible = () => shell.eval(`(() =>
+      !document.body.classList.contains('fullscreen') &&
+      getComputedStyle(document.getElementById('toolbar')).display !== 'none' &&
+      getComputedStyle(document.getElementById('side-rail')).display !== 'none'
+    )()`);
+    const chromeHidden = () => shell.eval("document.body.classList.contains('fullscreen')");
+    const fullscreenKey = async (repeat = false) => {
+      const key = { key: 'F11', code: 'F11', windowsVirtualKeyCode: 122, nativeVirtualKeyCode: 122 };
+      await shell.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', autoRepeat: repeat, ...key });
+      await shell.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+    };
+    const docFullscreen = (expression) => shell.eval(`
+      tabs.find((t) => t.id === active).webview.executeJavaScript(${JSON.stringify(expression)}, true)`);
+    await fullscreenKey();
+    check('F11 fullscreen hides the toolbar and rail', !!await waitFor(chromeHidden, 3000));
+    await fullscreenKey(true);
+    check('holding F11 does not toggle fullscreen again', !!await chromeHidden());
+    await docFullscreen('document.documentElement.requestFullscreen()');
+    await docFullscreen('document.exitFullscreen()');
+    check('exiting HTML fullscreen keeps a user-owned F11 fullscreen', !!await chromeHidden());
+    await fullscreenKey();
+    check('F11 exit restores both bars', !!await waitFor(chromeVisible, 3000));
+    await shell.eval("window.darkblood.win('fullscreen', true); window.darkblood.win('fullscreen', false); 'ok'");
+    check('a quick enter then exit restores both bars', !!await waitFor(chromeVisible, 3000));
+    await sleep(850);
+    check('a delayed enter does not hide the restored bars', !!await chromeVisible());
+
     // a docked panel with a scrolled page, so both its open state and its
     // scroll position can be compared after the exit
     await shell.eval("document.getElementById('btn-side-bookmarks').click(); 'ok'");

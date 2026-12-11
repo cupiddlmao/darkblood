@@ -1268,7 +1268,7 @@ $('pop-tabs').addEventListener('click', (e) => {
 // clicking the page (a guest) never reaches this window, so main reports guest
 // focus; a guest that is not one of the panel's pages means "outside"
 window.darkblood?.onGuestFocus?.((wcId) => {
-  if (!popOpen) return;
+  if (!popOpen || document.body.classList.contains('fullscreen')) return;
   for (const tool of POP_TOOLS) {
     const wv = sideViews.get(tool);
     try { if (wv && wv.getWebContentsId() === Number(wcId)) return; } catch {}
@@ -1459,7 +1459,10 @@ window.addEventListener('keydown', (e) => {
   else if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.key === 'ArrowLeft') act = 'back';
   else if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.key === 'ArrowRight') act = 'forward';
   if (act) { e.preventDefault(); runShortcut(act); }
-  else if (e.key === 'F11') { e.preventDefault(); window.darkblood.win('fullscreen'); }
+  else if (e.key === 'F11') {
+    e.preventDefault();
+    if (!e.repeat) window.darkblood.win('fullscreen');
+  }
 });
 
 /* ---------- tab search (Ctrl+Shift+A) ---------- */
@@ -1839,8 +1842,9 @@ window.darkblood?.shieldsState && refreshShield();
 window.darkblood?.onShortcut?.(runShortcut);
 
 window.darkblood?.onFullscreen?.((on) => {
+  const changed = document.body.classList.contains('fullscreen') !== !!on;
   document.body.classList.toggle('fullscreen', !!on);
-  if (on) {
+  if (on && changed) {
     hideOmni();
     $('url').blur();
     // The chrome is gone, so it must not keep the keyboard: the page takes
@@ -1849,9 +1853,9 @@ window.darkblood?.onFullscreen?.((on) => {
     if (t?.webview) { try { t.webview.focus(); } catch {} }
   }
   // The hole changes size with the class even when the window itself did not
-  // resize (a page's own fullscreen request). Main re-sends this on every
-  // window event, so always report: a repeat repairs a stale native view.
-  requestAnimationFrame(() => reportBounds(true));
+  // resize. Resize the native view now so it cannot cover the restored bars
+  // while the compositor settles. Later window notifications remeasure it.
+  reportBounds(true);
 });
 
 window.darkblood?.onPermissionRequest?.((req) => permissionRequest(req));

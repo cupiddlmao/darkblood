@@ -255,27 +255,61 @@ function createWindow(opts = {}) {
   const tabSession = opts.private
     ? (shellSession || getPrivateSession())
     : (opts.session || normalSession || session.fromPartition('persist:main'));
-  // One fullscreen state per window. The shell hides its chrome when the
-  // window is fullscreen OR a page asked for HTML fullscreen. The window half
-  // is not mirrored: isFullScreen() is read again on every window event, so a
-  // lost or reordered event can cost one notification, never the chrome.
+  // Native fullscreen acknowledgments are asynchronous on some window managers.
   const full = new FullscreenState();
+  let checkFullscreen = null;
   const syncFullscreen = (why) => {
     if (w.isDestroyed()) return;
-    const on = w.isFullScreen() || full.pageFull;
-    if (TRACE_ON) {
-      trace('fs:' + why + ' win=' + w.isFullScreen() + ' page=' + full.pageFull + ' hidden=' + on);
-    }
+    const native = w.isFullScreen();
+    const on = full.chromeHidden(native);
+    if (TRACE_ON) trace('fs:' + why + ' win=' + native + ' page=' + full.pageFull + ' hidden=' + on);
     w.webContents.send('fullscreen', on);
   };
-  // F11 and the window control: the user owns this fullscreen, so a page that
-  // exits later must not take the window out of it.
+  const cancelFullscreenCheck = () => {
+    if (checkFullscreen) clearTimeout(checkFullscreen);
+    checkFullscreen = null;
+  };
+  const requestNativeFullscreen = (on, why) => {
+    if (w.isDestroyed()) return;
+    cancelFullscreenCheck();
+    const previous = full.pendingWindow;
+    full.requestWindow(on);
+    syncFullscreen(why); // restore chrome now, not when an exit event eventually arrives
+    if (w.isFullScreen() !== on || (previous !== null && previous !== on)) w.setFullScreen(on);
+    if (full.pendingWindow === null) return; // synchronous acknowledgment
+    let attempts = 0;
+    const reconcile = () => {
+      checkFullscreen = null;
+      if (w.isDestroyed() || full.pendingWindow !== on) return;
+      if (w.isFullScreen() === on) {
+        full.acknowledgeWindow(on);
+        syncFullscreen('settled');
+      } else if (attempts++ === 0) {
+        w.setFullScreen(on);
+        if (full.pendingWindow === on) checkFullscreen = setTimeout(reconcile, 450);
+      } else if (on) {
+        // A denied enter must not leave the chrome hidden. For an unconfirmed
+        // exit keep the chrome visible and let a future native event settle it.
+        full.cancelWindowRequest();
+        full.leaveWindow();
+        store.endPageFullscreen();
+        syncFullscreen('enter-denied');
+      }
+    };
+    checkFullscreen = setTimeout(reconcile, 180);
+  };
   const setWindowFullscreen = (on) => {
+    if (w.isDestroyed()) return;
+    if (typeof on !== 'boolean') on = !full.chromeHidden(w.isFullScreen());
     full.setUserWindow(on);
-    if (!w.isDestroyed()) w.setFullScreen(!!on);
-    syncFullscreen('user');
+    if (!on) {
+      full.leavePage();
+      store.endPageFullscreen();
+    }
+    requestNativeFullscreen(on, 'user');
   };
   w._dbSetWindowFullscreen = setWindowFullscreen;
+  w._dbChromeFullscreen = () => !w.isDestroyed() && full.chromeHidden(w.isFullScreen());
   const store = new TabViewStore({
     win: w,
     makeView: () => new WebContentsView({
@@ -287,19 +321,19 @@ function createWindow(opts = {}) {
     },
     onEvent: (tabId, type, payload) => {
       if (w.isDestroyed()) return;
-      // A page's fullscreen button only reaches its own webContents. Electron
-      // raises the window for it before this event on Linux, so the window
-      // state is read live; the page only has to say when it ends.
       if (type === 'html-fullscreen') {
         if (payload && payload.on) {
+          if (full.pendingWindow === false) { store.endPageFullscreen(); return; }
           full.enterPage();
-          if (!w.isFullScreen()) w.setFullScreen(true);
+          if (!w.isFullScreen()) requestNativeFullscreen(true, 'page-enter');
+          else syncFullscreen('page-enter');
         } else {
           full.leavePage();
-          // the window was raised by this page, not by the user: lower it again
-          if (full.pageOwnsWindow(w.isFullScreen())) w.setFullScreen(false);
+          if (full.pageOwnsWindow(w.isFullScreen()) ||
+              (full.pendingWindow === true && !full.userWindowFull)) {
+            requestNativeFullscreen(false, 'page-leave');
+          } else syncFullscreen('page-leave');
         }
-        syncFullscreen('page');
         return;
       }
       w.webContents.send('tabview:event', { tabId, type, payload });
@@ -309,39 +343,25 @@ function createWindow(opts = {}) {
     removeTab: (contents) => { try { if (chromeExtensions) chromeExtensions.removeTab(contents, w); } catch {} }
   });
   tabStores.set(w.id, store);
-  w.on('closed', () => { store.destroyAll(); tabStores.delete(w.id); });
-  // A page's HTML fullscreen can outlive the window's fullscreen (Electron
-  // skips leave-html-full-screen on some exits). End it in the page too, so
-  // the view and the window cannot disagree about which one is fullscreen.
-  const endPageFullscreen = () => {
-    const wc = store.pageFullscreenContents();
-    store.clearPageFullscreen();
-    full.leavePage();
-    if (wc && !wc.isDestroyed()) {
-      wc.executeJavaScript('document.fullscreenElement && document.exitFullscreen()', true)
-        .catch(() => {});
+  w.on('closed', () => { cancelFullscreenCheck(); store.destroyAll(); tabStores.delete(w.id); });
+  const nativeFullscreenChanged = (on) => {
+    if (w.isDestroyed()) return;
+    // A delayed opposite event must not undo a newer request.
+    if (on !== w.isFullScreen() || !full.acknowledgeWindow(on)) return;
+    cancelFullscreenCheck();
+    if (!on) {
+      full.leaveWindow();
+      store.endPageFullscreen();
     }
+    syncFullscreen(on ? 'window-enter' : 'window-leave');
   };
-  // Every window event reports the real state again. The shell re-applies the
-  // class and re-measures the page hole even when the value did not change, so
-  // a missed event, a resize during fullscreen, or a focus return repairs the
-  // layout instead of leaving the native view over the chrome.
-  const reconcileWindow = (why) => {
-    // a window that is not fullscreen cannot keep a page fullscreen: the two
-    // must never disagree, so end the page side before reporting
-    if (!w.isFullScreen() && full.pageFull) endPageFullscreen();
-    syncFullscreen(why);
-  };
-  w.on('enter-full-screen', () => syncFullscreen('window-enter'));
-  w.on('leave-full-screen', () => {
-    full.leaveWindow();
-    endPageFullscreen();
-    syncFullscreen('window-leave');
-  });
-  w.on('resize', () => reconcileWindow('resize'));
-  w.on('restore', () => reconcileWindow('restore'));
-  w.on('focus', () => reconcileWindow('focus'));
-  w.on('show', () => reconcileWindow('show'));
+  w.on('enter-full-screen', () => nativeFullscreenChanged(true));
+  w.on('leave-full-screen', () => nativeFullscreenChanged(false));
+  w.on('resize', () => syncFullscreen('resize'));
+  w.on('restore', () => syncFullscreen('restore'));
+  w.on('focus', () => syncFullscreen('focus'));
+  w.on('show', () => syncFullscreen('show'));
+  w.webContents.on('did-finish-load', () => syncFullscreen('shell-ready'));
   const q = [];
   if (opts.url) q.push('url=' + encodeURIComponent(opts.url));
   if (opts.private) q.push('private=1', 'partition=' + encodeURIComponent(opts.partition || privatePartitionName));
@@ -620,9 +640,8 @@ ipcMain.on('win', (e, action, arg) => {
   if (action === 'minimize') w.minimize();
   else if (action === 'maximize') w.isMaximized() ? w.unmaximize() : w.maximize();
   else if (action === 'fullscreen') {
-    const next = typeof arg === 'boolean' ? arg : !w.isFullScreen();
-    if (w._dbSetWindowFullscreen) w._dbSetWindowFullscreen(next);
-    else w.setFullScreen(next);
+    if (w._dbSetWindowFullscreen) w._dbSetWindowFullscreen(arg);
+    else w.setFullScreen(typeof arg === 'boolean' ? arg : !w.isFullScreen());
   }
   else if (action === 'close') w.close();
 });
@@ -3600,7 +3619,7 @@ function wireGuest(contents, opts = {}) {
   // this as "clicked outside" (page clicks never reach the shell's DOM)
   contents.on('focus', () => {
     const host = hostOf();
-    if (host && !host.isDestroyed()) host.send('guest-focus', contents.id);
+    if (host && !host.isDestroyed() && !ownerWin?._dbChromeFullscreen?.()) host.send('guest-focus', contents.id);
   });
   // Shell HTML cannot paint above a native view, so the page menu is native.
   contents.on('context-menu', (_event, params) => {
@@ -3703,17 +3722,16 @@ function wireGuest(contents, opts = {}) {
     // page keeps the key (no preventDefault): it may have its own dialog.
     if (input.type === 'keyDown' && input.key === 'Escape') {
       const host = hostOf();
-      if (host && !host.isDestroyed()) host.send('shortcut', 'escape');
+      if (host && !host.isDestroyed() && !ownerWin?._dbChromeFullscreen?.()) host.send('shortcut', 'escape');
     }
     // F11 in a guest never reaches the shell's keydown handler, so toggle the
     // embedding window from the guest's own input stream
     if (input.type === 'keyDown' && input.key === 'F11') {
       event.preventDefault();
       const w = ownerWin && !ownerWin.isDestroyed() ? ownerWin : shellFor(contents);
-      if (w && !w.isDestroyed()) {
-        const next = !w.isFullScreen();
-        if (w._dbSetWindowFullscreen) w._dbSetWindowFullscreen(next);
-        else w.setFullScreen(next);
+      if (!input.isAutoRepeat && w && !w.isDestroyed()) {
+        if (w._dbSetWindowFullscreen) w._dbSetWindowFullscreen();
+        else w.setFullScreen(!w.isFullScreen());
       }
       return;
     }
