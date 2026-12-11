@@ -255,15 +255,27 @@ function createWindow(opts = {}) {
   const tabSession = opts.private
     ? (shellSession || getPrivateSession())
     : (opts.session || normalSession || session.fromPartition('persist:main'));
-  // One fullscreen state per window: F11 and a page's own request both hide
-  // the shell's chrome, but only the path that entered the window leaves it.
+  // One fullscreen state per window. The shell hides its chrome when the
+  // window is fullscreen OR a page asked for HTML fullscreen. The window half
+  // is not mirrored: isFullScreen() is read again on every window event, so a
+  // lost or reordered event can cost one notification, never the chrome.
   const full = new FullscreenState();
-  full.windowFull = w.isFullScreen();
-  const syncFullscreen = () => {
-    if (!w.isDestroyed()) w.webContents.send('fullscreen', full.hidden);
+  const syncFullscreen = (why) => {
+    if (w.isDestroyed()) return;
+    const on = w.isFullScreen() || full.pageFull;
+    if (TRACE_ON) {
+      trace('fs:' + why + ' win=' + w.isFullScreen() + ' page=' + full.pageFull + ' hidden=' + on);
+    }
+    w.webContents.send('fullscreen', on);
   };
-  w.on('enter-full-screen', () => { full.enterWindow(); syncFullscreen(); });
-  w.on('leave-full-screen', () => { full.leaveWindow(); syncFullscreen(); });
+  // F11 and the window control: the user owns this fullscreen, so a page that
+  // exits later must not take the window out of it.
+  const setWindowFullscreen = (on) => {
+    full.setUserWindow(on);
+    if (!w.isDestroyed()) w.setFullScreen(!!on);
+    syncFullscreen('user');
+  };
+  w._dbSetWindowFullscreen = setWindowFullscreen;
   const store = new TabViewStore({
     win: w,
     makeView: () => new WebContentsView({
@@ -272,16 +284,19 @@ function createWindow(opts = {}) {
     wire: (contents) => wireGuest(contents, { owner: w }),
     onEvent: (tabId, type, payload) => {
       if (w.isDestroyed()) return;
-      // A page's fullscreen button only reaches its own webContents; nothing
-      // fullscreens the window for a view. Drive both from one state so the
-      // shell hides its chrome and gets it back exactly once.
+      // A page's fullscreen button only reaches its own webContents. Electron
+      // raises the window for it before this event on Linux, so the window
+      // state is read live; the page only has to say when it ends.
       if (type === 'html-fullscreen') {
         if (payload && payload.on) {
-          if (full.enterPage()) w.setFullScreen(true);
-        } else if (full.leavePage()) {
-          w.setFullScreen(false);
+          full.enterPage();
+          if (!w.isFullScreen()) w.setFullScreen(true);
+        } else {
+          full.leavePage();
+          // the window was raised by this page, not by the user: lower it again
+          if (full.pageOwnsWindow(w.isFullScreen())) w.setFullScreen(false);
         }
-        syncFullscreen();
+        syncFullscreen('page');
         return;
       }
       w.webContents.send('tabview:event', { tabId, type, payload });
@@ -292,6 +307,38 @@ function createWindow(opts = {}) {
   });
   tabStores.set(w.id, store);
   w.on('closed', () => { store.destroyAll(); tabStores.delete(w.id); });
+  // A page's HTML fullscreen can outlive the window's fullscreen (Electron
+  // skips leave-html-full-screen on some exits). End it in the page too, so
+  // the view and the window cannot disagree about which one is fullscreen.
+  const endPageFullscreen = () => {
+    const wc = store.pageFullscreenContents();
+    store.clearPageFullscreen();
+    full.leavePage();
+    if (wc && !wc.isDestroyed()) {
+      wc.executeJavaScript('document.fullscreenElement && document.exitFullscreen()', true)
+        .catch(() => {});
+    }
+  };
+  // Every window event reports the real state again. The shell re-applies the
+  // class and re-measures the page hole even when the value did not change, so
+  // a missed event, a resize during fullscreen, or a focus return repairs the
+  // layout instead of leaving the native view over the chrome.
+  const reconcileWindow = (why) => {
+    // a window that is not fullscreen cannot keep a page fullscreen: the two
+    // must never disagree, so end the page side before reporting
+    if (!w.isFullScreen() && full.pageFull) endPageFullscreen();
+    syncFullscreen(why);
+  };
+  w.on('enter-full-screen', () => syncFullscreen('window-enter'));
+  w.on('leave-full-screen', () => {
+    full.leaveWindow();
+    endPageFullscreen();
+    syncFullscreen('window-leave');
+  });
+  w.on('resize', () => reconcileWindow('resize'));
+  w.on('restore', () => reconcileWindow('restore'));
+  w.on('focus', () => reconcileWindow('focus'));
+  w.on('show', () => reconcileWindow('show'));
   const q = [];
   if (opts.url) q.push('url=' + encodeURIComponent(opts.url));
   if (opts.private) q.push('private=1', 'partition=' + encodeURIComponent(opts.partition || privatePartitionName));
@@ -568,7 +615,9 @@ ipcMain.on('win', (e, action, arg) => {
   if (action === 'minimize') w.minimize();
   else if (action === 'maximize') w.isMaximized() ? w.unmaximize() : w.maximize();
   else if (action === 'fullscreen') {
-    w.setFullScreen(typeof arg === 'boolean' ? arg : !w.isFullScreen());
+    const next = typeof arg === 'boolean' ? arg : !w.isFullScreen();
+    if (w._dbSetWindowFullscreen) w._dbSetWindowFullscreen(next);
+    else w.setFullScreen(next);
   }
   else if (action === 'close') w.close();
 });
@@ -2753,7 +2802,12 @@ ipcMain.on('tabview:show', (event, tabId) => { storeForSender(event)?.show(tabId
 ipcMain.on('tabview:hide', (event, tabId) => { storeForSender(event)?.hide(tabId); });
 ipcMain.on('tabview:close', (event, tabId) => { storeForSender(event)?.close(tabId); });
 ipcMain.on('tabview:sleep', (event, tabId) => { storeForSender(event)?.close(tabId); });
-ipcMain.on('tabview:bounds', (event, rect) => { storeForSender(event)?.setBounds(rect); });
+ipcMain.on('tabview:bounds', (event, rect) => {
+  if (TRACE_ON && rect) {
+    trace('bounds ' + [rect.x, rect.y, rect.width, rect.height].map((n) => Math.round(Number(n) || 0)).join(','));
+  }
+  storeForSender(event)?.setBounds(rect);
+});
 
 ipcMain.handle('tabview:js', (event, req) => {
   const view = storeForSender(event)?.get(req && req.tabId);
@@ -3451,7 +3505,11 @@ function wireGuest(contents, opts = {}) {
     if (input.type === 'keyDown' && input.key === 'F11') {
       event.preventDefault();
       const w = ownerWin && !ownerWin.isDestroyed() ? ownerWin : shellFor(contents);
-      if (w && !w.isDestroyed()) w.setFullScreen(!w.isFullScreen());
+      if (w && !w.isDestroyed()) {
+        const next = !w.isFullScreen();
+        if (w._dbSetWindowFullscreen) w._dbSetWindowFullscreen(next);
+        else w.setFullScreen(next);
+      }
       return;
     }
     // Shell shortcuts pressed while a guest <webview> has focus never reach

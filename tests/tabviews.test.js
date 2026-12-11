@@ -78,53 +78,55 @@ ok('a normal page is not a userscript', () => {
 
 ok('fullscreen is off until a path enters it', () => {
   const f = new FullscreenState();
-  assert.strictEqual(f.hidden, false);
+  assert.strictEqual(f.pageFull, false);
+  assert.strictEqual(f.pageOwnsWindow(false), false);
 });
 
-ok('F11 hides the chrome and F11 again brings it back', () => {
+ok('the window state is read live, never copied into the tracker', () => {
   const f = new FullscreenState();
-  f.enterWindow();
-  assert.strictEqual(f.hidden, true);
-  f.leaveWindow();
-  assert.strictEqual(f.hidden, false);
+  assert.strictEqual('windowFull' in f, false);
+  assert.strictEqual(f.pageOwnsWindow(false), false);
 });
 
-ok('a page request hides the chrome and owns the window', () => {
-  const f = new FullscreenState();
-  assert.strictEqual(f.enterPage(), true);
-  assert.strictEqual(f.hidden, true);
-  assert.strictEqual(f.leavePage(), true);
-  assert.strictEqual(f.hidden, false);
-});
-
-ok('a page in an already fullscreen window does not leave it', () => {
-  const f = new FullscreenState();
-  f.enterWindow();
-  assert.strictEqual(f.enterPage(), false);
-  assert.strictEqual(f.hidden, true);
-  assert.strictEqual(f.leavePage(), false);
-  assert.strictEqual(f.hidden, true);      // the window is still fullscreen
-  f.leaveWindow();
-  assert.strictEqual(f.hidden, false);
-});
-
-ok('the window entering for the page still leaves on page exit', () => {
-  const f = new FullscreenState();
-  assert.strictEqual(f.enterPage(), true);
-  f.enterWindow();                         // the setFullScreen(true) we asked for
-  assert.strictEqual(f.hidden, true);
-  assert.strictEqual(f.leavePage(), true);
-  f.leaveWindow();
-  assert.strictEqual(f.hidden, false);
-});
-
-ok('leaving the window ends a page fullscreen', () => {
+ok('a page request hides the chrome and owns the window it raised', () => {
   const f = new FullscreenState();
   f.enterPage();
-  f.enterWindow();
+  assert.strictEqual(f.pageFull, true);
+  assert.strictEqual(f.pageOwnsWindow(true), true);
+});
+
+ok('leaving the page clears the page state without any window event', () => {
+  const f = new FullscreenState();
+  f.enterPage();
+  f.leavePage();
+  assert.strictEqual(f.pageFull, false);
+  assert.strictEqual(f.pageOwnsWindow(false), false);
+});
+
+ok('a page in a user-fullscreen window does not own it', () => {
+  const f = new FullscreenState();
+  f.setUserWindow(true);
+  f.enterPage();
+  assert.strictEqual(f.pageOwnsWindow(true), false);
+  f.leavePage();
+  assert.strictEqual(f.pageOwnsWindow(true), false);  // F11 still owns it
+});
+
+ok('F11 leaving the window ends the page fullscreen too', () => {
+  const f = new FullscreenState();
+  f.setUserWindow(true);
+  f.enterPage();
   f.leaveWindow();
-  assert.strictEqual(f.hidden, false);
-  assert.strictEqual(f.leavePage(), false); // already cleared, so no second exit
+  assert.strictEqual(f.pageFull, false);
+  assert.strictEqual(f.userWindowFull, false);
+  assert.strictEqual(f.pageOwnsWindow(false), false);
+});
+
+ok('a page that raised the window leaves it on exit', () => {
+  const f = new FullscreenState();
+  f.enterPage();
+  f.leavePage();
+  assert.strictEqual(f.pageOwnsWindow(true), true);   // caller lowers the window
 });
 
 console.log('\nall checks passed');

@@ -58,6 +58,10 @@ function reportBounds(force) {
 }
 setInterval(reportBounds, 400);
 window.addEventListener('resize', () => reportBounds(true));
+// A fullscreen exit can land while the window has no focus yet; measure again
+// when it comes back, in case the last report happened mid-transition.
+window.addEventListener('focus', () => reportBounds(true));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) reportBounds(true); });
 try { new ResizeObserver(() => reportBounds(true)).observe($('views')); } catch {}
 reportBounds(true);
 
@@ -1835,7 +1839,7 @@ window.darkblood?.onZoomReset?.((url) => {
 window.darkblood?.onShortcut?.(runShortcut);
 
 window.darkblood?.onFullscreen?.((on) => {
-  document.body.classList.toggle('fullscreen', on);
+  document.body.classList.toggle('fullscreen', !!on);
   if (on) {
     hideOmni();
     $('url').blur();
@@ -1845,7 +1849,8 @@ window.darkblood?.onFullscreen?.((on) => {
     if (t?.webview) { try { t.webview.focus(); } catch {} }
   }
   // The hole changes size with the class even when the window itself did not
-  // resize (a page's own fullscreen request); report the new rect next frame.
+  // resize (a page's own fullscreen request). Main re-sends this on every
+  // window event, so always report: a repeat repairs a stale native view.
   requestAnimationFrame(() => reportBounds(true));
 });
 
