@@ -16,8 +16,8 @@ any clone of the repo. `makepkg -si` asks for the sudo password and installs
 the package with pacman. To install the finished package on another machine
 instead:
 
-    scp darkblood-0.2.2-1-any.pkg.tar.zst friend@host:/tmp/
-    ssh friend@host 'sudo pacman -U /tmp/darkblood-0.2.2-1-any.pkg.tar.zst'
+    scp darkblood-0.2.3-1-any.pkg.tar.zst friend@host:/tmp/
+    ssh friend@host 'sudo pacman -U /tmp/darkblood-0.2.3-1-any.pkg.tar.zst'
 
 The `electron44` dependency is pulled from the official repositories
 automatically.

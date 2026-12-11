@@ -23,7 +23,7 @@ depends=('electron44')
 makedepends=('npm')
 # Everything else — launcher, desktop entry, icon — is read from the tarball.
 source=("$pkgname-$pkgver.tar.gz::https://github.com/cupiddlmao/darkblood/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('f1d847b69668b78944155cf6cf8acc52a8bc665611f74e47c63ab54b882b5e01')
+sha256sums=('ccd5494349d1243699f963379b8dd7109f986218787bffb9c1d4abd51b0e7f16')
 
 build() {
   cd "$pkgname-$pkgver"
