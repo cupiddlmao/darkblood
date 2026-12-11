@@ -36,6 +36,7 @@ const { createMediaSleepTracker } = require('./lib/media-sleep.js');
 const { openInMpv, isMpvUrl, isVideoFileUrl, usableVideoAddress, copyableVideoAddress } = require('./lib/mpv.js');
 const { saveShot } = require('./lib/screenshot.js');
 const { PROTON_PASS_ID, PROTON_VPN_ID, loadForSession, installPolyfill } = require('./lib/extensions.js');
+const { setupProxyBridge } = require('./lib/proxy-bridge.js');
 const { TabViewStore, FullscreenState, setOwner, ownerOf, isUserScriptUrl } = require('./lib/tabviews.js');
 const { spawn } = require('child_process');
 trace('boot:requires-done');
@@ -3517,6 +3518,33 @@ app.whenReady().then(async () => {
   initPermissions(session.defaultSession);
   initPermissions(mainSession);
   initShields(mainSession);
+
+  // The proxy bridge, its IPC handlers and our preload scripts must exist
+  // before the first extension page or service worker starts. The preloads
+  // run in this order: native chrome repair, early proxy API (before
+  // electron-chrome-extensions freezes chrome), then loadAllExtensions().
+  setupProxyBridge(mainSession);
+  for (const [id, type] of [
+    ['darkblood-chrome-fix', 'frame'],
+    ['darkblood-chrome-fix-sw', 'service-worker']
+  ]) {
+    try {
+      mainSession.registerPreloadScript({
+        id, type, filePath: path.join(__dirname, 'lib', 'chrome-fix.preload.js')
+      });
+    } catch (err) { console.log('[ext] chrome fix preload:', err.message); }
+  }
+  for (const [id, type] of [
+    ['darkblood-proxy-api', 'frame'],
+    ['darkblood-proxy-api-sw', 'service-worker']
+  ]) {
+    try {
+      mainSession.registerPreloadScript({
+        id, type, filePath: path.join(__dirname, 'lib', 'proxy-api.preload.js')
+      });
+    } catch (err) { console.log('[proxy] preload:', err.message); }
+  }
+
   loadAllExtensions();
   await applyProtonPass(settings.protonPass);
   trace('extensions:proton-pass');
@@ -3548,20 +3576,6 @@ app.whenReady().then(async () => {
   chromeBrandHeaders(session.defaultSession);
   chromeBrandHeaders(mainSession);
   trace('ready:headers');
-
-  // Runs before electron-chrome-extensions' own preload: replace Electron's
-  // broken `chrome` Proxy with a plain object, so the extension API setup does
-  // not abort on its non-configurable properties (see the preload).
-  for (const [id, type] of [
-    ['darkblood-chrome-fix', 'frame'],
-    ['darkblood-chrome-fix-sw', 'service-worker']
-  ]) {
-    try {
-      mainSession.registerPreloadScript({
-        id, type, filePath: path.join(__dirname, 'lib', 'chrome-fix.preload.js')
-      });
-    } catch (err) { console.log('[ext] chrome fix preload:', err.message); }
-  }
 
   // ---------- extension-created sign-in surfaces ----------
   // A toolbar popup is a child window and normally closes as soon as focus
@@ -3678,6 +3692,19 @@ app.whenReady().then(async () => {
     removeWindow: async (b) => { if (b && !b.isDestroyed()) b.close(); }
   });
   trace('ready:ece-constructed');
+  // The library's API preload is registered by its constructor above. This
+  // one runs after it: chrome.privacy's ChromeSetting stubs become real and
+  // any webRequest.onAuthRequired the library missed is restored.
+  for (const [id, type] of [
+    ['darkblood-proxy-api-late', 'frame'],
+    ['darkblood-proxy-api-late-sw', 'service-worker']
+  ]) {
+    try {
+      mainSession.registerPreloadScript({
+        id, type, filePath: path.join(__dirname, 'lib', 'proxy-api-late.preload.js')
+      });
+    } catch (err) { console.log('[proxy] late preload:', err.message); }
+  }
   // The library's API preload is registered by its constructor above; this
   // one runs after it and repairs chrome.tabs for extension pages that are
   // not tabs (the action popup) before their own bundles see it.

@@ -7,6 +7,7 @@ const http = require('http');
 const net = require('net');
 const os = require('os');
 const path = require('path');
+const { startProxy } = require('./proxy-server.js');
 
 const ROOT = path.join(__dirname, '..');
 const electron = require('electron');
@@ -148,7 +149,7 @@ async function main() {
   // keeps the fixture loading out of the shipped main and preload code.
   const fixtureDir = path.join(profile, 'extensions');
   fs.mkdirSync(fixtureDir, { recursive: true });
-  for (const name of ['ext-popup', 'ext-window']) {
+  for (const name of ['ext-popup', 'ext-window', 'ext-proxy']) {
     fs.cpSync(path.join(ROOT, 'tests', 'fixtures', name), path.join(fixtureDir, name), { recursive: true });
   }
 
@@ -164,6 +165,7 @@ async function main() {
     ff.on('close', resolve);
     ff.on('error', resolve);
   });
+  const originHits = [];
   const server = http.createServer((req, res) => {
     if (req.url === '/page.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -180,6 +182,14 @@ async function main() {
     } else if (req.url === '/sample.pdf') {
       res.writeHead(200, { 'content-type': 'application/pdf', 'content-length': pdf.length });
       res.end(pdf);
+    } else if (req.url.startsWith('/proxy-target.html')) {
+      originHits.push({ url: req.url, at: Date.now() });
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end('<!doctype html><title>DIRECT</title><h1>DIRECT</h1><p>origin server</p>');
+    } else if (req.url.startsWith('/auth-target.html')) {
+      originHits.push({ url: req.url, at: Date.now() });
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end('<!doctype html><title>DIRECT</title><h1>DIRECT</h1><p>origin server</p>');
     } else if (req.url === '/login.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><title>Login Page</title>' +
@@ -256,13 +266,16 @@ async function main() {
   delete env.ELECTRON_RUN_AS_NODE;
   const app = spawn(electron, [
     '--ozone-platform=headless', '--disable-gpu', '--autoplay-policy=no-user-gesture-required',
+    '--host-resolver-rules=MAP proxy-test.test 127.0.0.1', '--ignore-certificate-errors',
     `--remote-debugging-port=${cdpPort}`, ROOT
   ], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   app.stdout.on('data', (d) => { log += d; });
   app.stderr.on('data', (d) => { log += d; });
 
-  let shell = null, bm = null, dl = null;
+  let shell = null, bm = null, dl = null, localProxy = null, tlsProxy = null;
   try {
+    localProxy = await startProxy();
+    tlsProxy = await startProxy({ secure: true });
     const shellTarget = await waitFor(async () => {
       const list = await targetList(cdpPort);
       return list.find((t) => t.type === 'page' && t.url.includes('index.html'));
@@ -1231,6 +1244,14 @@ async function main() {
             const ui = await waitFor(async () =>
               await c.eval("!!document.querySelector('#sign-in-view, #logged-view, img[alt=\"Proton VPN\"]')"), 8000);
             check('the Proton VPN popup shows its UI', !!ui);
+            const proxyApis = await c.eval("!!(chrome.proxy && chrome.proxy.settings && " +
+              "typeof chrome.proxy.settings.set === 'function' && chrome.proxy.onProxyError && " +
+              "typeof chrome.proxy.onProxyError.addListener === 'function' && " +
+              "chrome.webRequest && chrome.webRequest.onAuthRequired && " +
+              "typeof chrome.webRequest.onAuthRequired.addListener === 'function' && " +
+              "chrome.privacy && chrome.privacy.network && chrome.privacy.network.webRTCIPHandlingPolicy && " +
+              "typeof chrome.privacy.network.webRTCIPHandlingPolicy.get === 'function')");
+            check('the Proton VPN popup has the proxy and proxy-auth APIs', !!proxyApis);
           } finally { c.close(); }
         }
       }
@@ -1381,6 +1402,147 @@ async function main() {
       await closePopup();
     }
 
+    // ---------- chrome.proxy, proxy auth and privacy through a real proxy ----------
+    check('the local test proxy is running', !!localProxy && localProxy.port > 0);
+    const loadProxyPage = async (name, expected) => {
+      const url = `http://proxy-test.test:${srvPort}/${name}.html?t=${Date.now()}`;
+      try { await shell.eval(`navigate(${JSON.stringify(url)}).then(() => 'ok')`); } catch {}
+      return await waitFor(async () => {
+        const s = await shell.eval("(() => { const t = tabs.find((x) => x.id === active); " +
+          "if (!t) return null; let src = ''; try { src = t.webview ? t.webview.getURL() : ''; } catch {} " +
+          "return { url: t.url || '', title: t.title || '', src: src || '' }; })()");
+        return s && (s.url === url || s.src === url) && s.title === expected ? s.title : '';
+      }, 15000);
+    };
+    const directBaseline = await loadProxyPage('proxy-target', 'DIRECT');
+    check('normal browsing is direct before any proxy is set',
+      directBaseline === 'DIRECT' && originHits.length > 0, String(directBaseline));
+
+    const proxyAction = await waitFor(async () => {
+      const b = await shell.eval(`(() => {
+        const l = document.getElementById('ext-actions');
+        const bs = l && l.shadowRoot ? Array.from(l.shadowRoot.querySelectorAll('button.action')) : [];
+        const x = bs.find((n) => /Proxy Test Fixture/.test(n.title));
+        if (!x) return null;
+        return { title: x.title };
+      })()`);
+      return b && b.title ? b : null;
+    }, 8000);
+    check('the proxy fixture action is in the toolbar', !!proxyAction, JSON.stringify(proxyAction));
+    if (proxyAction) {
+      await shell.eval("(() => { const l = document.getElementById('ext-actions'); const b = Array.from(l.shadowRoot.querySelectorAll('button.action')).find((n) => /Proxy Test Fixture/.test(n.title)); b.click(); return 'ok'; })()");
+      const controlTarget = await waitFor(async () =>
+        (await targetList(cdpPort)).find((t) => t.type === 'page' &&
+          /^chrome-extension:\/\/[a-p]{32}\/control\.html/.test(t.url)), 10000);
+      check('the proxy fixture control popup opens', !!controlTarget, controlTarget && controlTarget.url);
+      if (controlTarget) {
+        const control = await connect(controlTarget.webSocketDebuggerUrl);
+        const send = (message) => control.eval(
+          `new Promise((resolve) => { try { chrome.runtime.sendMessage(${JSON.stringify(message)}, (r) => resolve(r === undefined ? null : r)); } catch (e) { resolve({ ok: false, error: String(e && e.message || e) }); } })`);
+        try {
+          const ready = await waitFor(async () => {
+            const s = await send({ op: 'state' });
+            return s && Array.isArray(s.auth) ? s : null;
+          }, 10000);
+          check('the proxy fixture background answers', !!ready, JSON.stringify(ready));
+          check('the proxy fixture installed its auth listener', !!ready && !ready.listenerError,
+            ready && ready.listenerError);
+
+          const fixed = { mode: 'fixed_servers', rules: {
+            singleProxy: { scheme: 'http', host: '127.0.0.1', port: localProxy.port }
+          } };
+          const setResult = await send({ op: 'proxy-set', value: fixed });
+          check('the extension sets a fixed proxy through chrome.proxy.settings.set',
+            !!setResult && setResult.ok !== false, JSON.stringify(setResult));
+          const got = await send({ op: 'proxy-get' });
+          check('chrome.proxy.settings.get returns the fixed mode',
+            !!got && got.value && got.value.mode === 'fixed_servers', JSON.stringify(got));
+
+          const beforeProxy = localProxy.state.log.length;
+          const originBefore = originHits.length;
+          const proxied = await loadProxyPage('proxy-target', 'VIA_PROXY');
+          const proxyEntry = localProxy.state.log.find((e) =>
+            /proxy-test\.test/.test(e.url) && /\/proxy-target\.html/.test(e.url));
+          check('the fixed proxy is used for the page request',
+            proxied === 'VIA_PROXY' && !!proxyEntry, proxied + ' ' + JSON.stringify(proxyEntry));
+          check('the origin was not used while the proxy was active',
+            originHits.length === originBefore);
+          check('the proxy request count grew once', localProxy.state.log.length > beforeProxy);
+
+          const clearResult = await send({ op: 'proxy-clear' });
+          check('chrome.proxy.settings.clear succeeds', !!clearResult && clearResult.ok !== false,
+            JSON.stringify(clearResult));
+          const logBeforeDirect = localProxy.state.log.length;
+          const originBeforeDirect = originHits.length;
+          const directAgain = await loadProxyPage('proxy-target', 'DIRECT');
+          check('clear sends the next page back to the origin',
+            directAgain === 'DIRECT' && originHits.length > originBeforeDirect, String(directAgain));
+          check('the cleared page did not touch the proxy',
+            localProxy.state.log.length === logBeforeDirect);
+
+          // Proton VPN sets singleProxy.scheme to "https", so the proxy itself
+          // is reached over TLS. Prove that rule mapping against a TLS proxy.
+          const tlsFixed = { mode: 'fixed_servers', rules: {
+            singleProxy: { scheme: 'https', host: '127.0.0.1', port: tlsProxy.port }
+          } };
+          const tlsSet = await send({ op: 'proxy-set', value: tlsFixed });
+          check('an HTTPS proxy can be set for the TLS check', !!tlsSet && tlsSet.ok !== false,
+            JSON.stringify(tlsSet));
+          const httpLogBeforeTls = localProxy.state.log.length;
+          const tlsPage = await loadProxyPage('proxy-tls-target', 'VIA_HTTPS_PROXY');
+          const tlsEntry = tlsProxy.state.log.find((e) =>
+            /proxy-test\.test/.test(e.url) && /\/proxy-tls-target\.html/.test(e.url));
+          check('an HTTPS single proxy is reached over TLS',
+            tlsPage === 'VIA_HTTPS_PROXY' && !!tlsEntry, tlsPage + ' ' + JSON.stringify(tlsEntry));
+          check('the HTTPS proxy did not fall back to the HTTP proxy',
+            localProxy.state.log.length === httpLogBeforeTls);
+          await send({ op: 'proxy-clear' });
+
+          localProxy.state.requireAuth = true;
+          const authSet = await send({ op: 'proxy-set', value: fixed });
+          check('the proxy can be set for the auth test', !!authSet && authSet.ok !== false,
+            JSON.stringify(authSet));
+          const authPage = await loadProxyPage('auth-target', 'VIA_PROXY_AUTH');
+          check('the proxy challenges and the extension answers', authPage === 'VIA_PROXY_AUTH',
+            String(authPage) + ' challenges=' + localProxy.state.challenges +
+            ' log=' + JSON.stringify(localProxy.state.log.slice(-2)));
+          const authEntry = localProxy.state.authLog.find((e) => /\/auth-target\.html/.test(e.url));
+          check('the proxy received a Proxy-Authorization header', !!authEntry, JSON.stringify(authEntry));
+          if (authEntry) {
+            const b64 = String(authEntry.authorization).replace(/^Basic\s+/i, '');
+            check('the proxy received the extension credentials',
+              Buffer.from(b64, 'base64').toString() === 'proxy-user:proxy-pass', authEntry.authorization);
+          }
+          const authState = await send({ op: 'state' });
+          check('the extension listened to a proxy auth challenge',
+            !!authState && authState.auth.some((a) => a.isProxy), JSON.stringify(authState && authState.auth));
+
+          localProxy.state.requireAuth = false;
+          const bad = { mode: 'fixed_servers', rules: {
+            singleProxy: { scheme: 'http', host: '127.0.0.1', port: 1 }
+          } };
+          const badSet = await send({ op: 'proxy-set', value: bad });
+          check('a bad proxy can be set for the error check', !!badSet && badSet.ok !== false,
+            JSON.stringify(badSet));
+          try { await shell.eval(`navigate(${JSON.stringify(`http://proxy-test.test:${srvPort}/proxy-error.html?t=${Date.now()}`)}).then(() => 'ok')`); } catch {}
+          const errorState = await waitFor(async () => {
+            const s = await send({ op: 'state' });
+            return s && Array.isArray(s.errors) && s.errors.length ? s : null;
+          }, 15000);
+          check('chrome.proxy.onProxyError fires for a failed proxy request',
+            !!errorState && /PROXY|TUNNEL|PAC/.test(String(errorState.errors[0].error)),
+            errorState && JSON.stringify(errorState.errors[0]));
+
+          const privacy = await control.eval("new Promise((resolve) => { try { " +
+            "chrome.privacy.network.webRTCIPHandlingPolicy.get({}, (r) => resolve(r)); " +
+            "} catch (e) { resolve({ error: String(e && e.message || e) }); } })");
+          check('chrome.privacy returns a value without throwing',
+            !!privacy && typeof privacy.value === 'string' && !!privacy.levelOfControl, JSON.stringify(privacy));
+
+          await send({ op: 'proxy-clear' });
+        } finally { control.close(); }
+      }
+    }
   } catch (e) {
     console.log('FAIL test run — ' + e.message);
     fail++;
@@ -1391,6 +1553,8 @@ async function main() {
     try { app.kill('SIGTERM'); } catch {}
     await sleep(800);
     try { if (!app.killed) app.kill('SIGKILL'); } catch {}
+    try { if (localProxy) await localProxy.close(); } catch {}
+    try { if (tlsProxy) await tlsProxy.close(); } catch {}
     await new Promise((r) => server.close(r));
     await new Promise((r) => abdServer.close(r));
     if (fail) {

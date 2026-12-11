@@ -46,10 +46,34 @@ It asks for `proxy`, `webRequest`, `webRequestAuthProvider`,
 `declarativeNetRequestWithHostAccess`, `privacy`, `notifications`, `scripting`
 and storage access. It routes browser traffic through Proton's proxy servers.
 
-The extension layer in darkblood (`electron-chrome-extensions` 4.10.0) does
-**not** implement `chrome.proxy`, `webRequestAuthProvider` or proxy-auth
-callbacks. The extension's popup can install and open, but its **Connect**
-button cannot create a tunnel. darkblood does not fake a proxy. A working
-browser VPN needs a proxy bridge from the extension to Electron's session proxy
-plus proxy authentication; the Proton VPN desktop app is the working option
-until that exists.
+darkblood supplies the APIs `electron-chrome-extensions` 4.10.0 leaves out:
+
+- `chrome.proxy.settings.get/set/clear` for `fixed_servers` (singleProxy,
+  proxyForHttp/Https/Ftp, fallbackProxy, bypassList), `pac_script` (URL or
+  inline data), `direct`, `system` and `auto_detect`.
+- The setting is applied with `session.setProxy` on the extension session
+  (`persist:main`, the tab session). Private windows use their own session and
+  are not changed. `scope: "regular"` is supported. An incognito request is
+  reported as `not_controllable`, and `scope: "incognito_persistent"` is
+  rejected: Electron does not have a separate incognito extension session.
+- `chrome.webRequest.onAuthRequired` is backed by Electron's page and app
+  `login` events. A request with a proxy listener is held, the extension answers
+  with `{authCredentials}`, and its answer goes to the login callback. With no
+  answer the request is cancelled after 10 seconds and the failure is logged.
+- `chrome.proxy.onProxyError` comes from `session.webRequest.onErrorOccurred`
+  only for proxy-specific net errors (`ERR_PROXY_*`, `ERR_TUNNEL_*`,
+  `ERR_PAC_*`, `ERR_MANDATORY_PROXY_*`, `ERR_SOCKS_*`). It is not a synthetic
+  timer: if Chromium reports no such error, no event fires.
+- `chrome.privacy` values are readable and never throw. A set value is stored
+  per extension; `network.webRTCIPHandlingPolicy` goes to
+  `webContents.setWebRTCIPHandlingPolicy` for the tab pages of the session,
+  both those open at set time and those created later.
+
+The Settings page no longer says Connect cannot work. Connect still needs a
+Proton account and a reachable Proton server. No Proton account was available
+when this bridge was added, so the tunnel itself was not tested. The machinery
+was tested end to end with `tests/proxy-server.js` and
+`tests/fixtures/ext-proxy`: a fixed proxy receives the request, clear sends it
+back to the origin, a Basic proxy challenge is answered through
+`onAuthRequired`, a broken proxy fires `onProxyError`, and privacy reads do not
+throw. See `npm run test:ui`.

@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Proxy Test Fixture",
+  "version": "1.0",
+  "description": "Test fixture: sets a real proxy and answers proxy auth.",
+  "permissions": ["proxy", "webRequest", "webRequestAuthProvider", "privacy", "storage"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": {
+    "default_title": "Proxy Test Fixture",
+    "default_popup": "control.html"
+  }
+}
