@@ -68,6 +68,11 @@ darkblood supplies the APIs `electron-chrome-extensions` 4.10.0 leaves out:
   per extension; `network.webRTCIPHandlingPolicy` goes to
   `webContents.setWebRTCIPHandlingPolicy` for the tab pages of the session,
   both those open at set time and those created later.
+- `chrome.permissions` answers from the manifest plus the grants in
+  `extension-permissions.json` in the profile. Electron's implementation keeps
+  runtime grants in memory only, so after a restart Proton VPN saw the origins
+  it had asked for as missing and showed "Allow VPN permissions" on every
+  launch. A grant now survives a quit, exactly as it does in Chrome.
 
 The Settings page no longer says Connect cannot work. Connect still needs a
 Proton account and a reachable Proton server. No Proton account was available

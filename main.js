@@ -37,6 +37,7 @@ const { openInMpv, isMpvUrl, isVideoFileUrl, usableVideoAddress, copyableVideoAd
 const { saveShot } = require('./lib/screenshot.js');
 const { PROTON_PASS_ID, PROTON_VPN_ID, loadForSession, installPolyfill } = require('./lib/extensions.js');
 const { setupProxyBridge } = require('./lib/proxy-bridge.js');
+const { setupPermissionsBridge } = require('./lib/permissions-bridge.js');
 const { TabViewStore, FullscreenState, setOwner, ownerOf, isUserScriptUrl } = require('./lib/tabviews.js');
 const { spawn } = require('child_process');
 trace('boot:requires-done');
@@ -3524,6 +3525,7 @@ app.whenReady().then(async () => {
   // run in this order: native chrome repair, early proxy API (before
   // electron-chrome-extensions freezes chrome), then loadAllExtensions().
   setupProxyBridge(mainSession);
+  setupPermissionsBridge(mainSession);
   for (const [id, type] of [
     ['darkblood-chrome-fix', 'frame'],
     ['darkblood-chrome-fix-sw', 'service-worker']
