@@ -52,6 +52,7 @@ contextBridge.exposeInMainWorld('darkblood', {
   extPendingUrls: () => ipcRenderer.invoke('ext:pending-urls'),
   extensionInstalled: (id) => ipcRenderer.invoke('ext:installed', id),
   extTestBadge: (id, text) => ipcRenderer.invoke('ext:test-badge', id, text),
+  extTestLoad: () => ipcRenderer.invoke('ext:test-load'),
   tabCreate: (opts) => ipcRenderer.invoke('tabview:create', opts),
   tabShow: (tabId) => ipcRenderer.send('tabview:show', tabId),
   tabHide: (tabId) => ipcRenderer.send('tabview:hide', tabId),

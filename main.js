@@ -3539,6 +3539,20 @@ app.whenReady().then(async () => {
   chromeBrandHeaders(mainSession);
   trace('ready:headers');
 
+  // Runs before electron-chrome-extensions' own preload: replace Electron's
+  // broken `chrome` Proxy with a plain object, so the extension API setup does
+  // not abort on its non-configurable properties (see the preload).
+  for (const [id, type] of [
+    ['darkblood-chrome-fix', 'frame'],
+    ['darkblood-chrome-fix-sw', 'service-worker']
+  ]) {
+    try {
+      mainSession.registerPreloadScript({
+        id, type, filePath: path.join(__dirname, 'lib', 'chrome-fix.preload.js')
+      });
+    } catch (err) { console.log('[ext] chrome fix preload:', err.message); }
+  }
+
   // full chrome.* API layer: tabs, cookies, runtime, popups, context menus.
   // Registered BEFORE createWindow so no tab registration races the handlers.
   chromeExtensions = new ElectronChromeExtensions({
@@ -3661,6 +3675,17 @@ app.whenReady().then(async () => {
       action.text = String(text || '');
       chromeExtensions.api.browserAction.onUpdate();
       return true;
+    });
+    // Test fixture whose popup uses chrome.runtime, chrome.storage and
+    // messaging. It lives outside extensions/ so it is not shipped.
+    ipcMain.handle('ext:test-load', async () => {
+      const all = mainSession.extensions.getAllExtensions();
+      const ext = all.find((e) => e.name === 'Popup API Fixture') ||
+        await mainSession.extensions.loadExtension(path.join(__dirname, 'tests', 'fixtures', 'ext-popup'), {
+          allowFileAccess: false
+        });
+      chromeExtensions.api.browserAction.processExtension(ext);
+      return { id: ext.id, name: ext.name };
     });
   }
 

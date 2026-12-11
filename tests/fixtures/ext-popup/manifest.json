@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Popup API Fixture",
+  "version": "1.0",
+  "description": "Test fixture: its popup uses chrome.runtime and chrome.storage.",
+  "permissions": ["storage"],
+  "background": { "service_worker": "background.js" },
+  "action": {
+    "default_title": "Popup API Fixture",
+    "default_popup": "popup.html"
+  }
+}

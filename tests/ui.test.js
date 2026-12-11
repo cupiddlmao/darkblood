@@ -400,6 +400,43 @@ async function main() {
       console.log('skip extension toolbar checks (extension not installed)');
     }
 
+    // ---------- extension popup API fixture ----------
+    const fixture = await shell.eval('window.darkblood.extTestLoad()');
+    check('the popup API fixture loads', !!fixture && !!fixture.id, JSON.stringify(fixture));
+    if (fixture && fixture.id) {
+      const fixtureBtn = await waitFor(async () => {
+        const b = await shell.eval(`(() => {
+          const l = document.getElementById('ext-actions');
+          const bs = l && l.shadowRoot ? Array.from(l.shadowRoot.querySelectorAll('button.action')) : [];
+          const x = bs.find((n) => /Popup API Fixture/.test(n.title));
+          if (!x) return null;
+          const r = x.getBoundingClientRect();
+          return { title: x.title, w: Math.round(r.width), right: Math.round(r.right), win: innerWidth };
+        })()`);
+        return b && b.title ? b : null;
+      }, 8000);
+      check('the fixture action is in the toolbar', !!fixtureBtn, JSON.stringify(fixtureBtn));
+      if (fixtureBtn) {
+        await shell.eval("(() => { const l = document.getElementById('ext-actions'); const b = Array.from(l.shadowRoot.querySelectorAll('button.action')).find((n) => /Popup API Fixture/.test(n.title)); b.click(); return 'ok'; })()");
+        const fxTarget = await waitFor(async () =>
+          (await targetList(cdpPort)).find((t) => t.type === 'page' &&
+            t.url.includes(`chrome-extension://${fixture.id}/popup.html`)), 8000);
+        check('the fixture popup opens', !!fxTarget);
+        if (fxTarget) {
+          const fx = await connect(fxTarget.webSocketDebuggerUrl);
+          try {
+            const text = await waitFor(async () => {
+              const t = await fx.eval("document.getElementById('out') ? document.getElementById('out').textContent : ''");
+              return /read=ok|error=/.test(String(t)) ? t : '';
+            }, 8000);
+            check('the popup reads its extension id, storage and messaging',
+              !!text && text.includes(`id=${fixture.id}`) && text.includes('read=ok') &&
+                text.includes('msg=pong') && !/proxy/i.test(text), String(text));
+          } finally { fx.close(); }
+        }
+      }
+    }
+
     // ---------- bookmarks ----------
     await shell.eval(`navigate('http://127.0.0.1:${srvPort}/page.html').then(() => 'ok')`);
     const titled = await waitFor(async () =>
