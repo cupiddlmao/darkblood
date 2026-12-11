@@ -35,7 +35,7 @@ const { createMediaSleepTracker } = require('./lib/media-sleep.js');
 const { openInMpv, isMpvUrl, isVideoFileUrl, usableVideoAddress, copyableVideoAddress } = require('./lib/mpv.js');
 const { saveShot } = require('./lib/screenshot.js');
 const { PROTON_PASS_ID, loadForSession, installPolyfill } = require('./lib/extensions.js');
-const { TabViewStore, setOwner, ownerOf, isUserScriptUrl } = require('./lib/tabviews.js');
+const { TabViewStore, FullscreenState, setOwner, ownerOf, isUserScriptUrl } = require('./lib/tabviews.js');
 const { spawn } = require('child_process');
 trace('boot:requires-done');
 // electron-chrome-extensions touches guest webContents that may already be
@@ -252,6 +252,15 @@ function createWindow(opts = {}) {
   const tabSession = opts.private
     ? (shellSession || getPrivateSession())
     : (opts.session || normalSession || session.fromPartition('persist:main'));
+  // One fullscreen state per window: F11 and a page's own request both hide
+  // the shell's chrome, but only the path that entered the window leaves it.
+  const full = new FullscreenState();
+  full.windowFull = w.isFullScreen();
+  const syncFullscreen = () => {
+    if (!w.isDestroyed()) w.webContents.send('fullscreen', full.hidden);
+  };
+  w.on('enter-full-screen', () => { full.enterWindow(); syncFullscreen(); });
+  w.on('leave-full-screen', () => { full.leaveWindow(); syncFullscreen(); });
   const store = new TabViewStore({
     win: w,
     makeView: () => new WebContentsView({
@@ -259,7 +268,20 @@ function createWindow(opts = {}) {
     }),
     wire: (contents) => wireGuest(contents, { owner: w }),
     onEvent: (tabId, type, payload) => {
-      if (!w.isDestroyed()) w.webContents.send('tabview:event', { tabId, type, payload });
+      if (w.isDestroyed()) return;
+      // A page's fullscreen button only reaches its own webContents; nothing
+      // fullscreens the window for a view. Drive both from one state so the
+      // shell hides its chrome and gets it back exactly once.
+      if (type === 'html-fullscreen') {
+        if (payload && payload.on) {
+          if (full.enterPage()) w.setFullScreen(true);
+        } else if (full.leavePage()) {
+          w.setFullScreen(false);
+        }
+        syncFullscreen();
+        return;
+      }
+      w.webContents.send('tabview:event', { tabId, type, payload });
     },
     addTab: (contents) => { try { if (chromeExtensions) chromeExtensions.addTab(contents, w); } catch {} },
     selectTab: (contents) => { try { if (chromeExtensions) chromeExtensions.selectTab(contents); } catch {} },
@@ -325,15 +347,6 @@ function createWindow(opts = {}) {
       if (!privateWins.size) clearPrivateSession();
     }
   });
-  // A page's HTML fullscreen request fullscreens the whole window too, so the
-  // shell's chrome has to hide for that as well as for F11. The window is the
-  // source of truth: whichever path entered fullscreen, both events fire here.
-  const tellFullscreen = () => {
-    if (!w.isDestroyed()) w.webContents.send('fullscreen', w.isFullScreen());
-  };
-  w.on('enter-full-screen', tellFullscreen);
-  w.on('leave-full-screen', tellFullscreen);
-
   // surface renderer errors on our stdout so failures aren't silent
   w.webContents.on('console-message', (e) => {
     console.log('[renderer]', e.message);

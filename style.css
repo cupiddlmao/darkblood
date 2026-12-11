@@ -605,7 +605,24 @@ body.tab-dragging #tabstrip { -webkit-app-region: no-drag; }
 body.tab-dragging .tab { pointer-events: none; }
 body.tab-dragging .tab.dragging { pointer-events: auto; }
 
-/* fullscreen (F11 or a page's own request): the page gets the whole window */
+/* fullscreen (F11 or a page's own request): only the page remains. Everything
+   leaves the flex row, so #views fills the window. State is only hidden, never
+   closed: removing the class brings back the same tab, panel and scroll. */
 body.fullscreen #tabstrip,
 body.fullscreen #toolbar,
-body.fullscreen #bmbar { display: none; }
+body.fullscreen #bmbar,
+body.fullscreen #findbar,
+body.fullscreen #side-rail,
+body.fullscreen #dlbar,
+body.fullscreen #statusbar { display: none; }
+/* The two panels hold live <webview>s. display:none would size the guest to
+   zero and can move its scroll; take the panel out of the flow instead and
+   keep its size, so the page inside keeps its place exactly. */
+body.fullscreen #side-panel,
+body.fullscreen #pop-panel {
+  position: absolute;
+  left: -10000px;
+  top: 0;
+  visibility: hidden;
+  pointer-events: none;
+}

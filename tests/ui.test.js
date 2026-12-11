@@ -178,6 +178,10 @@ async function main() {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><title>Tall Page</title><body style="margin:0">' +
         '<div style="height:3000px;background:linear-gradient(#123,#abc)"></div></body>');
+    } else if (req.url === '/fs.html') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><title>Fullscreen Page</title><body style="margin:0">' +
+        '<h1>fs</h1></body>');
     } else if (req.url === '/video.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><title>Video Test Page</title>' +
@@ -426,6 +430,112 @@ async function main() {
     await shell.eval("document.getElementById('btn-side-bookmarks').click(); 'ok'");
     await shell.eval("document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); 'ok'");
     check('a click outside closes the panel', !!await shell.eval("document.getElementById('pop-panel').hidden"));
+
+    // ---------- fullscreen: only the page remains ----------
+    await shell.eval(`navigate('http://127.0.0.1:${srvPort}/fs.html').then(() => 'ok')`);
+    const fsTitle = await waitFor(async () =>
+      (await shell.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'Fullscreen Page');
+    check('fullscreen test page opens', !!fsTitle);
+    // a docked panel with a scrolled page, so both its open state and its
+    // scroll position can be compared after the exit
+    await shell.eval("document.getElementById('btn-side-bookmarks').click(); 'ok'");
+    const fsPanel = await waitFor(async () => await shell.eval(
+      "(() => { const p = document.getElementById('pop-panel'); return !p.hidden && document.getElementById('pop-title').textContent === 'Bookmarks'; })()"), 4000);
+    check('the docked panel is open before fullscreen', !!fsPanel);
+    if (bm) {
+      await bm.eval("document.body.insertAdjacentHTML('beforeend', '<div style=\"height:3000px\"></div>'); scrollTo(0, 250); 'ok'");
+    }
+    const fsActive = await shell.eval('active');
+    await shell.eval("(() => { const t = tabs.find((x) => x.id === active); return t.webview.executeJavaScript('document.documentElement.requestFullscreen()', true); })()");
+    const fsOn = await waitFor(async () => await shell.eval("document.body.classList.contains('fullscreen')"), 6000);
+    check('a page fullscreen request hides the browser chrome', !!fsOn);
+    const fsBoxes = await shell.eval(`(() => {
+      const ids = ['tabstrip', 'toolbar', 'bmbar', 'findbar', 'side-rail', 'side-panel', 'pop-panel'];
+      const out = {};
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        const s = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        out[id] = { display: s.display, visibility: s.visibility, left: Math.round(r.left),
+          w: Math.round(r.width), h: Math.round(r.height) };
+      }
+      const v = document.getElementById('views').getBoundingClientRect();
+      out.views = { w: Math.round(v.width), h: Math.round(v.height), top: Math.round(v.top), winW: innerWidth, winH: innerHeight };
+      return out;
+    })()`);
+    check('the tab strip, rail and bars have no visible box',
+      fsBoxes && ['tabstrip', 'toolbar', 'bmbar', 'findbar', 'side-rail']
+        .every((id) => fsBoxes[id].display === 'none' && !fsBoxes[id].w && !fsBoxes[id].h),
+      JSON.stringify(fsBoxes));
+    check('the docked panel is hidden off-screen but still open',
+      fsBoxes && fsBoxes['pop-panel'].visibility === 'hidden' && fsBoxes['pop-panel'].left < -1000 &&
+      fsBoxes['pop-panel'].display !== 'none' &&
+      await shell.eval("!document.getElementById('pop-panel').hidden"),
+      JSON.stringify(fsBoxes['pop-panel']));
+    check('the page fills the whole window',
+      fsBoxes && fsBoxes.views.w === fsBoxes.views.winW && fsBoxes.views.h === fsBoxes.views.winH &&
+      fsBoxes.views.top === 0, JSON.stringify(fsBoxes && fsBoxes.views));
+    const fsFocus = await shell.eval(`(async () => {
+      const t = tabs.find((x) => x.id === active);
+      return { shell: document.activeElement && (document.activeElement.id || document.activeElement.tagName),
+        page: await t.webview.executeJavaScript('document.hasFocus()') };
+    })()`);
+    check('the page owns the keyboard in fullscreen',
+      fsFocus && fsFocus.shell !== 'url' && fsFocus.page === true, JSON.stringify(fsFocus));
+    await shell.eval("(() => { const t = tabs.find((x) => x.id === active); return t.webview.executeJavaScript('document.exitFullscreen()', true); })()");
+    const fsOff = await waitFor(async () => !(await shell.eval("document.body.classList.contains('fullscreen')")), 6000);
+    check('leaving fullscreen restores the browser chrome', !!fsOff);
+    const fsBack = await shell.eval(`(() => {
+      const p = document.getElementById('pop-panel');
+      const r = document.getElementById('side-rail');
+      return { active, panel: !p.hidden, title: document.getElementById('pop-title').textContent,
+        rail: getComputedStyle(r).display, strip: getComputedStyle(document.getElementById('tabstrip')).display,
+        viewsW: Math.round(document.getElementById('views').getBoundingClientRect().width), winW: innerWidth };
+    })()`);
+    check('the active tab and the docked panel come back unchanged',
+      fsBack && fsBack.active === fsActive && fsBack.panel && fsBack.title === 'Bookmarks' &&
+      fsBack.rail === 'flex' && fsBack.strip === 'flex' && fsBack.viewsW < fsBack.winW - 100,
+      JSON.stringify(fsBack));
+    if (bm) {
+      const fsScroll = await bm.eval('scrollY');
+      check('the docked panel keeps its scroll position', Math.abs(Number(fsScroll) - 250) < 2, String(fsScroll));
+    }
+    await shell.eval("document.getElementById('pop-close').click(); 'ok'");
+
+    // ---------- fullscreen: the sidebar keeps its scroll ----------
+    await shell.eval("document.getElementById('btn-notes').click(); 'ok'");
+    const notesTarget = await waitTarget(cdpPort, 'notes.html', 10000);
+    check('the sidebar opens before fullscreen', !!notesTarget);
+    if (notesTarget) {
+      const notes = await connect(notesTarget.webSocketDebuggerUrl);
+      try {
+        await waitFor(async () => await notes.eval("!!document.getElementById('list')"), 6000);
+        await sleep(400);
+        await notes.eval("const d = document.createElement('div'); d.style.height = '2000px'; document.getElementById('list').appendChild(d); document.getElementById('list').scrollTop = 120; 'ok'");
+        const nActive = await shell.eval('active');
+        await shell.eval("(() => { const t = tabs.find((x) => x.id === active); return t.webview.executeJavaScript('document.documentElement.requestFullscreen()', true); })()");
+        const nOn = await waitFor(async () => await shell.eval("document.body.classList.contains('fullscreen')"), 6000);
+        check('a page fullscreen request hides the sidebar', !!nOn);
+        const nBox = await shell.eval("(() => { const p = document.getElementById('side-panel'); const s = getComputedStyle(p); const r = p.getBoundingClientRect(); return { display: s.display, visibility: s.visibility, left: Math.round(r.left), hidden: p.hidden }; })()");
+        check('the sidebar is hidden off-screen but stays open',
+          nBox && nBox.visibility === 'hidden' && nBox.left < -1000 && nBox.hidden === false && nBox.display !== 'none',
+          JSON.stringify(nBox));
+        await shell.eval("(() => { const t = tabs.find((x) => x.id === active); return t.webview.executeJavaScript('document.exitFullscreen()', true); })()");
+        await waitFor(async () => !(await shell.eval("document.body.classList.contains('fullscreen')")), 6000);
+        const nBack = await shell.eval("(() => { const p = document.getElementById('side-panel'); return { open: !p.hidden, title: document.getElementById('side-title').textContent, active }; })()");
+        check('the sidebar comes back on the same tab',
+          nBack && nBack.open && nBack.title === 'Notes' && nBack.active === nActive, JSON.stringify(nBack));
+        const nScroll = await notes.eval("document.getElementById('list').scrollTop");
+        check('the sidebar keeps its scroll position', Math.abs(Number(nScroll) - 120) < 2, String(nScroll));
+      } finally {
+        notes.close();
+      }
+      await shell.eval("document.getElementById('side-close').click(); 'ok'");
+    } else {
+      check('the sidebar is hidden off-screen but stays open', false, 'no notes target');
+      check('the sidebar comes back on the same tab', false, 'no notes target');
+      check('the sidebar keeps its scroll position', false, 'no notes target');
+    }
 
     // ---------- PDF viewer ----------
     await shell.eval(`navigate('http://127.0.0.1:${srvPort}/sample.pdf').then(() => 'ok').catch(() => 'ok')`);

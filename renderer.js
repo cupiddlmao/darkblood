@@ -1776,7 +1776,17 @@ window.darkblood?.onShortcut?.(runShortcut);
 
 window.darkblood?.onFullscreen?.((on) => {
   document.body.classList.toggle('fullscreen', on);
-  if (on) { hideOmni(); $('url').blur(); }
+  if (on) {
+    hideOmni();
+    $('url').blur();
+    // The chrome is gone, so it must not keep the keyboard: the page takes
+    // Space, the arrows and Escape, which a focused hidden control would eat.
+    const t = tabs.find((x) => x.id === active);
+    if (t?.webview) { try { t.webview.focus(); } catch {} }
+  }
+  // The hole changes size with the class even when the window itself did not
+  // resize (a page's own fullscreen request); report the new rect next frame.
+  requestAnimationFrame(() => reportBounds(true));
 });
 
 window.darkblood?.onPermissionRequest?.((req) => permissionRequest(req));

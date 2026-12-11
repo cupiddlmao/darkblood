@@ -1,7 +1,7 @@
 // Bounds, owner map and URL rules for tab views. No Electron needed.
 'use strict';
 const assert = require('assert');
-const { setOwner, ownerOf, forgetOwner, clampBounds, isUserScriptUrl } = require('../lib/tabviews.js');
+const { setOwner, ownerOf, forgetOwner, clampBounds, isUserScriptUrl, FullscreenState } = require('../lib/tabviews.js');
 
 let passed = 0;
 function ok(name, fn) {
@@ -74,6 +74,57 @@ ok('a normal page is not a userscript', () => {
   assert.strictEqual(isUserScriptUrl('https://example.com/a.js'), false);
   assert.strictEqual(isUserScriptUrl('file:///tmp/a.user.js'), false);
   assert.strictEqual(isUserScriptUrl('not a url'), false);
+});
+
+ok('fullscreen is off until a path enters it', () => {
+  const f = new FullscreenState();
+  assert.strictEqual(f.hidden, false);
+});
+
+ok('F11 hides the chrome and F11 again brings it back', () => {
+  const f = new FullscreenState();
+  f.enterWindow();
+  assert.strictEqual(f.hidden, true);
+  f.leaveWindow();
+  assert.strictEqual(f.hidden, false);
+});
+
+ok('a page request hides the chrome and owns the window', () => {
+  const f = new FullscreenState();
+  assert.strictEqual(f.enterPage(), true);
+  assert.strictEqual(f.hidden, true);
+  assert.strictEqual(f.leavePage(), true);
+  assert.strictEqual(f.hidden, false);
+});
+
+ok('a page in an already fullscreen window does not leave it', () => {
+  const f = new FullscreenState();
+  f.enterWindow();
+  assert.strictEqual(f.enterPage(), false);
+  assert.strictEqual(f.hidden, true);
+  assert.strictEqual(f.leavePage(), false);
+  assert.strictEqual(f.hidden, true);      // the window is still fullscreen
+  f.leaveWindow();
+  assert.strictEqual(f.hidden, false);
+});
+
+ok('the window entering for the page still leaves on page exit', () => {
+  const f = new FullscreenState();
+  assert.strictEqual(f.enterPage(), true);
+  f.enterWindow();                         // the setFullScreen(true) we asked for
+  assert.strictEqual(f.hidden, true);
+  assert.strictEqual(f.leavePage(), true);
+  f.leaveWindow();
+  assert.strictEqual(f.hidden, false);
+});
+
+ok('leaving the window ends a page fullscreen', () => {
+  const f = new FullscreenState();
+  f.enterPage();
+  f.enterWindow();
+  f.leaveWindow();
+  assert.strictEqual(f.hidden, false);
+  assert.strictEqual(f.leavePage(), false); // already cleared, so no second exit
 });
 
 console.log('\nall checks passed');
