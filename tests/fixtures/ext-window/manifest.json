@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Window Fixture",
+  "version": "1.0",
+  "description": "Test fixture: its popup opens an extension page with chrome.windows.create.",
+  "action": {
+    "default_title": "Window Fixture",
+    "default_popup": "popup.html"
+  }
+}

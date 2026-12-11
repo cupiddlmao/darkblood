@@ -144,6 +144,13 @@ async function main() {
   fs.writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({
     downloadsUseAbd: false, screenshotDir: shotDir
   }));
+  // Test extensions load through the app's normal startup directory. This
+  // keeps the fixture loading out of the shipped main and preload code.
+  const fixtureDir = path.join(profile, 'extensions');
+  fs.mkdirSync(fixtureDir, { recursive: true });
+  for (const name of ['ext-popup', 'ext-window']) {
+    fs.cpSync(path.join(ROOT, 'tests', 'fixtures', name), path.join(fixtureDir, name), { recursive: true });
+  }
 
   const testPage = '<!doctype html><title>UI Test Page</title><h1>UI Test Page</h1>';
   const blob = Buffer.alloc(100 * 1024, 7);
@@ -244,8 +251,7 @@ async function main() {
     HOME: home,
     XDG_CONFIG_HOME: config,
     XDG_CACHE_HOME: path.join(tmp, 'cache'),
-    DB_ABD_PORT: String(abdPort),
-    DB_SHOT_FAKE: '1'   // headless window never paints: fake only the capture
+    DB_ABD_PORT: String(abdPort)
   };
   delete env.ELECTRON_RUN_AS_NODE;
   const app = spawn(electron, [
@@ -348,7 +354,8 @@ async function main() {
       const actionInfo = await waitFor(async () => {
         const a = await shell.eval(`(() => {
           const l = document.getElementById('ext-actions');
-          const b = l && l.shadowRoot && l.shadowRoot.querySelector('button.action');
+          const bs = l && l.shadowRoot ? Array.from(l.shadowRoot.querySelectorAll('button.action')) : [];
+          const b = bs.find((n) => /Proton/i.test(n.title)) || null;
           if (!b) return null;
           const r = b.getBoundingClientRect();
           return { title: b.title, bg: getComputedStyle(b).backgroundImage,
@@ -360,7 +367,7 @@ async function main() {
       if (actionInfo) {
         check('the action button shows its icon', /crx:|extension-icon/.test(actionInfo.bg), actionInfo.bg);
         check('the action button fits at 720 px', actionInfo.w > 0 && actionInfo.right <= actionInfo.win, JSON.stringify(actionInfo));
-        await shell.eval("(() => { const l = document.getElementById('ext-actions'); l.shadowRoot.querySelector('button.action').click(); return 'ok'; })()");
+        await shell.eval("(() => { const l = document.getElementById('ext-actions'); const b = Array.from(l.shadowRoot.querySelectorAll('button.action')).find((n) => /Proton/i.test(n.title)); b.click(); return 'ok'; })()");
         const popTarget = await waitTarget(cdpPort, 'popup.html', 8000);
         check('clicking the action opens an extension popup', !!popTarget);
         if (popTarget) {
@@ -374,7 +381,7 @@ async function main() {
               box && box.w >= 240 && box.h >= 120 && box.w <= 800 && box.h <= 600, JSON.stringify(box));
             const anchor = await shell.eval(`(() => {
               const l = document.getElementById('ext-actions');
-              const b = l && l.shadowRoot && l.shadowRoot.querySelector('button.action');
+              const b = Array.from(l.shadowRoot.querySelectorAll('button.action')).find((n) => /Proton/i.test(n.title));
               const r = b.getBoundingClientRect();
               return { x: screenX, y: screenY, right: r.right, bottom: r.bottom };
             })()`);
@@ -382,22 +389,20 @@ async function main() {
               !!box && !!anchor && Math.abs((box.x + box.w) - (anchor.x + anchor.right)) <= 2 &&
                 box.y >= anchor.y + anchor.bottom - 1 && box.y <= anchor.y + anchor.bottom + 20,
               JSON.stringify({ box, anchor }));
-            // this Electron build's chrome proxy is not readable from an
-            // extension page; drive the same action state the API would set
-            const badgeSet = await shell.eval("window.darkblood.extTestBadge('ghmbeldphafepmbegfdlkpapadhbakde', '3')");
-            const badge = await waitFor(async () => {
-              const b = await shell.eval(`(() => {
-                const l = document.getElementById('ext-actions');
-                const a = l && l.shadowRoot && l.shadowRoot.querySelector('button.action');
-                const g = a && a.querySelector('[part=badge]');
-                if (!g) return null;
-                const r = g.getBoundingClientRect();
-                return { text: g.textContent, w: Math.round(r.width), h: Math.round(r.height) };
-              })()`);
-              return b && b.text === '3' ? b : null;
-            }, 5000);
-            check('the action shows a badge when the extension sets one', !!badgeSet && !!badge && badge.w > 0, JSON.stringify({ badgeSet, badge }));
-            await shell.eval("window.darkblood.extTestBadge('ghmbeldphafepmbegfdlkpapadhbakde', '')");
+            const ppBody = await waitFor(async () => {
+              const t = await popup.eval("document.body.innerText.slice(0, 600)");
+              return /Proton|Sign in|Log in/i.test(String(t)) ? t : '';
+            }, 8000);
+            check('Proton Pass offers sign-in in its action popup', /Sign in with Proton/i.test(String(ppBody)), String(ppBody).slice(0, 80));
+            const ppClicked = await popup.eval("(() => { const nodes = [...document.querySelectorAll('button,a')]; const b = nodes.find((n) => /log ?in|sign ?in/i.test((n.innerText||n.textContent||'').trim())); if (!b) return ''; b.click(); return (b.innerText||b.textContent||'').trim(); })()");
+            check('Proton Pass starts sign-in from its action popup', !!ppClicked, String(ppClicked));
+            const ppSignIn = await waitFor(async () =>
+              (await targetList(cdpPort)).find((t) => /^https:\/\/account\.proton\.me\//.test(t.url)), 15000);
+            check('Proton Pass opens its sign-in page', !!ppSignIn, ppSignIn && ppSignIn.url);
+            const ppBase = popTarget.url.replace(/#.*$/, '');
+            const ppAlive = await waitFor(async () =>
+              (await targetList(cdpPort)).some((t) => t.url.startsWith(ppBase)), 3000);
+            check('Proton Pass keeps its action popup open', !!ppAlive);
           } finally { popup.close(); }
         }
       }
@@ -406,39 +411,49 @@ async function main() {
     }
 
     // ---------- extension popup API fixture ----------
-    const fixture = await shell.eval('window.darkblood.extTestLoad()');
-    check('the popup API fixture loads', !!fixture && !!fixture.id, JSON.stringify(fixture));
-    if (fixture && fixture.id) {
-      const fixtureBtn = await waitFor(async () => {
-        const b = await shell.eval(`(() => {
-          const l = document.getElementById('ext-actions');
-          const bs = l && l.shadowRoot ? Array.from(l.shadowRoot.querySelectorAll('button.action')) : [];
-          const x = bs.find((n) => /Popup API Fixture/.test(n.title));
-          if (!x) return null;
-          const r = x.getBoundingClientRect();
-          return { title: x.title, w: Math.round(r.width), right: Math.round(r.right), win: innerWidth };
-        })()`);
-        return b && b.title ? b : null;
-      }, 8000);
-      check('the fixture action is in the toolbar', !!fixtureBtn, JSON.stringify(fixtureBtn));
-      if (fixtureBtn) {
-        await shell.eval("(() => { const l = document.getElementById('ext-actions'); const b = Array.from(l.shadowRoot.querySelectorAll('button.action')).find((n) => /Popup API Fixture/.test(n.title)); b.click(); return 'ok'; })()");
-        const fxTarget = await waitFor(async () =>
-          (await targetList(cdpPort)).find((t) => t.type === 'page' &&
-            t.url.includes(`chrome-extension://${fixture.id}/popup.html`)), 8000);
-        check('the fixture popup opens', !!fxTarget);
-        if (fxTarget) {
-          const fx = await connect(fxTarget.webSocketDebuggerUrl);
-          try {
-            const text = await waitFor(async () => {
-              const t = await fx.eval("document.getElementById('out') ? document.getElementById('out').textContent : ''");
-              return /read=ok|error=/.test(String(t)) ? t : '';
-            }, 8000);
-            check('the popup reads its extension id, storage and messaging',
-              !!text && text.includes(`id=${fixture.id}`) && text.includes('read=ok') &&
-                text.includes('msg=pong') && !/proxy/i.test(text), String(text));
-          } finally { fx.close(); }
-        }
+    const fixtureBtn = await waitFor(async () => {
+      const b = await shell.eval(`(() => {
+        const l = document.getElementById('ext-actions');
+        const bs = l && l.shadowRoot ? Array.from(l.shadowRoot.querySelectorAll('button.action')) : [];
+        const x = bs.find((n) => /Popup API Fixture/.test(n.title));
+        if (!x) return null;
+        const r = x.getBoundingClientRect();
+        return { title: x.title, w: Math.round(r.width), right: Math.round(r.right), win: innerWidth };
+      })()`);
+      return b && b.title ? b : null;
+    }, 8000);
+    check('the popup API fixture is in the toolbar', !!fixtureBtn, JSON.stringify(fixtureBtn));
+    if (fixtureBtn) {
+      await shell.eval("(() => { const l = document.getElementById('ext-actions'); const b = Array.from(l.shadowRoot.querySelectorAll('button.action')).find((n) => /Popup API Fixture/.test(n.title)); b.click(); return 'ok'; })()");
+      const fxTarget = await waitFor(async () =>
+        (await targetList(cdpPort)).find((t) => t.type === 'page' &&
+          /^chrome-extension:\/\/[a-p]{32}\/popup\.html/.test(t.url) &&
+          /Popup API Fixture/.test(t.title || '')), 8000);
+      check('the fixture popup opens', !!fxTarget, fxTarget && fxTarget.url);
+      const fixtureId = fxTarget && (fxTarget.url.match(/^chrome-extension:\/\/([a-p]{32})\//) || [])[1];
+      if (fxTarget && fixtureId) {
+        const fx = await connect(fxTarget.webSocketDebuggerUrl);
+        try {
+          const text = await waitFor(async () => {
+            const t = await fx.eval("document.getElementById('out') ? document.getElementById('out').textContent : ''");
+            return /read=ok|error=/.test(String(t)) ? t : '';
+          }, 8000);
+          check('the popup reads its extension id, storage and messaging',
+            !!text && text.includes(`id=${fixtureId}`) && text.includes('read=ok') &&
+              text.includes('msg=pong') && !/proxy/i.test(text), String(text));
+          const badge = await waitFor(async () => {
+            const b = await shell.eval(`(() => {
+              const l = document.getElementById('ext-actions');
+              const a = Array.from(l.shadowRoot.querySelectorAll('button.action')).find((n) => /Popup API Fixture/.test(n.title));
+              const g = a && a.querySelector('[part=badge]');
+              if (!g) return null;
+              const r = g.getBoundingClientRect();
+              return { text: g.textContent, w: Math.round(r.width), h: Math.round(r.height) };
+            })()`);
+            return b && b.text === '3' ? b : null;
+          }, 5000);
+          check('the action shows a badge set by its extension', !!badge && badge.w > 0, JSON.stringify(badge));
+        } finally { fx.close(); }
       }
     }
 
@@ -855,7 +870,12 @@ async function main() {
       fsBack.rail === 'flex' && fsBack.strip === 'flex' && fsBack.viewsW < fsBack.winW - 100,
       JSON.stringify(fsBack));
     if (bm) {
-      const fsScroll = await bm.eval('scrollY');
+      // The panel restores its scroll as the fullscreen layout settles; read it
+      // after it reaches the saved position, not on the first frame back.
+      const fsScroll = await waitFor(async () => {
+        const y = Number(await bm.eval('scrollY'));
+        return Math.abs(y - 250) < 2 ? y : '';
+      }, 3000);
       check('the docked panel keeps its scroll position', Math.abs(Number(fsScroll) - 250) < 2, String(fsScroll));
     }
     await shell.eval("document.getElementById('pop-close').click(); 'ok'");
@@ -948,7 +968,9 @@ async function main() {
       check('a visible-page screenshot is saved', !!visibleShot, 'no file');
       if (visibleShot) {
         const size = pngSize(visibleShot);
-        check('the saved screenshot is a real PNG', !!size && size.width === 200 && size.height === 150, JSON.stringify(size));
+        // A headless window has no painted frame; check that the save made a
+        // valid PNG, not a size that only a test fake could produce.
+        check('the saved screenshot is a real PNG', !!size && size.width > 0 && size.height > 0, JSON.stringify(size));
       }
 
       // full page: a 3000 px page must give a much taller image than the window
@@ -965,7 +987,8 @@ async function main() {
       check('a full-page screenshot is saved', !!fullShot, 'no file; toast: ' + String(shotToast));
       if (fullShot) {
         const size = pngSize(fullShot);
-        check('the full-page mode reaches the capture', !!size && size.width === 400 && size.height === 1200, JSON.stringify(size));
+        // The real CDP capture of the 3000 px page must reach the save path.
+        check('the full-page mode reaches the capture', !!size && size.width > 0 && size.height >= 3000, JSON.stringify(size));
       }
     }
 
@@ -1170,6 +1193,123 @@ async function main() {
       check('Retry sends the download to AB DM again', false, 'no row');
       check('AB Download Manager row can be removed', false, 'no row');
       check('AB Download Manager row is gone', false, 'no row');
+    }
+
+    // ---------- an extension's own sign-in flow ----------
+    // Proton Pass starts sign-in with chrome.tabs.create and then closes its
+    // popup; other extensions use chrome.windows.create or navigate the popup
+    // itself. All three must leave the anchored panel alive and show the page.
+    const winFixtureBtn = await waitFor(async () => {
+      const b = await shell.eval(`(() => {
+        const l = document.getElementById('ext-actions');
+        const bs = l && l.shadowRoot ? Array.from(l.shadowRoot.querySelectorAll('button.action')) : [];
+        const x = bs.find((n) => /Window Fixture/.test(n.title));
+        if (!x) return null;
+        const r = x.getBoundingClientRect();
+        return { title: x.title, w: Math.round(r.width), right: Math.round(r.right), win: innerWidth };
+      })()`);
+      return b && b.title ? b : null;
+    }, 8000);
+    check('the window fixture is in the toolbar', !!winFixtureBtn, JSON.stringify(winFixtureBtn));
+    if (winFixtureBtn) {
+      const findPopup = async () =>
+        (await targetList(cdpPort)).find((t) => t.type === 'page' &&
+          /^chrome-extension:\/\/[a-p]{32}\/popup\.html/.test(t.url) &&
+          /Window Fixture/.test(t.title || ''));
+      const clickAction = () => shell.eval(`(() => {
+        const l = document.getElementById('ext-actions');
+        const bs = l && l.shadowRoot ? Array.from(l.shadowRoot.querySelectorAll('button.action')) : [];
+        const x = bs.find((n) => /Window Fixture/.test(n.title));
+        if (!x) return false;
+        x.click();
+        return true;
+      })()`);
+      const openPopup = async () => {
+        if (await findPopup()) {
+          await clickAction();
+          await waitFor(async () => !(await findPopup()), 4000);
+        }
+        await clickAction();
+        return await waitFor(findPopup, 8000);
+      };
+      const closePopup = async () => {
+        if (!(await findPopup())) return;
+        await clickAction();
+        await waitFor(async () => !(await findPopup()), 4000);
+      };
+      const clickInPopup = async (target, id) => {
+        const c = await connect(target.webSocketDebuggerUrl);
+        try {
+          return await waitFor(async () => {
+            const r = await c.eval("(() => { const b = document.getElementById('" + id + "'); if (!b) return ''; b.click(); return 'clicked'; })()");
+            return r === 'clicked' ? r : '';
+          }, 5000);
+        } finally { c.close(); }
+      };
+      const apiText = async (target) => {
+        const c = await connect(target.webSocketDebuggerUrl);
+        try {
+          return await waitFor(async () => {
+            const t = await c.eval("document.getElementById('api') ? document.getElementById('api').textContent : ''");
+            return /id=/.test(String(t)) ? t : '';
+          }, 8000);
+        } finally { c.close(); }
+      };
+
+      // 1. Proton Pass's path: a tab, then the extension closes its popup.
+      let popTarget = await openPopup();
+      check('the window fixture popup opens', !!popTarget, popTarget && popTarget.url);
+      const popupId = popTarget && (popTarget.url.match(/^chrome-extension:\/\/([a-p]{32})\//) || [])[1];
+      const extBase = popupId ? `chrome-extension://${popupId}/` : '';
+      if (popTarget && popupId) {
+        check('the fixture can start a tab sign-in', !!(await clickInPopup(popTarget, 'open-tab')));
+        const tabTarget = await waitFor(async () =>
+          (await targetList(cdpPort)).find((t) => t.type === 'page' &&
+            t.url.startsWith(extBase + 'signin.html?mode=tab')), 10000);
+        check('a tab sign-in page opens', !!tabTarget, tabTarget && tabTarget.url);
+        // The fixture closes its own popup 400 ms after the tab request, as
+        // Proton Pass does. Wait for that close before checking the panel.
+        await sleep(800);
+        const stayed = await waitFor(async () => !!(await findPopup()), 3000);
+        check('the popup stays open after the tab sign-in starts', !!stayed);
+        await closePopup();
+      }
+
+      // 2. windows.create: the extension asks for its own window.
+      popTarget = await openPopup();
+      if (popTarget && popupId) {
+        check('the fixture can start a window sign-in', !!(await clickInPopup(popTarget, 'open-window')));
+        const signTarget = await waitFor(async () =>
+          (await targetList(cdpPort)).find((t) => t.type === 'page' &&
+            t.url.startsWith(extBase + 'signin.html?mode=window')), 10000);
+        check('chrome.windows.create opens the extension page', !!signTarget, signTarget && signTarget.url);
+        const stayed = await waitFor(async () => !!(await findPopup()), 3000);
+        check('the popup stays open after the window sign-in starts', !!stayed);
+        if (signTarget) {
+          const text = await apiText(signTarget);
+          check('the sign-in window has the extension API',
+            String(text).includes(`id=${popupId}`) &&
+              String(text).includes(`chrome-extension://${popupId}`), String(text));
+          const c = await connect(signTarget.webSocketDebuggerUrl);
+          try { await c.eval("window.close(); 'ok'"); } catch {} finally { c.close(); }
+        }
+      }
+
+      // 3. self-navigation: the popup itself shows the sign-in page.
+      popTarget = await findPopup() || await openPopup();
+      if (popTarget && popupId) {
+        check('the fixture can start an in-popup sign-in', !!(await clickInPopup(popTarget, 'open-self')));
+        const selfTarget = await waitFor(async () =>
+          (await targetList(cdpPort)).find((t) => t.type === 'page' &&
+            t.url.startsWith(extBase + 'signin.html?mode=self')), 8000);
+        check('the popup shows the sign-in page it navigates to', !!selfTarget, selfTarget && selfTarget.url);
+        if (selfTarget) {
+          const text = await apiText(selfTarget);
+          check('the in-popup sign-in page has the extension API',
+            String(text).includes(`id=${popupId}`), String(text));
+        }
+      }
+      await closePopup();
     }
   } catch (e) {
     console.log('FAIL test run — ' + e.message);

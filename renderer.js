@@ -179,10 +179,10 @@ const RESTORE_TAB_LIMIT = 20;
 // OS / extension tab requests. Registered right away (not on DOMContentLoaded)
 // so a URL handed over while the UI is still starting can't slip past.
 window.darkblood?.onExtCreateTab?.((url, handoff, reqId) => {
-  const t = createTab(url || undefined);
   // only extension-initiated tabs owe the extension API a reply; it echoes the
-  // request id back so the reply settles this call and no other
-  if (!handoff) t.extReqId = Number(reqId) || 0;
+  // request id back so the reply settles this call and no other. The id must
+  // be on the tab before createGuest sends tabCreate, or the reply is lost.
+  createTab(url || undefined, handoff ? {} : { extReqId: Number(reqId) || 0 });
 });
 
 /* ---------- tab lifecycle ---------- */
@@ -193,7 +193,8 @@ function createTab(url = NEW_TAB, opts = {}) {
   // stray `tab.title = <typed text>` can never rename the tab; only the page's
   // title event (or a restored/closed tab) calls setTitle.
   let pageTitle = opts.title || 'New Tab';
-  const tab = { id, webview: null, url: '', created: Date.now(), pinned: !!opts.pinned };
+  const tab = { id, webview: null, url: '', created: Date.now(), pinned: !!opts.pinned,
+    extReqId: Number(opts.extReqId) || 0 };
   Object.defineProperty(tab, 'title', { enumerable: true, get: () => pageTitle });
   Object.defineProperty(tab, 'setTitle', {
     value: (title) => { if (typeof title === 'string') pageTitle = title; }

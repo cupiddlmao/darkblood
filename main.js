@@ -3202,14 +3202,6 @@ async function captureFullPage(wc) {
 }
 
 async function captureShot(wc, mode, rect) {
-  // The UI test runs an ozone-headless window that never paints, so capturePage
-  // and CDP both return nothing there. This hook fakes only the capture; the
-  // save, clipboard and toast paths stay real.
-  if (process.env.DB_SHOT_FAKE === '1') {
-    const w = mode === 'full' ? 400 : 200;
-    const h = mode === 'full' ? 1200 : 150;
-    return { image: nativeImage.createFromBitmap(Buffer.alloc(w * h * 4, 40), { width: w, height: h }) };
-  }
   if (mode === 'full') return captureFullPage(wc);
   if (mode === 'region') {
     const r = rect && {
@@ -3536,6 +3528,99 @@ app.whenReady().then(async () => {
     } catch (err) { console.log('[ext] chrome fix preload:', err.message); }
   }
 
+  // ---------- extension-created sign-in surfaces ----------
+  // A toolbar popup is a child window and normally closes as soon as focus
+  // leaves it. Proton Pass starts sign-in with chrome.tabs.create and then
+  // closes its own popup; other extensions ask for a window with
+  // chrome.windows.create. That is a user-opened sign-in, not an outside click,
+  // so hold the panel through the request and the focus move it causes.
+  const actionPopupHold = new WeakMap();
+  let activeActionPopup = null;
+
+  function setActiveActionPopup(popup) {
+    activeActionPopup = popup || null;
+    const popupWin = popup && popup.browserWindow;
+    if (!popupWin || popupWin.isDestroyed()) return;
+    popupWin.once('closed', () => {
+      if (activeActionPopup === popup) activeActionPopup = null;
+      const timer = actionPopupHold.get(popup);
+      if (timer) clearTimeout(timer);
+      actionPopupHold.delete(popup);
+    });
+  }
+
+  function holdActionPopup(popup) {
+    if (!popup || popup.destroyed || !popup.browserWindow || popup.browserWindow.isDestroyed()) return;
+    const old = actionPopupHold.get(popup);
+    if (old) clearTimeout(old);
+    actionPopupHold.set(popup, setTimeout(() => actionPopupHold.delete(popup), 20000));
+  }
+
+  function actionPopupIsHeld(popup) {
+    return !!popup && !popup.destroyed && actionPopupHold.has(popup);
+  }
+
+  // A window the extension asks for is its own page, not another browser shell.
+  // Chrome gives it the requested URL, size and position; the extension then
+  // has a real page on which to finish signing in.
+  function extensionWindow(details = {}) {
+    holdActionPopup(activeActionPopup);
+    const raw = Array.isArray(details.url) ? details.url[0] : details.url;
+    const url = typeof raw === 'string' ? raw : '';
+    if (!url) return createWindow({ detached: true });
+    const type = String(details.type || 'normal');
+    const asPopup = type === 'popup' || type === 'panel';
+    const num = (value, fallback, min, max) => {
+      const n = Math.round(Number(value));
+      return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+    };
+    const width = num(details.width, asPopup ? 480 : 1100, 240, 2400);
+    const height = num(details.height, asPopup ? 640 : 760, 200, 2000);
+    const opener = activeActionPopup && !activeActionPopup.destroyed
+      ? activeActionPopup.browserWindow.getParentWindow() : null;
+    const host = opener && !opener.isDestroyed() ? opener
+      : (win && !win.isDestroyed() ? win : null);
+    let x = details.left != null ? num(details.left, 0, -32000, 32000) : null;
+    let y = details.top != null ? num(details.top, 0, -32000, 32000) : null;
+    if (x == null || y == null) {
+      const b = host ? host.getBounds() : { x: 80, y: 80, width: 1280, height: 820 };
+      if (x == null) x = Math.round(b.x + (b.width - width) / 2);
+      if (y == null) y = Math.round(b.y + (b.height - height) / 2);
+    }
+    const child = new BrowserWindow({
+      x, y, width, height,
+      show: false,
+      frame: true,
+      autoHideMenuBar: true,
+      backgroundColor: '#171321',
+      webPreferences: {
+        session: mainSession,
+        sandbox: true,
+        nodeIntegration: false,
+        contextIsolation: true
+      }
+    });
+    if (details.resizable === false) child.setResizable(false);
+    if (details.alwaysOnTop === true) child.setAlwaysOnTop(true);
+    const extId = (url.match(/^chrome-extension:\/\/([a-p]{32})\//) || [])[1];
+    if (extId) installPolyfill(child.webContents, extId);
+    let shown = false;
+    const show = () => {
+      if (shown || child.isDestroyed()) return;
+      shown = true;
+      if (details.focused === false) child.showInactive();
+      else child.show();
+      if (details.state === 'maximized') child.maximize();
+      else if (details.state === 'minimized') child.minimize();
+      else if (details.state === 'fullscreen') child.setFullScreen(true);
+    };
+    child.once('ready-to-show', show);
+    child.webContents.once('did-finish-load', show);
+    child.webContents.once('did-fail-load', show);
+    child.loadURL(url).catch((err) => console.log('[ext-window] load:', err.message));
+    return child;
+  }
+
   // full chrome.* API layer: tabs, cookies, runtime, popups, context menus.
   // Registered BEFORE createWindow so no tab registration races the handlers.
   chromeExtensions = new ElectronChromeExtensions({
@@ -3543,6 +3628,7 @@ app.whenReady().then(async () => {
     createTab: (details) => new Promise((resolve) => {
       // no window: the extension API gets an error instead of waiting forever
       if (!win || win.isDestroyed()) return resolve(null);
+      holdActionPopup(activeActionPopup);
       const reqId = ++createTabSeq;
       const timer = setTimeout(() => {
         pendingCreateTabs.delete(reqId);
@@ -3553,10 +3639,42 @@ app.whenReady().then(async () => {
     }),
     selectTab: (tab) => win?.webContents.send('ext-select-tab', tab.id),
     removeTab: (tab) => win?.webContents.send('ext-remove-tab', tab.id),
-    createWindow: async () => { createWindow(); return win; },
-    removeWindow: async (b) => b.close()
+    createWindow: async (details) => extensionWindow(details),
+    removeWindow: async (b) => { if (b && !b.isDestroyed()) b.close(); }
   });
   trace('ready:ece-constructed');
+  // The library's API preload is registered by its constructor above; this
+  // one runs after it and repairs chrome.tabs for extension pages that are
+  // not tabs (the action popup) before their own bundles see it.
+  try {
+    mainSession.registerPreloadScript({
+      id: 'db-extension-tabs',
+      type: 'frame',
+      filePath: path.join(__dirname, 'lib', 'extension-tabs-preload.js')
+    });
+  } catch (err) { console.log('[ext] tabs preload:', err.message); }
+
+  // A page in an extension panel can ask the browser for a real tab. Only an
+  // extension page may call this, and only a web or extension URL is opened.
+  ipcMain.handle('ext:open-url', (e, raw) => {
+    let sender = '';
+    try { sender = e.sender.getURL() || ''; } catch { return false; }
+    const extId = (sender.match(/^chrome-extension:\/\/([a-p]{32})\//) || [])[1];
+    if (!extId) return false;
+    try {
+      if (!mainSession.extensions.getExtension(extId)) return false;
+    } catch { return false; }
+    const url = String(raw || '');
+    if (!/^https:\/\//i.test(url) && !/^chrome-extension:\/\//i.test(url)) return false;
+    const owner = activeActionPopup && !activeActionPopup.destroyed
+      ? activeActionPopup.browserWindow.getParentWindow() : null;
+    const target = owner && !owner.isDestroyed() ? owner
+      : (win && !win.isDestroyed() ? win : null);
+    if (!target) return false;
+    holdActionPopup(activeActionPopup);
+    target.webContents.send('ext-create-tab', url, true);
+    return true;
+  });
   // lets <browser-action-list> render extension icons in our UI
   ElectronChromeExtensions.handleCRXProtocol(session.defaultSession);
   // The extensions were loaded before this object existed, so their actions
@@ -3571,16 +3689,44 @@ app.whenReady().then(async () => {
   // preferred size reported before that window is shown, which leaves the
   // popup unusable; give it a real viewport once it has loaded.
   chromeExtensions.on('browser-action-popup-created', (popup) => {
+    const popupWin = popup.browserWindow;
+    setActiveActionPopup(popup);
+    // The library destroys the popup on any blur. A sign-in tab or window
+    // takes focus exactly that way; the hold keeps this click from closing
+    // the panel, while an ordinary outside click still closes it.
+    try { popupWin.removeAllListeners('blur'); } catch {}
+    popupWin.on('blur', () => {
+      setTimeout(() => {
+        if (popup.destroyed || popupWin.isDestroyed()) return;
+        if (actionPopupIsHeld(popup)) return;
+        if (popupWin.webContents.isDevToolsOpened()) return;
+        const focused = BrowserWindow.getFocusedWindow();
+        if (!focused || focused === popupWin) return;
+        popup.destroy();
+      }, 0);
+    });
+    // Proton Pass calls window.close() after starting sign-in. The panel is
+    // ours to close; keep it while the request it just made is in flight.
+    popupWin.on('close', (event) => {
+      if (actionPopupIsHeld(popup)) event.preventDefault();
+    });
     // The library sizes the window from 'preferred-size-changed', which can
     // report the 25x25 placeholder before the page has laid out. Drop that
     // listener and set a normal popup viewport once the page has loaded.
-    try { popup.browserWindow.webContents.removeAllListeners('preferred-size-changed'); } catch {}
+    try { popupWin.webContents.removeAllListeners('preferred-size-changed'); } catch {}
     popup.whenReady().then(() => {
       if (popup.isDestroyed()) return;
       popup.browserWindow.setMinimumSize(240, 120);
       popup.setSize({ width: 400, height: 600 });
       popup.updatePosition();
       popup.show();
+      // An extension page may dismiss its own panel with window.close() after
+      // starting a flow (Proton Pass does). The panel belongs to the browser:
+      // it closes when the user clicks outside or the toolbar icon, not when
+      // the page behind the click decides to disappear.
+      popup.browserWindow.webContents.executeJavaScript(
+        "(() => { if (window.__dbActionPanelKept) return; window.__dbActionPanelKept = true; window.close = () => {}; })()"
+      ).catch(() => {});
     }).catch(() => {});
   });
   const serveDbapp = (request) => {
@@ -3648,30 +3794,6 @@ app.whenReady().then(async () => {
       return !!(ses.extensions && ses.extensions.getExtension(String(id || '')));
     } catch { return false; }
   });
-  // The UI test needs a badge like the one an extension sets. The extension
-  // API itself is not readable through this Electron build's chrome proxy, so
-  // the test drives the same action state the API would set.
-  if (process.env.DB_SHOT_FAKE) {
-    ipcMain.handle('ext:test-badge', (_e, id, text) => {
-      const action = chromeExtensions?.api.browserAction.getAction(String(id || ''));
-      if (!action) return false;
-      action.text = String(text || '');
-      chromeExtensions.api.browserAction.onUpdate();
-      return true;
-    });
-    // Test fixture whose popup uses chrome.runtime, chrome.storage and
-    // messaging. It lives outside extensions/ so it is not shipped.
-    ipcMain.handle('ext:test-load', async () => {
-      const all = mainSession.extensions.getAllExtensions();
-      const ext = all.find((e) => e.name === 'Popup API Fixture') ||
-        await mainSession.extensions.loadExtension(path.join(__dirname, 'tests', 'fixtures', 'ext-popup'), {
-          allowFileAccess: false
-        });
-      chromeExtensions.api.browserAction.processExtension(ext);
-      return { id: ext.id, name: ext.name };
-    });
-  }
-
   trace('ready:protocols');
   // put the session cookies back before any page loads, so a site you were
   // logged into still sees you as logged in on a cold start
