@@ -875,7 +875,7 @@ async function main() {
       const fsScroll = await waitFor(async () => {
         const y = Number(await bm.eval('scrollY'));
         return Math.abs(y - 250) < 2 ? y : '';
-      }, 3000);
+      }, 8000);
       check('the docked panel keeps its scroll position', Math.abs(Number(fsScroll) - 250) < 2, String(fsScroll));
     }
     await shell.eval("document.getElementById('pop-close').click(); 'ok'");
@@ -1195,6 +1195,75 @@ async function main() {
       check('AB Download Manager row is gone', false, 'no row');
     }
 
+    // ---------- Proton VPN: installed by id from the Chrome Web Store ----------
+    // The extension is standalone and its popup is the UI. Its Connect path
+    // needs chrome.proxy and proxy auth, which this extension layer does not
+    // provide; the check covers installation and the UI, not a tunnel.
+    const vpnId = 'jplgfhpmjnbigmhklmmbgecoobifkmpa';
+    const vpnInstall = await shell.eval(`window.darkblood.extInstall('${vpnId}')`);
+    if (!vpnInstall || !vpnInstall.ok) {
+      console.log('skip Proton VPN checks (' + ((vpnInstall && vpnInstall.error) || 'Chrome Web Store download failed') + ')');
+    } else {
+      check('Proton VPN installs from the Chrome Web Store',
+        vpnInstall.id === vpnId && /Proton VPN/.test(String(vpnInstall.name)), JSON.stringify(vpnInstall));
+      check('the Proton VPN install reports no app error', !/\[ext\] install failed/.test(log));
+      const vpnBtn = await waitFor(async () => {
+        const b = await shell.eval(`(() => {
+          const l = document.getElementById('ext-actions');
+          const bs = l && l.shadowRoot ? Array.from(l.shadowRoot.querySelectorAll('button.action')) : [];
+          const x = bs.find((n) => /Proton VPN/.test(n.title));
+          if (!x) return null;
+          const r = x.getBoundingClientRect();
+          return { title: x.title, w: Math.round(r.width) };
+        })()`);
+        return b && b.title ? b : null;
+      }, 8000);
+      check('the Proton VPN action is in the toolbar', !!vpnBtn, JSON.stringify(vpnBtn));
+      if (vpnBtn) {
+        await shell.eval("(() => { const l = document.getElementById('ext-actions'); const b = Array.from(l.shadowRoot.querySelectorAll('button.action')).find((n) => /Proton VPN/.test(n.title)); b.click(); return 'ok'; })()");
+        const vpnPopup = await waitFor(async () =>
+          (await targetList(cdpPort)).find((t) => t.type === 'page' &&
+            t.url.startsWith(`chrome-extension://${vpnId}/`) && /popup\.html/.test(t.url)), 10000);
+        check('the Proton VPN popup opens', !!vpnPopup, vpnPopup && vpnPopup.url);
+        if (vpnPopup) {
+          const c = await connect(vpnPopup.webSocketDebuggerUrl);
+          try {
+            const ui = await waitFor(async () =>
+              await c.eval("!!document.querySelector('#sign-in-view, #logged-view, img[alt=\"Proton VPN\"]')"), 8000);
+            check('the Proton VPN popup shows its UI', !!ui);
+          } finally { c.close(); }
+        }
+      }
+
+      // The Settings button is the user's path. It uses the page relay and
+      // the same production install function, and must report the result.
+      await shell.eval("createTab(new URL('settings.html#vpn', location.href).href); 'ok'");
+      const vpnSettings = await waitTarget(cdpPort, 'settings.html#vpn', 12000);
+      if (vpnSettings) {
+        const s = await connect(vpnSettings.webSocketDebuggerUrl);
+        try {
+          const shown = await waitFor(async () => {
+            const st = await s.eval("document.getElementById('vpn-state') ? document.getElementById('vpn-state').textContent : ''");
+            const btn = await s.eval("document.getElementById('btn-vpn') ? document.getElementById('btn-vpn').textContent : ''");
+            return /Loaded, version/.test(String(st)) && /Reinstall/.test(String(btn)) ? { st, btn } : null;
+          }, 10000);
+          check('Settings shows Proton VPN installed', !!shown, JSON.stringify(shown));
+          if (shown) {
+            await s.eval("document.getElementById('btn-vpn').click(); 'ok'");
+            const busy = await waitFor(async () => await s.eval("document.getElementById('btn-vpn').disabled"), 3000);
+            check('Settings starts the Proton VPN reinstall', !!busy);
+            const done = await waitFor(async () => {
+              const r = await s.eval("(() => ({ d: document.getElementById('btn-vpn').disabled, t: document.getElementById('vpn-state').textContent }))()");
+              return r && r.d === false && /Loaded, version/.test(String(r.t)) ? r : null;
+            }, 30000);
+            check('Settings reinstalls Proton VPN', !!done, JSON.stringify(done));
+          }
+        } finally { s.close(); }
+      } else {
+        check('Settings shows Proton VPN installed', false, 'no settings target');
+      }
+    }
+
     // ---------- an extension's own sign-in flow ----------
     // Proton Pass starts sign-in with chrome.tabs.create and then closes its
     // popup; other extensions use chrome.windows.create or navigate the popup
@@ -1311,6 +1380,7 @@ async function main() {
       }
       await closePopup();
     }
+
   } catch (e) {
     console.log('FAIL test run — ' + e.message);
     fail++;

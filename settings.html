@@ -120,6 +120,14 @@
   </div>
 
   <div class="field stack">
+    <div class="lbl"><b>Proton VPN</b><small id="vpn-state">Not checked yet</small></div>
+    <div class="controls">
+      <button id="btn-vpn" class="btn">Install Proton VPN</button>
+      <small style="color: var(--muted); flex: 1 1 260px">Installs Proton AG's browser extension from the Chrome Web Store. darkblood cannot use its proxy yet, so Connect will not work.</small>
+    </div>
+  </div>
+
+  <div class="field stack">
     <div class="lbl"><b>mpv</b><small>Right-click a video or a video link to open it in mpv</small></div>
     <div class="controls">
       <input id="f-mpv" type="text" spellcheck="false" placeholder="mpv" />
@@ -333,6 +341,13 @@
       : pp.loaded
         ? 'Loaded, version ' + (pp.version || 'unknown')
         : 'Not loaded: ' + (pp.error || pp.reason || 'unknown reason');
+    const vpn = v.protonVpn || {};
+    $('vpn-state').textContent = vpn.loaded
+      ? 'Loaded, version ' + (vpn.version || 'unknown')
+      : vpn.installed
+        ? 'Installed, not loaded' + (vpn.error ? ': ' + vpn.error : '')
+        : 'Not installed';
+    $('btn-vpn').textContent = vpn.installed ? 'Reinstall or update' : 'Install Proton VPN';
     $('f-mpv').value = v.mpvPath || 'mpv';
     $('f-mpvargs').value = v.mpvArgs || '';
     $('f-mpvkey').checked = !!v.mpvShortcut;
@@ -371,6 +386,19 @@
   $('f-ai').addEventListener('change', () => save({ aiSite: $('f-ai').value }));
   $('f-sleep').addEventListener('change', () => save({ sleepMinutes: $('f-sleep').value }));
   $('f-proton').addEventListener('change', () => save({ protonPass: $('f-proton').checked }));
+  $('btn-vpn').addEventListener('click', async () => {
+    if (!api) return;
+    $('btn-vpn').disabled = true;
+    $('vpn-state').textContent = 'Downloading from the Chrome Web Store\u2026';
+    try {
+      const r = await api.call('vpn-install');
+      if (!r || !r.ok) throw new Error((r && r.error) || 'install failed');
+      apply(await api.call('get'));
+      say('Proton VPN installed');
+    } catch (e) {
+      $('vpn-state').textContent = 'Install failed: ' + e.message;
+    } finally { $('btn-vpn').disabled = false; }
+  });
   $('f-mpv').addEventListener('change', () => save({ mpvPath: $('f-mpv').value }));
   $('f-mpvargs').addEventListener('change', () => save({ mpvArgs: $('f-mpvargs').value }));
   $('f-mpvkey').addEventListener('change', () => save({ mpvShortcut: $('f-mpvkey').checked }));

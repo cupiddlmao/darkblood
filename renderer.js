@@ -2620,6 +2620,10 @@ async function answerPageRequest(webview, kind, req) {
       // cookies.txt import: the page has no fs, main parses + writes the cookies
       if (req.op === 'import-cookies') return await reply(true, await window.darkblood.settingsImportCookies(req.payload));
       if (req.op === 'update-check') return await reply(true, await window.darkblood.updateCheck());
+      // Proton VPN comes from the Chrome Web Store, never from a vendored copy.
+      if (req.op === 'vpn-install') {
+        return await reply(true, await window.darkblood.extInstall('jplgfhpmjnbigmhklmmbgecoobifkmpa'));
+      }
       // only release pages on GitHub are opened from the update button
       if (req.op === 'open-url') {
         if (!/^https:\/\/github\.com\//.test(String(req.payload))) return await reply(false, 'not a GitHub link');

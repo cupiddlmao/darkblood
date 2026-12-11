@@ -35,7 +35,7 @@ const { search: omniSearch } = require('./lib/omni.js');
 const { createMediaSleepTracker } = require('./lib/media-sleep.js');
 const { openInMpv, isMpvUrl, isVideoFileUrl, usableVideoAddress, copyableVideoAddress } = require('./lib/mpv.js');
 const { saveShot } = require('./lib/screenshot.js');
-const { PROTON_PASS_ID, loadForSession, installPolyfill } = require('./lib/extensions.js');
+const { PROTON_PASS_ID, PROTON_VPN_ID, loadForSession, installPolyfill } = require('./lib/extensions.js');
 const { TabViewStore, FullscreenState, setOwner, ownerOf, isUserScriptUrl } = require('./lib/tabviews.js');
 const { spawn } = require('child_process');
 trace('boot:requires-done');
@@ -946,6 +946,7 @@ const settingsView = () => {
     ...settings, searchUrl: eng.url, searchName: eng.name,
     sitePermissions: normalizeSitePermissions(settings.sitePermissions),
     protonPass: { ...protonPass },
+    protonVpn: protonVpnStatus(),
     version: app.getVersion(), keyring: keyringStatus()
   };
 };
@@ -2356,6 +2357,7 @@ const extensions = new Map();   // id -> Extension
 const PROTON_PASS_DIR = path.join(__dirname, 'extensions', 'proton-pass');
 let normalSession = null;   // persist:main; private windows use their own session
 let protonPass = { enabled: true, loaded: false, skipped: false, reason: '', version: '', error: '' };
+let protonVpnError = '';
 
 async function applyProtonPass(enabled) {
   const on = !!enabled;
@@ -2399,19 +2401,39 @@ async function loadAllExtensions() {
     try {
       const ext = await sess.extensions.loadExtension(p, { allowFileAccess: false });
       extensions.set(ext.id, ext);
+      if (ext.id === PROTON_VPN_ID) protonVpnError = '';
       console.log('[ext] loaded:', ext.name, ext.id);
     } catch (e) {
+      if (name === PROTON_VPN_ID) protonVpnError = e.message;
       console.log('[ext] failed to load', name + ':', e.message);
     }
   }
   trace('ext:done ' + (process.uptime() * 1000 - tExt).toFixed(1) + 'ms');
 }
 
+function protonVpnStatus() {
+  let ext = null;
+  let installed = false;
+  try { ext = normalSession?.extensions?.getExtension?.(PROTON_VPN_ID) || null; } catch {}
+  try { installed = fs.existsSync(path.join(EXT_DIR(), PROTON_VPN_ID, 'manifest.json')); } catch {}
+  return {
+    installed,
+    loaded: !!ext,
+    version: ext?.manifest?.version || '',
+    error: protonVpnError
+  };
+}
+
 // install from a Chrome Web Store extension id (or any string containing one)
-ipcMain.handle('ext:install', async (_e, idOrUrl) => {
+async function installCwsExtension(idOrUrl) {
   const id = (String(idOrUrl).match(/[a-p]{32}/) || [])[0];
   if (!id) return { ok: false, error: 'No extension id found' };
+  const ses = session.fromPartition('persist:main');
+  const dest = path.join(EXT_DIR(), id);
+  const staging = path.join(EXT_DIR(), id + '.installing');
+  const zipFile = path.join(os.tmpdir(), id + '.zip');
   try {
+    fs.mkdirSync(EXT_DIR(), { recursive: true });
     const u = 'https://clients2.google.com/service/update2/crx' +
       '?response=redirect&acceptformat=crx2,crx3&prodversion=138.0.7204.251' +
       '&prodchannel=stable&os=linux&arch=x64' +
@@ -2421,22 +2443,35 @@ ipcMain.handle('ext:install', async (_e, idOrUrl) => {
     const buf = Buffer.from(await r.arrayBuffer());
     if (buf.slice(0, 4).toString() !== 'Cr24') return { ok: false, error: 'Not a CRX file' };
     const headerLen = buf.readUInt32LE(8);
-    const zipBuf = buf.slice(12 + headerLen);
-    const zipFile = path.join(os.tmpdir(), id + '.zip');
-    fs.writeFileSync(zipFile, zipBuf);
-    const dir = path.join(EXT_DIR(), id);
-    if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
-    const AdmZip = require('adm-zip');
-    new AdmZip(zipFile).extractAllTo(dir, true);
-    const ext = await session.fromPartition('persist:main').extensions.loadExtension(dir, { allowFileAccess: false });
+    fs.writeFileSync(zipFile, buf.slice(12 + headerLen));
+    // Extract beside the target first: a broken update must not remove the
+    // copy that is already installed and working.
+    fs.rmSync(staging, { recursive: true, force: true });
+    fs.mkdirSync(staging, { recursive: true });
+    new (require('adm-zip'))(zipFile).extractAllTo(staging, true);
+    const old = ses.extensions.getExtension(id);
+    if (old) { try { await ses.extensions.removeExtension(id); } catch {} }
+    fs.rmSync(dest, { recursive: true, force: true });
+    fs.renameSync(staging, dest);
+    const ext = await ses.extensions.loadExtension(dest, { allowFileAccess: false });
     extensions.set(ext.id, ext);
+    if (chromeExtensions) {
+      try { chromeExtensions.api.browserAction.processExtension(ext); } catch {}
+    }
+    if (id === PROTON_VPN_ID) protonVpnError = '';
     console.log('[ext] installed:', ext.name, ext.id);
-    return { ok: true, id: ext.id, name: ext.name };
+    return { ok: true, id: ext.id, name: ext.name, version: ext.manifest?.version || '' };
   } catch (e) {
+    if (id === PROTON_VPN_ID) protonVpnError = e.message;
     console.log('[ext] install failed:', e.message);
     return { ok: false, error: e.message };
+  } finally {
+    try { fs.rmSync(staging, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(zipFile, { force: true }); } catch {}
   }
-});
+}
+
+ipcMain.handle('ext:install', (_e, idOrUrl) => installCwsExtension(idOrUrl));
 
 // ---------- SponsorBlock: skip sponsored segments inside videos ----------
 const SB_CATEGORIES = ['sponsor', 'selfpromo', 'interaction', 'intro', 'outro', 'preview'];
