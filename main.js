@@ -2745,7 +2745,8 @@ ipcMain.on('tabview:navigate', (event, req) => {
   const view = storeForSender(event)?.get(req && req.tabId);
   const url = String((req && req.url) || '');
   if (!view || !url) return;
-  try { view.webContents.loadURL(url); } catch (err) { console.log('[view] load:', err.message); }
+  try { Promise.resolve(view.webContents.loadURL(url)).catch((err) => console.log('[view] load:', err.message)); }
+  catch (err) { console.log('[view] load:', err.message); }
 });
 ipcMain.on('tabview:reload', (event, tabId) => {
   const wc = storeForSender(event)?.get(tabId)?.webContents;
@@ -3615,6 +3616,16 @@ app.whenReady().then(async () => {
     const wc = wcFromId(wcId);
     const owner = BrowserWindow.fromWebContents(e.sender) || win;
     try { if (wc && chromeExtensions) chromeExtensions.removeTab(wc, owner); } catch (err) { console.log('[main] removeTab:', err.message); }
+  });
+  // A typed chrome-extension:// address is checked before it reaches a tab:
+  // an unknown id must show a line, not a search or an error page. Extensions
+  // live in the normal session only; the shell itself runs in the default one,
+  // and a private window is stopped in the renderer before it asks.
+  ipcMain.handle('ext:installed', (_e, id) => {
+    try {
+      const ses = normalSession || session.fromPartition('persist:main');
+      return !!(ses.extensions && ses.extensions.getExtension(String(id || '')));
+    } catch { return false; }
   });
 
   trace('ready:protocols');

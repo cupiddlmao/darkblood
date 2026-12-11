@@ -298,6 +298,43 @@ async function main() {
       console.log('skip Proton Pass checks (extensions/proton-pass is not fetched)');
     }
 
+    // ---------- address schemes ----------
+    const stateOf = async () => shell.eval("(() => { const t = tabs.find((t) => t.id === active) || {}; const n = document.querySelector('#omni .omni-item.notice'); return { url: t.url || '', title: t.title || '', notice: n ? n.textContent : '' }; })()");
+    await shell.eval("navigate('about:blank').then(() => 'ok')");
+    const aboutUrl = await waitFor(async () => {
+      const s = await stateOf();
+      return s && s.url === 'about:blank';
+    }, 6000);
+    check('about: loads instead of searching', !!aboutUrl);
+    await shell.eval("navigate('devtools://devtools/bundled/inspector.html').then(() => 'ok')");
+    const devUrl = await waitFor(async () => {
+      const s = await stateOf();
+      return s && s.url.startsWith('devtools://');
+    }, 8000);
+    check('devtools: loads instead of searching', !!devUrl);
+    if (hasPP) {
+      await shell.eval("navigate('chrome-extension://ghmbeldphafepmbegfdlkpapadhbakde/popup.html').then(() => 'ok')");
+      const typedExt = await waitFor(async () => {
+        const s = await stateOf();
+        return /^chrome-extension:\/\/ghmbeldphafepmbegfdlkpapadhbakde\/popup\.html/.test(s.url);
+      }, 10000);
+      check('a typed extension URL loads in the current tab', !!typedExt);
+    } else {
+      console.log('skip typed extension URL check (extension not installed)');
+    }
+    await shell.eval("navigate('chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html').then(() => 'ok')");
+    await sleep(500);
+    const noExt = await stateOf();
+    check('an unknown extension id shows one line, not a search',
+      noExt.notice === 'No extension with that id' && !/google\./.test(noExt.url), JSON.stringify(noExt));
+    await shell.eval("navigate('javascript:document.title=\"hacked\"').then(() => 'ok')");
+    await sleep(300);
+    const refused = await stateOf();
+    check('a refused scheme shows one line, and the page does not change',
+      refused.notice === 'That address is not allowed' && refused.title !== 'hacked' && !/google\./.test(refused.url),
+      JSON.stringify(refused));
+    await shell.eval("hideOmni(); 'ok'");
+
     // ---------- bookmarks ----------
     await shell.eval(`navigate('http://127.0.0.1:${srvPort}/page.html').then(() => 'ok')`);
     const titled = await waitFor(async () =>

@@ -261,6 +261,8 @@ body.tab-detach #tabs { opacity: .7; }
 .omni-item .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .omni-item .u { color: var(--muted); font-size: 11px; margin-left: auto; flex-shrink: 0; }
 .omni-item:hover, .omni-item.sel { background: #483f63; }
+.omni-item.notice { color: var(--muted); cursor: default; }
+.omni-item.notice:hover { background: none; }
 
 /* ---------- bookmarks bar ---------- */
 #bmbar {

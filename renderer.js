@@ -1187,6 +1187,10 @@ window.darkblood?.onNavState?.((s) => {
 
 const isUrl = (s) =>
   /^https?:\/\//.test(s) || /^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(s) || s.startsWith('localhost');
+// Only these schemes go to the page as typed. chrome:, file:, javascript:,
+// data: and every other scheme are refused instead of becoming a search.
+const SCHEME_INPUT = /^([a-z][a-z0-9+.-]*):/i;
+const PAGE_SCHEMES = new Set(['chrome-extension', 'about', 'devtools']);
 const isUserScriptUrl = (u) => {
   try {
     const x = new URL(u);
@@ -1199,7 +1203,33 @@ async function navigate(input) {
   if (!t) return;
   const q = input.trim();
   if (!q) return;
-  const url = isUrl(q) ? (/^https?:\/\//.test(q) ? q : 'https://' + q) : searchUrlFor(q);
+  let url = '';
+  if (isUrl(q)) {
+    url = /^https?:\/\//i.test(q) ? q : 'https://' + q;
+  } else {
+    const m = SCHEME_INPUT.exec(q);
+    if (!m) {
+      url = searchUrlFor(q);
+    } else {
+      const scheme = m[1].toLowerCase();
+      if (scheme === 'http' || scheme === 'https') {
+        url = q;
+      } else if (!PAGE_SCHEMES.has(scheme)) {
+        omniNotice('That address is not allowed');
+        return;
+      } else if (scheme === 'chrome-extension') {
+        if (PRIVATE) { omniNotice('Extensions are off in private windows'); return; }
+        let id = '';
+        try { id = new URL(q).hostname; } catch {}
+        let installed = false;
+        try { installed = !!id && !!(await window.darkblood?.extensionInstalled?.(id)); } catch {}
+        if (!installed) { omniNotice('No extension with that id'); return; }
+        url = q;
+      } else {
+        url = q;
+      }
+    }
+  }
   if (isUserScriptUrl(url)) { await offerUserscript(url); return; }
   if (t.webview) await saveScroll(t.webview);   // remember reading position first
   t.webview.loadURL(url);
@@ -3110,9 +3140,17 @@ function hideOmni() {
 }
 
 function pick(item) {
+  if (!item || item.notice) return;
   hideOmni();
   $('url').value = item.url;
   navigate(item.url);
+}
+
+// One plain line under the address bar: no result, no search fallback.
+function omniNotice(text) {
+  omniItems = [{ notice: text }];
+  omniSel = -1;
+  renderOmni();
 }
 
 function renderOmni() {
@@ -3125,6 +3163,11 @@ function renderOmni() {
   omni.style.top = (r.bottom + 6) + 'px';
   omni.replaceChildren(...omniItems.map((it, i) => {
     const d = document.createElement('div');
+    if (it.notice) {
+      d.className = 'omni-item notice';
+      d.textContent = it.notice;
+      return d;
+    }
     d.className = 'omni-item' + (i === omniSel ? ' sel' : '');
     const ico = { bookmark: '★', history: '◷' }[it.type] || '';
     d.innerHTML = `<span class="ico">${ico}</span><span class="t"></span><span class="u"></span>`;
