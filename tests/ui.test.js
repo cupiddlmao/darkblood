@@ -699,9 +699,11 @@ async function main() {
 
     // The headless shell window is never mapped, so it reports a 1 px tall
     // viewport. Give the layout a real height for this one measurement.
-    await shell.send('Emulation.setDeviceMetricsOverride', {
-      width: 720, height: 820, deviceScaleFactor: 1, mobile: false
-    });
+    if (!process.env.DB_TEST_NATIVE) {
+      await shell.send('Emulation.setDeviceMetricsOverride', {
+        width: 720, height: 820, deviceScaleFactor: 1, mobile: false
+      });
+    }
     await sleep(300);
     const panelGeom = await shell.eval(`(() => {
       const el = document.getElementById('omni');
@@ -753,7 +755,7 @@ async function main() {
       panelGeom.overlap === 0 && panelGeom.urlsInRows &&
       (panelGeom.height < rowsH - 0.5 ? panelGeom.overflowX === 'hidden' : panelGeom.inPanel),
       JSON.stringify({ overlap: panelGeom.overlap, inPanel: panelGeom.inPanel, urlsInRows: panelGeom.urlsInRows }));
-    await shell.send('Emulation.clearDeviceMetricsOverride');
+    if (!process.env.DB_TEST_NATIVE) await shell.send('Emulation.clearDeviceMetricsOverride');
     await sleep(300);
 
     await typeReal('g');

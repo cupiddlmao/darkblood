@@ -70,8 +70,13 @@ try {
   console.log('[profile] could not pin userData:', e.message);
 }
 
-// NOTE: do not force ozone-platform=wayland — with the proprietary NVIDIA driver
-// Chromium's GPU process renders a black window. Default (XWayland) works.
+// NVIDIA + native Wayland can render a black window. Prefer the known-good
+// XWayland backend there when available, without overriding an explicit choice.
+if (process.platform === 'linux' && process.env.DISPLAY && process.env.WAYLAND_DISPLAY &&
+    fs.existsSync('/sys/module/nvidia') && !process.env.ELECTRON_OZONE_PLATFORM_HINT &&
+    !app.commandLine.hasSwitch('ozone-platform') && !app.commandLine.hasSwitch('ozone-platform-hint')) {
+  app.commandLine.appendSwitch('ozone-platform', 'x11');
+}
 // background tabs shouldn't get throttled into uselessness
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 // Colour scheme: pages must see exactly what Brave/Chromium sees on this box,
@@ -3054,10 +3059,13 @@ function wirePageZoom(contents, notify) {
   contents.on('zoom-changed', (_e, direction) => {
     if (direction === 'in' || direction === 'out') changePageZoom(contents, 'zoom-' + direction);
   });
-  contents.on('did-navigate', (_e, url) => {
-    const host = zoomSite(url);
+  const restoreZoom = () => {
+    const host = zoomSite(contents.getURL());
     contents.setZoomFactor(host ? lookupPageZoom(contents, host) : 1);
-  });
+  };
+  contents.on('did-navigate', restoreZoom);
+  // Chromium can replace the isolated zoom while committing the new page.
+  contents.on('did-finish-load', restoreZoom);
   contents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown' || !input.control || input.alt || input.meta) return;
     const action = input.key === '+' || input.key === '=' ? 'zoom-in'
