@@ -2,7 +2,9 @@
 // Also covers scrubUrl: dropping OAuth secrets must leave a valid URL.
 // Run with: npm test
 const fs = require('fs'), os = require('os'), path = require('path');
-const { writeFileAtomic, writeFileAtomicKeepBackup, readJsonFile } = require('../lib/store.js');
+const {
+  writeFileAtomic, writeFileAtomicKeepBackup, readJsonFile, removeFileCopies, serializeFileOperations
+} = require('../lib/store.js');
 const { scrubUrl } = require('../lib/scrub-url.js');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dbstore-'));
@@ -39,7 +41,12 @@ writeFileAtomic(f, JSON.stringify([{ url: 'y' }]));
 const after = fs.readFileSync(f, 'utf8');
 check('file is always complete', before.length > 0 && JSON.parse(after).length === 1);
 
-fs.rmSync(dir, { recursive: true, force: true });
+writeFileAtomicKeepBackup(f, '[{"url":"previous"}]');
+fs.writeFileSync(f + '.tmp', '[{"url":"interrupted"}]');
+removeFileCopies(f);
+check('explicit erase removes the primary, backup and interrupted write', ['', '.bak', '.tmp']
+  .every((suffix) => !fs.existsSync(f + suffix)));
+check('removing a missing set of copies succeeds', (() => { removeFileCopies(f); return true; })());
 
 // ---------- scrubUrl: sensitive query params leave a valid URL behind ----------
 // The old regex-and-patch implementation turned ?state=Y&code=X&foo=Z into
@@ -67,5 +74,38 @@ check('every scrubbed output parses as a URL', (() => {
   });
 })());
 
-console.log(fail ? '\n' + fail + ' check(s) failed' : '\nall checks passed');
-process.exit(fail ? 1 : 0);
+// A snapshot already reading the jar may finish, but must do so before
+// privacy clear. A snapshot queued behind the clear reads only the new jar.
+(async () => {
+  const serial = serializeFileOperations();
+  const writes = [];
+  let release;
+  let jar = ['old cookie'];
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const stale = serial(async () => {
+    const cookies = jar;
+    await blocked;
+    writes.push(cookies);
+    writeFileAtomicKeepBackup(f, JSON.stringify(cookies));
+  });
+  const clear = serial(() => {
+    jar = [];
+    removeFileCopies(f);
+  });
+  const fresh = serial(() => {
+    writes.push(jar);
+  });
+  release();
+  await Promise.all([stale, clear, fresh]);
+  check('queued snapshots cannot restore pre-clear cookies',
+    JSON.stringify(writes) === '[["old cookie"],[]]' && !fs.existsSync(f) && !fs.existsSync(f + '.bak'));
+  await serial(() => { throw new Error('fixture'); }).catch(() => {});
+  check('a broken snapshot does not prevent a later clear', await serial(() => true));
+})().catch((error) => {
+  console.error(error);
+  fail++;
+}).finally(() => {
+  fs.rmSync(dir, { recursive: true, force: true });
+  console.log(fail ? '\n' + fail + ' check(s) failed' : '\nall checks passed');
+  process.exitCode = fail ? 1 : 0;
+});

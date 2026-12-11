@@ -945,7 +945,9 @@ const DATA = (f) => path.join(app.getPath('userData'), f);
 // truncated file reads back as "no bookmarks", "no session", "no settings" -
 // the browser looks like it forgot everything. The helpers in lib/store.js
 // write atomically and keep the previous good copy as a fallback.
-const { writeFileAtomic, writeFileAtomicKeepBackup, readJsonFile } = require('./lib/store.js');
+const {
+  writeFileAtomic, writeFileAtomicKeepBackup, readJsonFile, removeFileCopies, serializeFileOperations
+} = require('./lib/store.js');
 const { checkForUpdate } = require('./lib/update.js');
 const readJson = (f, fallback) => readJsonFile(DATA(f), fallback);
 // one debounce per file — a single shared timer let a history write cancel a
@@ -959,6 +961,12 @@ const writeJsonSoon = (f, data) => {
     try { writeFileAtomicKeepBackup(DATA(f), JSON.stringify(data)); } catch {}
   }, 500);
   saveTimers.set(f, { timer, data });
+};
+const purgeSavedJson = (f, replacement) => {
+  clearTimeout(saveTimers.get(f)?.timer);
+  saveTimers.delete(f);
+  removeFileCopies(DATA(f));
+  if (replacement !== undefined) writeFileAtomic(DATA(f), JSON.stringify(replacement));
 };
 // before-quit has to beat the 500 ms debounce: otherwise the last bookmark,
 // scroll position or history entry never reaches disk. Only the files that
@@ -1295,10 +1303,16 @@ const cookieSnapshot = async () => {
     sameSite: c.sameSite || 'unspecified'
   }));
 };
-const saveSessionCookies = async () => {
+// Timer and quit snapshots must not restore cookies erased by Settings.
+const sessionCookieOp = serializeFileOperations();
+const saveSessionCookies = () => sessionCookieOp(async () => {
   if (!app.isReady()) return;
-  try { writeStore(COOKIE_FILE(), await cookieSnapshot()); } catch (e) { console.log('[cookies] save:', e.message); }
-};
+  try {
+    const cookies = await cookieSnapshot();
+    if (cookies.length) writeStore(COOKIE_FILE(), cookies);
+    else removeFileCopies(COOKIE_FILE());
+  } catch (e) { console.log('[cookies] save:', e.message); }
+});
 const restoreSessionCookies = async () => {
   const list = readStore(COOKIE_FILE());
   if (!Array.isArray(list) || !list.length) return 0;
@@ -2771,14 +2785,14 @@ ipcMain.handle('privacy:clear', async (_e, cats) => {
     // 'indexdb' is deliberately absent: notes.html keeps the notes and their
     // images in IndexedDB on this same dbapp origin. Clearing it would erase
     // notes, and the page promises they stay.
-    await sess.clearStorageData({ storages: [
-      'cookies', 'localstorage', 'serviceworkers',
-      'cachestorage', 'websql', 'filesystem', 'appcache'
-    ] });
-    try { await sess.clearAuthCache(); } catch {}
-    // the saved session-cookie snapshot would put cleared logins back on the
-    // next start; drop it too, or the clear only lasts until the app restarts
-    try { fs.rmSync(COOKIE_FILE(), { force: true }); } catch {}
+    await sessionCookieOp(async () => {
+      await sess.clearStorageData({ storages: [
+        'cookies', 'localstorage', 'serviceworkers',
+        'cachestorage', 'websql', 'filesystem', 'appcache'
+      ] });
+      try { await sess.clearAuthCache(); } catch {}
+      removeFileCopies(COOKIE_FILE());
+    });
     out.cookies = true;
   }
   if (wanted.has('cache')) {
@@ -2786,13 +2800,14 @@ ipcMain.handle('privacy:clear', async (_e, cats) => {
     out.cache = true;
   }
   if (wanted.has('history')) {
+    purgeSavedJson('history.json');
     history = [];
-    writeJsonSoon('history.json', history);
     out.history = true;
   }
   if (wanted.has('downloads')) {
-    dlLog = dlLog.filter((d) => d.state === 'progress');
-    saveDlLog();
+    const running = dlLog.filter((d) => d.state === 'progress');
+    purgeSavedJson('downloads.json', running.length ? running : undefined);
+    dlLog = running;
     out.downloads = true;
   }
   return out;

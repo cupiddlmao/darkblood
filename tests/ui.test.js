@@ -1409,6 +1409,9 @@ async function main() {
           "!!document.getElementById('btn-backup') && !!document.getElementById('btn-restore')");
         check('backup controls are present', !!backupReady);
         if (ready) {
+          const oldHistory = path.join(profile, 'history.json');
+          fs.writeFileSync(oldHistory + '.bak', '[{"url":"https://old-history.test/"}]');
+          fs.writeFileSync(oldHistory + '.tmp', '[{"url":"https://pending-history.test/"}]');
           await settings.eval(
             "document.getElementById('clear-cookies').checked = false;" +
             "document.getElementById('clear-cache').checked = false;" +
@@ -1420,13 +1423,13 @@ async function main() {
             return /Cleared/.test(t) ? t : '';
           }, 8000);
           check('clearing history reports success', !!status, String(status));
-          const clean = await waitFor(() => {
-            try {
-              const list = JSON.parse(fs.readFileSync(path.join(profile, 'history.json'), 'utf8'));
-              return Array.isArray(list) && !list.some((e) => String(e.url).includes('127.0.0.1'));
-            } catch { return false; }
-          }, 8000);
-          check('history.json drops the test page', !!clean);
+          // Wait past the normal history debounce, including anything queued before clear.
+          await sleep(650);
+          const hasOldHistory = ['history.json', 'history.json.bak', 'history.json.tmp'].some((name) => {
+            const file = path.join(profile, name);
+            return fs.existsSync(file) && /127\.0\.0\.1|old-history|pending-history/.test(fs.readFileSync(file, 'utf8'));
+          });
+          check('clearing history removes old entries and their other copies', !hasOldHistory);
           await settings.eval("document.getElementById('f-abd').checked = true; document.getElementById('f-abd').dispatchEvent(new Event('change')); 'ok'");
           const abdOn = await waitFor(() => {
             try { return JSON.parse(fs.readFileSync(path.join(profile, 'settings.json'), 'utf8')).downloadsUseAbd === true; } catch { return false; }
