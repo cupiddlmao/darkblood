@@ -987,15 +987,11 @@ const STORE_MARK = 0x45;               // 'E'
 // running. The vault is still encrypted, but not with the OS keyring, so the
 // settings page must not claim protection that isn't there.
 //
-// This deliberately does NOT call canEncrypt(): the shell fetches settings at
-// every launch, and isEncryptionAvailable() opens KWallet. The vault's marker
-// plus the selected backend answer the warning's question without unlocking.
+// Do NOT consult safeStorage here. The shell fetches settings at every launch,
+// and on Electron 44 even getSelectedStorageBackend() initialises OSCrypt and
+// opens KWallet. The vault marker is enough to warn about a plaintext vault;
+// a missing vault has nothing to warn about.
 const keyringStatus = () => {
-  let backend = 'os';
-  if (process.platform === 'linux') {
-    try { backend = safeStorage.getSelectedStorageBackend() || 'unknown'; }
-    catch { backend = 'unknown'; }
-  }
   let hasStore = false;
   let encrypted = false;
   try {
@@ -1003,13 +999,7 @@ const keyringStatus = () => {
     hasStore = true;
     encrypted = !!(buf.length && buf[0] === STORE_MARK);
   } catch {}
-  // No vault yet: a working backend will encrypt the first write, so do not
-  // warn about plaintext that does not exist. A plaintext vault below still
-  // reports itself as weak.
-  const strong = process.platform !== 'linux' ||
-    ['kwallet', 'kwallet5', 'kwallet6', 'gnome_libsecret'].includes(backend);
-  if (!hasStore && strong) encrypted = true;
-  return keyringState(encrypted, backend);
+  return keyringState(!hasStore || encrypted, 'os');
 };
 const settingsView = () => {
   const eng = SEARCH_ENGINES[settings.searchEngine] || SEARCH_ENGINES.ddg;
