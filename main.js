@@ -1926,8 +1926,11 @@ ipcMain.on('history:add', (_e, url, title) => {
   if (!/^https?:\/\//.test(url)) return;
   url = scrubUrl(url);
   const last = history[history.length - 1];
-  if (last && last.url === url) { last.ts = Date.now(); if (title) last.title = title; }
-  else history.push({ url, title: title || url, ts: Date.now() });
+  if (last && last.url === url) {
+    last.ts = Date.now();
+    last.visits = Math.min(Number.MAX_SAFE_INTEGER, (Number.isSafeInteger(last.visits) && last.visits > 0 ? last.visits : 1) + 1);
+    if (title) last.title = title;
+  } else history.push({ url, title: title || url, ts: Date.now() });
   if (history.length > 5000) history = history.slice(-5000);
   writeJsonSoon('history.json', history);
 });

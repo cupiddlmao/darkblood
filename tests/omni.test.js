@@ -31,8 +31,8 @@ ok('the filter ignores case in the title', () => {
 
 ok('the filter matches the URL as well as the title', () => {
   const out = search(history, [], 'DASH.CLOUDFLARE');
-  assert.strictEqual(out.length, 1);
-  assert.strictEqual(out[0].title, 'OAuth application authorized');
+  assert.strictEqual(out[0].url, 'https://dash.cloudflare.com/');
+  assert.strictEqual(out[1].title, 'OAuth application authorized');
 });
 
 ok('a match in the middle of a word still appears', () => {
@@ -121,9 +121,9 @@ ok('the fill follows the typed case', () => {
   assert.strictEqual(inlineFill('GG', [ggdRow]), 'D Page');
 });
 
-ok('the fill falls back to the address when the title does not match', () => {
+ok('the fill uses only the hostname when the title does not match', () => {
   assert.strictEqual(inlineFill('git', [{ title: 'Code', url: 'https://github.com/noah' }]),
-    'hub.com/noah');
+    'hub.com');
 });
 
 ok('accepting the fill completes the text and leaves nothing more to fill', () => {
@@ -153,4 +153,52 @@ ok('a row selected by keyboard gets no fill', () => {
 ok('a notice row gets no fill', () => {
   assert.strictEqual(inlineFill('ggd', [{ notice: 'No extension with that id' }]), '');
   assert.strictEqual(inlineFill('ggd', []), '');
+});
+
+// A site prefix should resolve to the most-used matching host, not the last URL.
+const visitedSites = [
+  { url: 'https://www.youtube.com/watch?v=older', title: 'Old video', ts: 1 },
+  { url: 'https://www.youtube.com/feed/subscriptions', title: 'Subscriptions', ts: 2, visits: 3 },
+  { url: 'https://youtubex.test/redirect', title: 'Unrelated recent page', ts: 20 },
+  { url: 'https://www.youtube.com/watch?v=latest', title: 'Latest video', ts: 22 },
+  { url: 'https://mail.google.com/mail/u/1/#inbox', title: 'Gmail account inbox', ts: 23 },
+  { url: 'https://accounts.google.com/v3/signin?continue=mail.google.com', title: 'Login', ts: 24 }
+];
+
+ok('youtu prefers the most-visited YouTube host without a random video path', () => {
+  const rows = search(visitedSites, [], 'youtu');
+  assert.strictEqual(rows[0].url, 'https://www.youtube.com/');
+  assert.strictEqual(inlineFill('youtu', rows), 'be.com');
+  assert.ok(rows.some((row) => row.url.includes('/watch?v=latest')));
+});
+
+ok('mail.goo completes the actual mail hostname, not inbox or login URLs', () => {
+  const rows = search(visitedSites, [], 'mail.goo');
+  assert.strictEqual(rows[0].url, 'https://mail.google.com/');
+  assert.strictEqual(inlineFill('mail.goo', rows), 'gle.com');
+});
+
+ok('when only the deep links compete, visit count wins a match tie', () => {
+  const rows = search([
+    { url: 'https://first.test/video', title: 'Video first', ts: 1, visits: 9 },
+    { url: 'https://second.test/video', title: 'Video second', ts: 2 }
+  ], [], 'video');
+  assert.strictEqual(rows[0].title, 'Video first');
+});
+
+ok('an exact hostname wins over a longer, more-visited lookalike', () => {
+  const rows = search([
+    { url: 'https://example.test/', ts: 1 },
+    { url: 'https://example.test.other.test/elsewhere', ts: 2, visits: 30 }
+  ], [], 'example.test');
+  assert.strictEqual(rows[0].url, 'https://example.test/');
+  assert.strictEqual(inlineFill('example.test', rows), '');
+});
+
+ok('a site result retains the real web origin and does not copy its path or query', () => {
+  const rows = search([
+    { url: 'http://example.test:8181/a?next=abc', title: 'Example', ts: 1 }
+  ], [], 'exam');
+  assert.strictEqual(rows[0].url, 'http://example.test:8181/');
+  assert.strictEqual(inlineFill('exam', rows), 'ple.test:8181');
 });

@@ -167,7 +167,10 @@ async function main() {
   });
   const originHits = [];
   const server = http.createServer((req, res) => {
-    if (req.url === '/page.html') {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><title>Fixture Site Home</title><h1>Fixture Site Home</h1>');
+    } else if (req.url === '/page.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end(testPage);
     } else if (req.url === '/file.bin') {
@@ -726,7 +729,10 @@ async function main() {
     check('the fill follows a second keystroke',
       !!twoChars && twoChars.fill === 'D Match', JSON.stringify(twoChars));
     await press('Backspace', { code: 'Backspace', vk: 8 });
-    const edited = await fillState();
+    const edited = await waitFor(async () => {
+      const s = await fillState();
+      return s.value === 'g' && s.fill === 'GD Match' ? s : null;
+    }, 3000) || await fillState();
     check('Backspace edits the typed part only and the fill shrinks with it',
       edited.value === 'g' && edited.fill === 'GD Match' && edited.selStart === 1,
       JSON.stringify(edited));
@@ -791,6 +797,43 @@ async function main() {
     }, 8000);
     check('Enter opens the selected row and its page title arrives', !!opened, JSON.stringify(opened));
     await shell.eval(`navigate('http://127.0.0.1:${srvPort}/page.html').then(() => 'ok')`);
+    await waitFor(async () =>
+      (await shell.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'UI Test Page', 8000);
+
+    // The browser must actually open the frequent site's root (including its
+    // HTTP scheme and custom port), not the newer, unrelated history path.
+    const fixtureOrigin = `http://127.0.0.1:${srvPort}`;
+    await shell.eval(`
+      window.darkblood.historyAdd('${fixtureOrigin}/tall.html', 'Tall Page');
+      window.darkblood.historyAdd('${fixtureOrigin}/tall.html', 'Tall Page');
+      window.darkblood.historyAdd('${fixtureOrigin}/tall.html', 'Tall Page');
+      window.darkblood.historyAdd('http://127.0.0.2:${srvPort}/latest', 'Recent Other Site');
+      'ok'`);
+    const counted = await waitFor(async () =>
+      await shell.eval(`window.darkblood.historyList().then(rows => rows.some(
+        r => r.url === '${fixtureOrigin}/tall.html' && r.visits >= 3))`), 3000);
+    check('consecutive visits count toward address ranking', !!counted);
+    await resetAddress();
+    await shell.eval(`(() => {
+      const i = document.getElementById('url');
+      i.value = '127.0';
+      i.dispatchEvent(new Event('input'));
+    })()`);
+    const hostFill = await waitFor(async () => {
+      const s = await fillState();
+      return s.value === '127.0' && s.fill === '.0.1:' + srvPort ? s : null;
+    }, 3000);
+    check('autofill prefers the frequent hostname, not the recent deep link', !!hostFill);
+    if (hostFill) {
+      await press('Tab', { code: 'Tab', vk: 9 });
+      await press('Enter', { code: 'Enter', vk: 13 });
+      const rootOpened = await waitFor(async () => {
+        const s = await fillState();
+        return s.url === fixtureOrigin + '/' ? s : null;
+      }, 5000);
+      check('accepted host fill opens its actual origin and no deep path', !!rootOpened);
+    }
+    await shell.eval(`navigate('${fixtureOrigin}/page.html').then(() => 'ok')`);
     await waitFor(async () =>
       (await shell.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'UI Test Page', 8000);
 

@@ -1364,7 +1364,12 @@ $('url').addEventListener('keydown', (e) => {
     }
     if (e.key === 'Enter' && omniSel >= 0) { e.preventDefault(); pick(omniItems[omniSel]); return; }
   }
-  if (e.key === 'Enter') { omniGen++; omniItems = []; hideOmni(); navigate($('url').value); }
+  if (e.key === 'Enter') {
+    const typed = $('url').value;
+    const destination = acceptedSiteFill?.text === typed ? acceptedSiteFill.url : typed;
+    acceptedSiteFill = null;
+    omniGen++; omniItems = []; hideOmni(); navigate(destination);
+  }
   if (e.key === 'Escape') {
     // closing the list must not throw the keyboard back into the page: the
     // user is still editing the address he typed
@@ -1375,6 +1380,7 @@ $('url').addEventListener('keydown', (e) => {
   }
 });
 $('url').addEventListener('focus', () => {
+  acceptedSiteFill = null;
   fillOff = false;
   $('url').select();
   // An empty address has nothing to filter against, so show what was visited
@@ -3152,11 +3158,13 @@ let fillMeasure = null;
 // the remainder currently painted, and a latch that keeps Escape/accept from
 // bringing it straight back on the keyup that follows
 let inlineFill = '';
+let acceptedSiteFill = null;
 let fillOff = false;
 let omniItems = [], omniSel = -1;
 // bumping this invalidates in-flight suggestions so they can't re-open the
 // dropdown after Enter/blur/navigation already closed it
 let omniGen = 0;
+let omniAnswerGen = -1;
 
 function hideOmni() {
   omni.classList.remove('open');
@@ -3181,7 +3189,7 @@ function dropFill(stayOff) {
 
 function syncFill() {
   const el = $('url');
-  const next = fillOff || omniSel >= 0 || !caretAtEnd()
+  const next = fillOff || omniAnswerGen !== omniGen || omniSel >= 0 || !caretAtEnd()
     ? ''
     : window.darkblood.omniInlineFill(el.value, omniItems);
   if (!next) { dropFill(); return; }
@@ -3207,6 +3215,8 @@ function acceptFill() {
   if (!rest) return false;
   const el = $('url');
   const text = el.value + rest;
+  const first = omniItems[0];
+  acceptedSiteFill = first?.site ? { text, url: first.url } : null;
   el.value = text;
   el.setSelectionRange(text.length, text.length);
   fillOff = true;
@@ -3285,6 +3295,7 @@ async function askOmni(q, gen) {
   let items = [];
   try { items = (await window.darkblood.omniSuggest(q.trim())) || []; } catch { items = []; }
   if (gen !== omniGen) return;
+  omniAnswerGen = gen;
   omniItems = items.filter((it) => omniMatches(it, q));
   omniSel = -1;
   renderOmni();
@@ -3300,6 +3311,7 @@ function refreshOmni(q) {
 }
 
 $('url').addEventListener('input', () => {
+  acceptedSiteFill = null;
   fillOff = false;
   refreshOmni($('url').value);
 });
