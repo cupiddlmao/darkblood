@@ -39,8 +39,10 @@ The launcher uses `/usr/bin/electron44`, the same runtime declared by
 the package. Other installed Electron versions do not change what Darkblood
 uses. When changing majors, update the launcher and PKGBUILD together. When the
 proprietary NVIDIA driver is loaded and both Wayland and XWayland are
-available, Darkblood prefers XWayland. An explicit `--ozone-platform` flag
-takes precedence; Wayland-only sessions keep using Wayland.
+available, the launcher prefers XWayland. An explicit `--ozone-platform`
+or `--ozone-platform-hint` flag from the command line or the Electron flags
+file takes precedence, as does `ELECTRON_OZONE_PLATFORM_HINT`. Wayland-only
+sessions keep using Wayland.
 
 The app itself lives in `/usr/lib/darkblood`. Its profile — history,
 bookmarks, cookies, the encrypted passkey vault — stays in

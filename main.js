@@ -70,13 +70,8 @@ try {
   console.log('[profile] could not pin userData:', e.message);
 }
 
-// NVIDIA + native Wayland can render a black window. Prefer the known-good
-// XWayland backend there when available, without overriding an explicit choice.
-if (process.platform === 'linux' && process.env.DISPLAY && process.env.WAYLAND_DISPLAY &&
-    fs.existsSync('/sys/module/nvidia') && !process.env.ELECTRON_OZONE_PLATFORM_HINT &&
-    !app.commandLine.hasSwitch('ozone-platform') && !app.commandLine.hasSwitch('ozone-platform-hint')) {
-  app.commandLine.appendSwitch('ozone-platform', 'x11');
-}
+// The Arch launcher owns NVIDIA/XWayland backend selection; Ozone is
+// chosen before this app entry point can change Chromium's platform.
 // background tabs shouldn't get throttled into uselessness
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 // Colour scheme: pages must see exactly what Brave/Chromium sees on this box,

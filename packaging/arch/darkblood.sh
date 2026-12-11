@@ -15,4 +15,23 @@ if [ ! -x "$bin" ]; then
   exit 1
 fi
 
+# Ozone picks its backend before main.js runs. Native Wayland can render a
+# black window with proprietary NVIDIA; use XWayland if both are available.
+if [ -n "${DISPLAY:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ -d /sys/module/nvidia ] &&
+   [ -z "${ELECTRON_OZONE_PLATFORM_HINT:-}" ]; then
+  chosen=
+  for arg; do
+    case "$arg" in
+      --ozone-platform|--ozone-platform=*|--ozone-platform-hint|--ozone-platform-hint=*) chosen=1 ;;
+    esac
+  done
+  config=${XDG_CONFIG_HOME:-$HOME/.config}
+  flags="$config/electron44-flags.conf"
+  [ -f "$flags" ] || flags="$config/electron-flags.conf"
+  if [ -f "$flags" ] && grep -Eq '^[[:space:]]*--ozone-platform(-hint)?([=[:space:]]|$)' "$flags"; then
+    chosen=1
+  fi
+  [ -n "$chosen" ] || set -- --ozone-platform=x11 "$@"
+fi
+
 exec "$bin" /usr/lib/darkblood "$@"
