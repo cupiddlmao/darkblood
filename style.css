@@ -192,13 +192,37 @@ body.tab-detach #tabs { opacity: .7; }
   box-shadow: 0 0 0 3px rgba(235, 111, 146, .14);
 }
 #lock { width: 13px; height: 13px; color: var(--green); flex-shrink: 0; }
+/* The fill layer sits behind the input's own text. The input keeps only the
+   typed part, so its colour and the caret never move. */
+#url-field {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
 #url {
   flex: 1;
+  min-width: 0;
   background: none; border: none; outline: none;
   color: var(--fg); font: inherit;
   user-select: text;
 }
 #url::placeholder { color: var(--muted); }
+#url-fill {
+  position: absolute; inset: 0;
+  display: flex; align-items: center;
+  overflow: hidden; pointer-events: none;
+  color: var(--muted);
+  font: inherit; white-space: pre;
+}
+#url-fill[hidden] { display: none; }
+#url-fill-text { white-space: pre; }
+#url-measure {
+  position: absolute; left: 0; top: 0;
+  visibility: hidden; white-space: pre; font: inherit;
+  pointer-events: none;
+}
 #btn-star {
   width: 28px; height: 28px; border-radius: 50%;
   display: flex; align-items: center; justify-content: center;
@@ -236,6 +260,7 @@ body.tab-detach #tabs { opacity: .7; }
 
 /* ---------- omni suggestions ---------- */
 #url-pill { position: relative; z-index: 5; }
+/* The panel is as tall as its rows and never paints outside its own box. */
 #omni {
   position: fixed;
   display: none;
@@ -245,6 +270,9 @@ body.tab-detach #tabs { opacity: .7; }
   border-radius: 10px;
   box-shadow: 0 8px 24px rgba(0,0,0,.5);
   padding: 4px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  max-height: min(420px, calc(100vh - 96px));
   z-index: 50;
 }
 #omni.open { display: flex; }
@@ -252,16 +280,28 @@ body.tab-detach #tabs { opacity: .7; }
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 7px 10px;
+  padding: 6px 10px;
   border-radius: 7px;
   cursor: pointer;
   color: var(--fg);
+  min-width: 0;
 }
 .omni-item .ico { color: var(--purple); font-size: 12px; width: 14px; flex-shrink: 0; text-align: center; }
-.omni-item .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.omni-item .u { color: var(--muted); font-size: 11px; margin-left: auto; flex-shrink: 0; }
+.omni-item .txt { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.omni-item .t {
+  font-size: 13px; line-height: 18px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* the address is a second line inside the row: it can never leave the panel */
+.omni-item .u {
+  color: var(--muted); font-size: 11px; line-height: 14px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .omni-item:hover, .omni-item.sel { background: #483f63; }
-.omni-item.notice { color: var(--muted); cursor: default; }
+.omni-item.notice {
+  color: var(--muted); cursor: default;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .omni-item.notice:hover { background: none; }
 
 /* ---------- bookmarks bar ---------- */

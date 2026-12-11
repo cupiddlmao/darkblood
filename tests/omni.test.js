@@ -2,7 +2,7 @@
 // first, and recent history for an empty query. No Electron needed.
 'use strict';
 const assert = require('assert');
-const { search } = require('../lib/omni.js');
+const { search, inlineFill } = require('../lib/omni.js');
 
 let passed = 0;
 function ok(name, fn) {
@@ -107,4 +107,50 @@ ok('surrounding spaces in the query are ignored', () => {
 ok('bad input does not throw', () => {
   assert.deepStrictEqual(search(null, null, null), []);
   assert.deepStrictEqual(search([null, {}, { title: 'ggd' }], [null, {}], 'ggd'), []);
+});
+
+// ---------- inline completion ----------
+
+const ggdRow = { type: 'history', title: 'GGD Page', url: 'https://example.test/ggd-page' };
+
+ok('the fill adds the rest of the best title', () => {
+  assert.strictEqual(inlineFill('ggd', [ggdRow]), ' Page');
+});
+
+ok('the fill follows the typed case', () => {
+  assert.strictEqual(inlineFill('GG', [ggdRow]), 'D Page');
+});
+
+ok('the fill falls back to the address when the title does not match', () => {
+  assert.strictEqual(inlineFill('git', [{ title: 'Code', url: 'https://github.com/noah' }]),
+    'hub.com/noah');
+});
+
+ok('accepting the fill completes the text and leaves nothing more to fill', () => {
+  const typed = 'gg';
+  const filled = typed + inlineFill(typed, [ggdRow]);
+  assert.strictEqual(filled, 'ggD Page');
+  assert.strictEqual(inlineFill(filled, [ggdRow]), '');
+});
+
+ok('editing the typed part only changes the remainder', () => {
+  assert.strictEqual(inlineFill('ggd', [ggdRow]), ' Page');
+  assert.strictEqual(inlineFill('gg', [ggdRow]), 'D Page');
+  assert.strictEqual(inlineFill('g', [ggdRow]), 'GD Page');
+});
+
+ok('an address, localhost or a path gets no fill', () => {
+  assert.strictEqual(inlineFill('https://exa', [ggdRow]), '');
+  assert.strictEqual(inlineFill('about:bl', [ggdRow]), '');
+  assert.strictEqual(inlineFill('localhost:80', [{ title: 'localhost:8080' }]), '');
+  assert.strictEqual(inlineFill('example.test/x', [{ title: 'example.test/x' }]), '');
+});
+
+ok('a row selected by keyboard gets no fill', () => {
+  assert.strictEqual(inlineFill('ggd', [ggdRow], { selected: true }), '');
+});
+
+ok('a notice row gets no fill', () => {
+  assert.strictEqual(inlineFill('ggd', [{ notice: 'No extension with that id' }]), '');
+  assert.strictEqual(inlineFill('ggd', []), '');
 });

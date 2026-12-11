@@ -159,7 +159,10 @@
 
     <div id="url-pill" >
       <svg id="lock" viewBox="0 0 24 24"><path d="M6 10V7a6 6 0 0 1 12 0v3m-13 0h14a1 1 0 0 1 1 1v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a1 1 0 0 1 1-1z" fill="none" stroke="currentColor" stroke-width="2"/></svg>
-      <input id="url" type="text" spellcheck="false" placeholder="Search or enter address" />
+      <div id="url-field">
+        <input id="url" type="text" spellcheck="false" placeholder="Search or enter address" />
+        <div id="url-fill" hidden aria-hidden="true"><span id="url-fill-text"></span></div>
+      </div>
       <button id="btn-star" title="Bookmark (Ctrl+D)">
         <svg viewBox="0 0 24 24"><path d="M12 3.5l2.5 5.4 5.8.7-4.3 4 1.2 5.8L12 16.6l-5.2 2.8 1.2-5.8-4.3-4 5.8-.7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
       </button>

@@ -1348,6 +1348,15 @@ $('win-close').addEventListener('click', () => window.darkblood.win('close'));
 
 $('url').addEventListener('keydown', (e) => {
   const real = omniItems.length && !omniItems[0].notice;
+  // The dimmed rest of the best row is accepted here. It is only painted, so
+  // Tab, Right and Escape are the only keys this path consumes.
+  if (inlineFill && caretAtEnd()) {
+    if (e.key === 'Tab' && !e.shiftKey) { e.preventDefault(); acceptFill(); return; }
+    if (e.key === 'ArrowRight' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault(); acceptFill(); return;
+    }
+    if (e.key === 'Escape') { e.preventDefault(); dropFill(true); return; }
+  }
   if (omni.classList.contains('open') && real) {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -1374,6 +1383,7 @@ $('url').addEventListener('keydown', (e) => {
   }
 });
 $('url').addEventListener('focus', () => {
+  fillOff = false;
   $('url').select();
   // An empty address has nothing to filter against, so show what was visited
   // recently. A real URL stays quiet until the user types over the selection.
@@ -3179,7 +3189,13 @@ $('btn-private').addEventListener('click', () => window.darkblood.newPrivateWind
 // ---------- omni-box suggestions ----------
 
 const omni = $('omni');
-const normHost = (u) => u.replace(/^https?:\/\/(www\.)?/, '').slice(0, 40);
+const fillBox = $('url-fill');
+const fillText = $('url-fill-text');
+let fillMeasure = null;
+// the remainder currently painted, and a latch that keeps Escape/accept from
+// bringing it straight back on the keyup that follows
+let inlineFill = '';
+let fillOff = false;
 let omniItems = [], omniSel = -1;
 // bumping this invalidates in-flight suggestions so they can't re-open the
 // dropdown after Enter/blur/navigation already closed it
@@ -3188,7 +3204,58 @@ let omniGen = 0;
 function hideOmni() {
   omni.classList.remove('open');
   omniSel = -1;
+  dropFill();
   requestAnimationFrame(() => reportBounds(true));
+}
+
+// The inline completion is only a painted string: the input keeps the typed
+// text, its colour and the caret at the end of that text.
+function caretAtEnd() {
+  const el = $('url');
+  return document.activeElement === el &&
+    el.selectionStart === el.value.length && el.selectionEnd === el.value.length;
+}
+
+function dropFill(stayOff) {
+  inlineFill = '';
+  fillBox.hidden = true;
+  if (stayOff) fillOff = true;
+}
+
+function syncFill() {
+  const el = $('url');
+  const next = fillOff || omniSel >= 0 || !caretAtEnd()
+    ? ''
+    : window.darkblood.omniInlineFill(el.value, omniItems);
+  if (!next) { dropFill(); return; }
+  const field = $('url-field');
+  if (!fillMeasure) {
+    fillMeasure = document.createElement('span');
+    fillMeasure.id = 'url-measure';
+    fillMeasure.setAttribute('aria-hidden', 'true');
+    field.append(fillMeasure);
+  }
+  fillMeasure.textContent = el.value;
+  const left = fillMeasure.offsetWidth - el.scrollLeft;
+  // a typed part that already fills the bar leaves no room to paint after it
+  if (left < 0 || left + 12 > field.clientWidth) { dropFill(); return; }
+  inlineFill = next;
+  fillText.style.paddingLeft = left + 'px';
+  fillText.textContent = next;
+  fillBox.hidden = false;
+}
+
+function acceptFill() {
+  const rest = inlineFill;
+  if (!rest) return false;
+  const el = $('url');
+  const text = el.value + rest;
+  el.value = text;
+  el.setSelectionRange(text.length, text.length);
+  fillOff = true;
+  dropFill();
+  refreshOmni(text);
+  return true;
 }
 
 function pick(item) {
@@ -3218,11 +3285,15 @@ function omniMatches(it, q) {
 function renderOmni() {
   if (!omniItems.length) { hideOmni(); return; }
   omni.classList.add('open');
-  requestAnimationFrame(() => reportBounds(true));
-  const r = $('url-pill').getBoundingClientRect();
-  omni.style.left = r.left + 'px';
-  omni.style.right = (window.innerWidth - r.right) + 'px';
-  omni.style.top = (r.bottom + 6) + 'px';
+  // Width follows the bar's text area up to a readable cap. Height comes from
+  // the rows alone: no empty band under the last one.
+  const field = $('url').getBoundingClientRect();
+  const cap = Math.max(200, Math.min(720, window.innerWidth - 16));
+  const width = Math.min(cap, Math.max(300, field.width));
+  const left = Math.max(8, Math.min(field.left, window.innerWidth - width - 8));
+  omni.style.left = left + 'px';
+  omni.style.width = width + 'px';
+  omni.style.top = (field.bottom + 6) + 'px';
   omni.replaceChildren(...omniItems.map((it, i) => {
     const d = document.createElement('div');
     if (it.notice) {
@@ -3231,13 +3302,24 @@ function renderOmni() {
       return d;
     }
     d.className = 'omni-item' + (i === omniSel ? ' sel' : '');
-    const ico = { bookmark: '★', history: '◷' }[it.type] || '';
-    d.innerHTML = `<span class="ico">${ico}</span><span class="t"></span><span class="u"></span>`;
-    d.querySelector('.t').textContent = it.title;
-    d.querySelector('.u').textContent = normHost(it.url);
+    const ico = document.createElement('span');
+    ico.className = 'ico';
+    ico.textContent = { bookmark: '★', history: '◷' }[it.type] || '';
+    const txt = document.createElement('span');
+    txt.className = 'txt';
+    const t = document.createElement('span');
+    t.className = 't';
+    t.textContent = it.title;
+    const u = document.createElement('span');
+    u.className = 'u';
+    u.textContent = String(it.url || '').replace(/^[a-z][a-z0-9+.-]*:\/\/(www\.)?/i, '');
+    txt.append(t, u);
+    d.append(ico, txt);
     d.addEventListener('mousedown', (e) => { e.preventDefault(); pick(it); });
     return d;
   }));
+  syncFill();
+  requestAnimationFrame(() => reportBounds(true));
 }
 
 // Ask main for the ranked list. No timer: every keystroke asks at once and only
@@ -3251,17 +3333,31 @@ async function askOmni(q, gen) {
   renderOmni();
 }
 
-$('url').addEventListener('input', () => {
-  const q = $('url').value;
+// Narrow what is already on screen before the new answer arrives.
+function refreshOmni(q) {
   const gen = ++omniGen;
-  // Narrow what is already on screen before the new answer arrives.
   omniItems = omniItems.filter((it) => omniMatches(it, q));
   omniSel = -1;
   if (omniItems.length) renderOmni(); else hideOmni();
   askOmni(q, gen);
+}
+
+$('url').addEventListener('input', () => {
+  fillOff = false;
+  refreshOmni($('url').value);
+});
+// caret moves and mouse clicks take the fill away; typing brings it back
+$('url').addEventListener('keyup', syncFill);
+$('url').addEventListener('click', syncFill);
+document.addEventListener('selectionchange', () => {
+  if (document.activeElement === $('url')) syncFill();
 });
 // clicking into the page (the native view steals focus) closes the dropdown
 $('url').addEventListener('blur', () => { omniGen++; hideOmni(); });
+// a narrower or wider window moves the panel back under the bar
+window.addEventListener('resize', () => {
+  if (omni.classList.contains('open')) renderOmni();
+});
 
 // ---------- session save/restore ----------
 

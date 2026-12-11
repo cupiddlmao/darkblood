@@ -580,6 +580,150 @@ async function main() {
     }, 3000);
     check('an empty address shows recent history', !!recent, JSON.stringify(recent && recent.titles));
 
+    // ---------- inline completion and the panel's geometry ----------
+    const fillState = () => shell.eval(`(() => {
+      const f = document.getElementById('url-fill');
+      const i = document.getElementById('url');
+      return {
+        fill: f.hidden ? '' : f.textContent,
+        hidden: f.hidden,
+        value: i.value,
+        selStart: i.selectionStart, selEnd: i.selectionEnd,
+        caretEnd: i.selectionStart === i.value.length,
+        fillColor: getComputedStyle(f).color, inputColor: getComputedStyle(i).color,
+        pointer: getComputedStyle(f).pointerEvents,
+        open: document.getElementById('omni').classList.contains('open'),
+        rows: document.querySelectorAll('#omni .omni-item').length,
+        url: (tabs.find((t) => t.id === active) || {}).url || ''
+      };
+    })()`);
+    const resetAddress = async () => {
+      await shell.eval("(() => { const i = document.getElementById('url'); i.value = ''; i.dispatchEvent(new Event('input')); i.focus(); return 'ok'; })()");
+      await waitFor(async () => (await fillState()).open, 3000);
+    };
+
+    await resetAddress();
+    await typeReal('g');
+    const oneChar = await waitFor(async () => {
+      const s = await fillState();
+      return s.value === 'g' && s.fill ? s : null;
+    }, 3000);
+    check('the best row fills the rest of the text inline',
+      !!oneChar && oneChar.fill === 'GD Match' && oneChar.caretEnd, JSON.stringify(oneChar));
+    check('the fill is dimmed against the typed text and ignores the pointer',
+      !!oneChar && oneChar.fillColor !== oneChar.inputColor && oneChar.pointer === 'none',
+      JSON.stringify(oneChar && { fill: oneChar.fillColor, typed: oneChar.inputColor, pointer: oneChar.pointer }));
+
+    // The headless shell window is never mapped, so it reports a 1 px tall
+    // viewport. Give the layout a real height for this one measurement.
+    await shell.send('Emulation.setDeviceMetricsOverride', {
+      width: 720, height: 820, deviceScaleFactor: 1, mobile: false
+    });
+    await sleep(300);
+    const panelGeom = await shell.eval(`(() => {
+      const el = document.getElementById('omni');
+      const bar = document.getElementById('url').getBoundingClientRect();
+      const p = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      const rows = [...el.querySelectorAll('.omni-item')];
+      const pad = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+      const border = parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth);
+      const innerRight = p.right - parseFloat(cs.paddingRight) - parseFloat(cs.borderRightWidth);
+      const rects = rows.map((r) => r.getBoundingClientRect());
+      return {
+        rows: rows.length,
+        width: p.width, height: p.height, top: p.top, barWidth: bar.width, win: innerWidth, winH: innerHeight,
+        rowHeights: rects.map((r) => r.height),
+        pad, border,
+        bleed: Math.max(...rows.map((r) => Math.max(
+          r.querySelector('.t').getBoundingClientRect().right,
+          r.querySelector('.u').getBoundingClientRect().right) - innerRight)),
+        overlap: Math.max(0, ...rects.slice(1).map((r, i) => rects[i].bottom - r.top)),
+        overflowX: cs.overflowX,
+        scrollW: el.scrollWidth, clientW: el.clientWidth,
+        inPanel: rects.every((r) => r.left >= p.left && r.right <= p.right + 0.5 && r.bottom <= p.bottom + 0.5),
+        urlsInRows: rows.every((r) => r.querySelector('.u').parentElement === r.querySelector('.txt'))
+      };
+    })()`);
+    const cap = Math.max(200, Math.min(720, panelGeom.win - 16));
+    const wantW = Math.min(cap, Math.max(300, panelGeom.barWidth));
+    check('the panel is as wide as the bar text area, capped',
+      Math.abs(panelGeom.width - wantW) < 1, JSON.stringify({ got: panelGeom.width, want: wantW }));
+    const rowsH = panelGeom.rows * panelGeom.rowHeights[0] + panelGeom.pad + panelGeom.border;
+    const wantH = Math.min(rowsH, Math.min(420, panelGeom.winH - 96));
+    check('the panel is exactly as tall as its rows',
+      panelGeom.rowHeights.every((h) => Math.abs(h - panelGeom.rowHeights[0]) < 0.5) &&
+      Math.abs(panelGeom.height - wantH) < 1.5,
+      JSON.stringify({ rowsH, wantH, got: panelGeom.height, winH: panelGeom.winH }));
+    check('no suggestion text leaves the panel',
+      panelGeom.bleed <= 0.5 && panelGeom.overflowX === 'hidden' && panelGeom.scrollW <= panelGeom.clientW,
+      JSON.stringify({ bleed: panelGeom.bleed, overflowX: panelGeom.overflowX, scrollW: panelGeom.scrollW, clientW: panelGeom.clientW }));
+    check('rows stack in order and stay inside the panel',
+      panelGeom.overlap === 0 && panelGeom.urlsInRows &&
+      (panelGeom.height < rowsH - 0.5 ? panelGeom.overflowX === 'hidden' : panelGeom.inPanel),
+      JSON.stringify({ overlap: panelGeom.overlap, inPanel: panelGeom.inPanel, urlsInRows: panelGeom.urlsInRows }));
+    await shell.send('Emulation.clearDeviceMetricsOverride');
+    await sleep(300);
+
+    await typeReal('g');
+    const twoChars = await waitFor(async () => {
+      const s = await fillState();
+      return s.value === 'gg' && s.fill ? s : null;
+    }, 3000);
+    check('the fill follows a second keystroke',
+      !!twoChars && twoChars.fill === 'D Match', JSON.stringify(twoChars));
+    await press('Backspace', { code: 'Backspace', vk: 8 });
+    const edited = await fillState();
+    check('Backspace edits the typed part only and the fill shrinks with it',
+      edited.value === 'g' && edited.fill === 'GD Match' && edited.selStart === 1,
+      JSON.stringify(edited));
+
+    await press('Escape', { code: 'Escape', vk: 27 });
+    const dropped = await fillState();
+    check('Escape drops the fill and keeps the list and the typed text',
+      dropped.fill === '' && dropped.open && dropped.value === 'g', JSON.stringify(dropped));
+
+    await typeReal('g');
+    await waitFor(async () => (await fillState()).fill === 'D Match', 3000);
+    await press('ArrowDown', { code: 'ArrowDown', vk: 40 });
+    const selected = await waitFor(async () => {
+      const s = await shell.eval(`(() => ({
+        sel: [...document.querySelectorAll('#omni .omni-item')].findIndex((r) => r.classList.contains('sel')),
+        fill: document.getElementById('url-fill').hidden ? '' : document.getElementById('url-fill').textContent
+      }))()`);
+      return s.sel === 0 ? s : null;
+    }, 3000);
+    check('a row chosen by keyboard turns the fill off',
+      !!selected && selected.fill === '', JSON.stringify(selected));
+    await press('Escape', { code: 'Escape', vk: 27 });
+
+    await resetAddress();
+    await typeReal('gg');
+    const tabReady = await waitFor(async () => {
+      const s = await fillState();
+      return s.value === 'gg' && s.fill === 'D Match' ? s : null;
+    }, 3000);
+    const urlBeforeTab = tabReady && tabReady.url;
+    await press('Tab', { code: 'Tab', vk: 9 });
+    const afterTab = await fillState();
+    check('Tab accepts the fill without a navigation',
+      afterTab.value === 'ggD Match' && afterTab.fill === '' && afterTab.url === urlBeforeTab,
+      JSON.stringify(afterTab));
+
+    await resetAddress();
+    await typeReal('ta');
+    const rightReady = await waitFor(async () => {
+      const s = await fillState();
+      return s.value === 'ta' && s.fill === 'll Page' ? s : null;
+    }, 3000);
+    check('the best address fills while typing', !!rightReady, JSON.stringify(rightReady));
+    await press('ArrowRight', { code: 'ArrowRight', vk: 39 });
+    const afterRight = await fillState();
+    check('Right accepts the fill and leaves the caret at the end',
+      afterRight.value === 'tall Page' && afterRight.fill === '' && afterRight.selStart === 9,
+      JSON.stringify(afterRight));
+
+    await resetAddress();
     await typeReal('tall');
     const tallRow = await waitFor(async () => {
       const s = await omniState();

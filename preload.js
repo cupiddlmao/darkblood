@@ -1,4 +1,5 @@
 const { contextBridge, ipcRenderer } = require('electron');
+const { inlineFill } = require('./lib/omni.js');
 
 // wires <browser-action-list> in index.html to the extension system
 require('electron-chrome-extensions/browser-action').injectBrowserAction();
@@ -15,6 +16,7 @@ contextBridge.exposeInMainWorld('darkblood', {
   sessionSave: (tabs) => ipcRenderer.send('session:save', tabs),
   sbSegments: (videoId) => ipcRenderer.invoke('sb:segments', videoId),
   omniSuggest: (q) => ipcRenderer.invoke('omni:suggest', q),
+  omniInlineFill: (typed, items) => inlineFill(typed, items),
   historyAdd: (url, title) => ipcRenderer.send('history:add', url, title),
   historyTitle: (url, title) => ipcRenderer.send('history:title', url, title),
   historyList: () => ipcRenderer.invoke('history:list'),
