@@ -307,14 +307,15 @@ ta.addEventListener('click', e => {
   onEdit();
 });
 
-// Drag & drop anywhere on the page
-window.addEventListener('dragover', e => {
+// Drag & drop on the note editor only. The list, header and preview are not
+// drop targets: a drop there is not an edit and must not move the caret.
+ta.addEventListener('dragover', e => {
   const t = [...e.dataTransfer.types];
   e.preventDefault();
   if (t.includes('Files') || t.includes('text/html') || t.includes('text/uri-list')) ta.classList.add('drop');
 });
-window.addEventListener('dragleave', e => { if (!e.relatedTarget) ta.classList.remove('drop'); });
-window.addEventListener('drop', e => {
+ta.addEventListener('dragleave', e => { if (!ta.contains(e.relatedTarget)) ta.classList.remove('drop'); });
+ta.addEventListener('drop', e => {
   e.preventDefault();
   ta.classList.remove('drop');
   caretAt(e.clientX, e.clientY);

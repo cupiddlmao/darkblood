@@ -338,19 +338,6 @@ function attachWebview(tab, url, opts = {}) {
     console.error('load failed:', e.errorCode, e.errorDescription, e.validatedURL);
   });
 
-  const dropToken = crypto.randomUUID();
-  const injectDropHook = () => webview.executeJavaScript(DROP_HOOK(dropToken), false).catch(() => {});
-  webview.addEventListener('dom-ready', injectDropHook);
-  webview.addEventListener('did-navigate', injectDropHook);
-  webview.addEventListener('console-message', async (e) => {
-    if (e.message !== '__db-note-drop') return;
-    try {
-      const items = await webview.executeJavaScript(
-        'window.__dbDropRead && window.__dbDropRead(' + JSON.stringify(dropToken) + ')', false);
-      for (const item of items || []) sendPictureToNotes(item);
-    } catch {}
-  });
-
   // the page measures this width when it starts loading; a later change means
   // it planned its layout against a viewport it no longer has (see resync)
   // createGuest already started the load once main returned the wc id; every
@@ -2277,8 +2264,8 @@ async function askAboutPage(pageArg) {
 
 $('ai-ask').addEventListener('submit', (e) => { e.preventDefault(); askAboutPage(); });
 
-// A picture dropped anywhere in the browser (chrome or non-dropzone page
-// content) opens the Notes sidebar and goes into the current note.
+// A picture dropped on the Notes panel opens it and goes into the current
+// note. Nothing else in the shell accepts a drop.
 const isPictureUri = (u) => /^https?:\/\/(\S+\.(png|jpe?g|gif|webp|avif)(\?|$)|i\.pinimg\.com\/)/i.test(u);
 
 function sendPictureToNotes(payload) {
@@ -2306,64 +2293,19 @@ function dropPictureToNotes(dt) {
     const r = new FileReader();
     r.onload = () => res({ name: f.name, type: f.type, data: r.result });
     r.readAsDataURL(f);
-  }))).then(images => sendPictureToNotes({ files: images, html, uri }));
+    }))).then(images => sendPictureToNotes({ files: images, html, uri }));
 }
 
-// Guest page drop listener: bubble phase so site upload dropzones and inputs
-// keep drops they handle (defaultPrevented); unhandled picture drops go to Notes.
-const DROP_HOOK = (token) => `(() => {
-  if (window.__dbDropHook) return;
-  if (location.protocol === 'dbapp:' && location.pathname === '/notes.html') return;
-  const TOKEN = ${JSON.stringify(token)};
-  const q = [];
-  const log = (typeof console.log === 'function' ? console.log
-    : typeof console.info === 'function' ? console.info
-    : () => {}).bind(console);
-  try {
-    Object.defineProperty(window, '__dbDropRead', {
-      value: (t) => (t === TOKEN ? q.splice(0, q.length) : null),
-      configurable: false, writable: false
-    });
-  } catch { window.__dbDropRead = (t) => (t === TOKEN ? q.splice(0, q.length) : null); }
-  window.__dbDropHook = true;
-  const skip = (e) => {
-    if (e.defaultPrevented || !e.dataTransfer) return true;
-    const el = e.target && e.target.nodeType === 3 ? e.target.parentElement : e.target;
-    return !!(el && el.closest && el.closest('input, textarea, [contenteditable]'));
-  };
-  window.addEventListener('dragover', (e) => {
-    if (skip(e)) return;
-    const types = Array.from(e.dataTransfer.types || []);
-    if (types.includes('Files') || types.includes('text/html') || types.includes('text/uri-list')) {
-      e.preventDefault();
-    }
-  });
-  window.addEventListener('drop', (e) => {
-    if (!e.isTrusted || skip(e)) return;
-    const dt = e.dataTransfer;
-    const html = dt.getData('text/html');
-    const uri = dt.getData('text/uri-list').split('\\n').find((l) => l && !l.startsWith('#'))?.trim() || '';
-    const files = [...dt.files].filter((f) => f.type.startsWith('image/'));
-    const picture = files.length || /<img[\\s>]/i.test(html) ||
-      /^https?:\\/\\/(\\S+\\.(png|jpe?g|gif|webp|avif)(\\?|$)|i\\.pinimg\\.com\\/)/i.test(uri);
-    if (!picture) return;
-    e.preventDefault();
-    Promise.all(files.map((f) => new Promise((res) => {
-      const r = new FileReader();
-      r.onload = () => res({ name: f.name, type: f.type, data: r.result });
-      r.readAsDataURL(f);
-    }))).then((images) => {
-      q.push({ files: images, html, uri });
-      log('__db-note-drop');
-    });
-  });
-})();`;
-document.addEventListener('dragover', e => {
-  if (e.target.closest?.('input, textarea, [contenteditable]')) return;
-  if ([...e.dataTransfer.types].some(t => t === 'Files' || t === 'text/html' || t === 'text/uri-list')) e.preventDefault();
+// The Notes panel is the only shell drop target. A drop on the page belongs to
+// the page (no injected hook swallows it), and a drop on any other chrome does
+// nothing: no panel opens and no drag is accepted.
+const notesDropTarget = $('side-panel');
+notesDropTarget.addEventListener('dragover', (e) => {
+  if (sideOpen !== 'notes') return;
+  if ([...e.dataTransfer.types].some((t) => t === 'Files' || t === 'text/html' || t === 'text/uri-list')) e.preventDefault();
 });
-document.addEventListener('drop', e => {
-  if (e.target.closest?.('input, textarea, [contenteditable]')) return;
+notesDropTarget.addEventListener('drop', (e) => {
+  if (sideOpen !== 'notes') return;
   e.preventDefault();
   dropPictureToNotes(e.dataTransfer);
 });

@@ -178,6 +178,16 @@ async function main() {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><title>Tall Page</title><body style="margin:0">' +
         '<div style="height:3000px;background:linear-gradient(#123,#abc)"></div></body>');
+    } else if (req.url === '/drop.html') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><title>Drop Page</title><body style="margin:0">' +
+        '<div id="zone" style="height:80px">zone</div><div id="log"></div>' +
+        '<script>' +
+        'const z = document.getElementById("zone");' +
+        'z.addEventListener("dragover", (e) => e.preventDefault());' +
+        'z.addEventListener("drop", (e) => { e.preventDefault(); ' +
+        'document.getElementById("log").textContent = "zone:" + e.dataTransfer.files.length; });' +
+        '</script></body>');
     } else if (req.url === '/fs.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><title>Fullscreen Page</title><body style="margin:0">' +
@@ -319,6 +329,85 @@ async function main() {
     }, 8000);
     check('back returns to the previous page', !!backUrl, String(backUrl));
 
+    // ---------- drops: only the Notes panel accepts a picture ----------
+    await shell.eval(`navigate('http://127.0.0.1:${srvPort}/drop.html').then(() => 'ok')`);
+    const dropTitle = await waitFor(async () =>
+      (await shell.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'Drop Page');
+    check('drop test page opens', !!dropTitle);
+    const pageDropJs = `(() => {
+      const mk = () => { const d = new DataTransfer(); d.items.add(new File([new Uint8Array([137,80,78,71])], 'a.png', { type: 'image/png' })); return d; };
+      const over = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: mk() });
+      document.body.dispatchEvent(over);
+      const drop = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: mk() });
+      document.body.dispatchEvent(drop);
+      return { over: over.defaultPrevented, drop: drop.defaultPrevented };
+    })()`;
+    const pageDrop = await shell.eval(`(() => { const t = tabs.find((x) => x.id === active); return t.webview.executeJavaScript(${JSON.stringify(pageDropJs)}, true); })()`);
+    check('a drop on the page is not swallowed',
+      pageDrop && pageDrop.over === false && pageDrop.drop === false, JSON.stringify(pageDrop));
+    await sleep(500);
+    check('a page drop does not open Notes',
+      await shell.eval("sideOpen === '' && document.getElementById('side-panel').hidden"));
+
+    const zoneDropJs = `(() => {
+      const mk = () => { const d = new DataTransfer(); d.items.add(new File([new Uint8Array([1,2,3])], 'b.png', { type: 'image/png' })); return d; };
+      const z = document.getElementById('zone');
+      const over = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: mk() });
+      z.dispatchEvent(over);
+      const drop = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: mk() });
+      z.dispatchEvent(drop);
+      return { log: document.getElementById('log').textContent, prevented: drop.defaultPrevented };
+    })()`;
+    const zoneDrop = await shell.eval(`(() => { const t = tabs.find((x) => x.id === active); return t.webview.executeJavaScript(${JSON.stringify(zoneDropJs)}, true); })()`);
+    check('the page keeps its own drop zone',
+      zoneDrop && zoneDrop.log === 'zone:1' && zoneDrop.prevented === true, JSON.stringify(zoneDrop));
+    check('the page drop zone does not open Notes',
+      await shell.eval("sideOpen === '' && document.getElementById('side-panel').hidden"));
+
+    const chromeDrop = await shell.eval(`(() => {
+      const mk = () => { const d = new DataTransfer(); d.items.add(new File([new Uint8Array([1,2,3])], 'c.png', { type: 'image/png' })); return d; };
+      const el = document.getElementById('toolbar');
+      const over = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: mk() });
+      el.dispatchEvent(over);
+      const drop = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: mk() });
+      el.dispatchEvent(drop);
+      return { over: over.defaultPrevented, drop: drop.defaultPrevented, notes: !document.getElementById('side-panel').hidden };
+    })()`);
+    check('a drop on other chrome does nothing',
+      chromeDrop && !chromeDrop.over && !chromeDrop.drop && !chromeDrop.notes, JSON.stringify(chromeDrop));
+
+    // the notes panel itself still accepts a picture
+    await shell.eval("document.getElementById('btn-notes').click(); 'ok'");
+    const dropNotesTarget = await waitTarget(cdpPort, 'notes.html', 10000);
+    check('the notes panel opens for a panel drop', !!dropNotesTarget);
+    if (dropNotesTarget) {
+      const notes = await connect(dropNotesTarget.webSocketDebuggerUrl);
+      try {
+        const editorReady = await waitFor(async () => await notes.eval(
+          "typeof window.__dbNotesDrop === 'function' && !!document.getElementById('editor')"), 8000);
+        const panelDrop = await shell.eval(`(() => {
+          const mk = () => { const d = new DataTransfer(); d.items.add(new File([new Uint8Array([1,2,3,4])], 'd.png', { type: 'image/png' })); return d; };
+          const el = document.getElementById('side-title');
+          const over = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: mk() });
+          el.dispatchEvent(over);
+          const drop = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: mk() });
+          el.dispatchEvent(drop);
+          return { over: over.defaultPrevented, drop: drop.defaultPrevented };
+        })()`);
+        check('the notes panel accepts a drop',
+          !!editorReady && panelDrop && panelDrop.over === true && panelDrop.drop === true, JSON.stringify(panelDrop));
+        const gotImage = await waitFor(async () =>
+          (await notes.eval("document.querySelectorAll('#editor .imgwrap').length")) > 0, 10000);
+        check('the dropped picture reaches the note', !!gotImage);
+      } finally {
+        notes.close();
+      }
+      await shell.eval("document.getElementById('side-close').click(); 'ok'");
+    } else {
+      check('the notes panel accepts a drop', false, 'no notes target');
+      check('the dropped picture reaches the note', false, 'no notes target');
+    }
+
     // ---------- sleep and wake ----------
     const keepTab = await shell.eval("active");
     await shell.eval("prefs.sleepMinutes = -1; armQuickSleep(); 'ok'");
@@ -336,6 +425,11 @@ async function main() {
       check('a sleeping tab wakes with a new view', false, 'nothing slept');
     }
     await shell.eval(`activate(${keepTab}); prefs.sleepMinutes = 15; 'ok'`);
+    // the drop checks above left this tab on drop.html; the bookmark checks
+    // below expect the ordinary test page
+    await shell.eval(`navigate('http://127.0.0.1:${srvPort}/page.html').then(() => 'ok')`);
+    await waitFor(async () =>
+      (await shell.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'UI Test Page');
 
     await shell.eval("document.getElementById('btn-star').click(); 'ok'");
     const marked = await waitFor(async () =>
