@@ -276,6 +276,7 @@ body.tab-detach #tabs { opacity: .7; }
   z-index: 50;
 }
 #omni.open { display: flex; }
+#omni[data-shell-measure] { visibility: hidden; pointer-events: none; }
 .omni-item {
   display: flex;
   align-items: center;

@@ -22,16 +22,13 @@ if (PRIVATE) {
 
 /* ---------- the page hole ---------- */
 // Every tab lives in a native view placed over #views. Report that hole to
-// main; the view follows the find bar, the docked panel, the omni list and the
+// main; the view follows the find bar, the docked panel and the
 // bottom bars. Shell HTML can never paint over the view, so those are either
 // part of the layout or they hide the page while they are open.
 function computePageRect() {
   const el = $('views');
   if (!el) return { x: 0, y: 0, width: 1, height: 1 };
   const r = el.getBoundingClientRect();
-  const omni = $('omni');
-  const omniH = omni && omni.classList.contains('open') ? omni.offsetHeight : 0;
-  const top = Math.max(0, Math.min(omniH, r.height - 40));
   let bottom = 0;
   const bars = [$('dlbar'), $('statusbar'), document.querySelector('.host-toast.show'), document.querySelector('.perm-prompt.show')];
   for (const node of bars) {
@@ -42,9 +39,9 @@ function computePageRect() {
     if (b.height > 0) bottom = Math.max(bottom, Math.round(innerHeight - b.top));
   }
   return {
-    x: Math.round(r.left), y: Math.round(r.top + top),
+    x: Math.round(r.left), y: Math.round(r.top),
     width: Math.max(1, Math.round(r.width)),
-    height: Math.max(1, Math.round(r.height - top - bottom))
+    height: Math.max(1, Math.round(r.height - bottom))
   };
 }
 
@@ -3165,13 +3162,20 @@ let omniItems = [], omniSel = -1;
 // dropdown after Enter/blur/navigation already closed it
 let omniGen = 0;
 let omniAnswerGen = -1;
+let omniOverlayRev = 0;
 
 function hideOmni() {
   omni.classList.remove('open');
   omniSel = -1;
   dropFill();
-  requestAnimationFrame(() => reportBounds(true));
+  omniOverlayRev++;
+  window.darkblood.omniOverlay(null);
 }
+
+window.darkblood.onOmniOverlayPick(({ rev, index }) => {
+  if (rev === omniOverlayRev && omni.classList.contains('open')) pick(omniItems[index]);
+});
+window.darkblood.onOmniOverlayDismiss(() => { omniGen++; hideOmni(); });
 
 // The inline completion is only a painted string: the input keeps the typed
 // text, its colour and the caret at the end of that text.
@@ -3286,7 +3290,19 @@ function renderOmni() {
     return d;
   }));
   syncFill();
-  requestAnimationFrame(() => reportBounds(true));
+  // Keep the shell's rows for layout/keyboard state, but paint them only in
+  // the native sibling so the live page doesn't move or resize under them.
+  const rev = ++omniOverlayRev;
+  window.darkblood.omniOverlay({
+    rev, x: Math.round(left), y: Math.round(field.bottom + 6),
+    width: omni.offsetWidth, height: omni.offsetHeight,
+    rows: [...omni.children].map((row) => ({
+      title: row.querySelector('.t')?.textContent || row.textContent,
+      address: row.querySelector('.u')?.textContent || '',
+      icon: row.querySelector('.ico')?.textContent || '',
+      notice: row.classList.contains('notice'), selected: row.classList.contains('sel')
+    }))
+  });
 }
 
 // Ask main for the ranked list. No timer: every keystroke asks at once and only
@@ -3322,7 +3338,15 @@ document.addEventListener('selectionchange', () => {
   if (document.activeElement === $('url')) syncFill();
 });
 // clicking into the page (the native view steals focus) closes the dropdown
-$('url').addEventListener('blur', () => { omniGen++; hideOmni(); });
+$('url').addEventListener('blur', () => {
+  // Native popup clicks travel through another WebContents. Let that click
+  // (or focus on its scrollbar) arrive before treating the blur as outside.
+  setTimeout(async () => {
+    if (document.activeElement === $('url')) return;
+    const popupFocused = await window.darkblood.omniOverlayFocused().catch(() => false);
+    if (!popupFocused && document.activeElement !== $('url')) { omniGen++; hideOmni(); }
+  }, 60);
+});
 // a narrower or wider window moves the panel back under the bar
 window.addEventListener('resize', () => {
   if (omni.classList.contains('open')) renderOmni();

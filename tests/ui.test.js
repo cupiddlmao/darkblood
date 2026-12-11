@@ -600,6 +600,16 @@ async function main() {
     check('the history dropdown filters on every keystroke', !!ggdList, JSON.stringify(ggdList));
     check('the best match is first', !!ggdList && ggdList.titles[0] === 'GGD Match',
       JSON.stringify(ggdList && ggdList.titles));
+    const overlayTarget = await waitTarget(cdpPort, 'omni-overlay.html');
+    check('address suggestions use a separate native view', !!overlayTarget);
+    if (overlayTarget) {
+      const dropdown = await connect(overlayTarget.webSocketDebuggerUrl);
+      try {
+        check('the native view paints the matching rows',
+          !!await waitFor(() => dropdown.eval(
+            "document.querySelector('.omni-item .t')?.textContent === 'GGD Match' && getComputedStyle(document.getElementById('omni')).display === 'flex'"), 3000));
+      } finally { dropdown.close(); }
+    }
 
     // The model refuses a plain write. Before the read-only title this changed
     // both the model and the strip, so the check fails on that behaviour.
@@ -686,8 +696,13 @@ async function main() {
       const border = parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth);
       const innerRight = p.right - parseFloat(cs.paddingRight) - parseFloat(cs.borderRightWidth);
       const rects = rows.map((r) => r.getBoundingClientRect());
+      const page = computePageRect();
+      el.classList.remove('open');
+      const pageWithoutList = computePageRect();
+      el.classList.add('open');
       return {
         rows: rows.length,
+        page, pageWithoutList,
         width: p.width, height: p.height, top: p.top, barWidth: bar.width, win: innerWidth, winH: innerHeight,
         rowHeights: rects.map((r) => r.height),
         pad, border,
@@ -701,6 +716,9 @@ async function main() {
         urlsInRows: rows.every((r) => r.querySelector('.u').parentElement === r.querySelector('.txt'))
       };
     })()`);
+    check('opening suggestions does not move or resize the page',
+      JSON.stringify(panelGeom.page) === JSON.stringify(panelGeom.pageWithoutList),
+      JSON.stringify({ open: panelGeom.page, closed: panelGeom.pageWithoutList }));
     const cap = Math.max(200, Math.min(720, panelGeom.win - 16));
     const wantW = Math.min(cap, Math.max(300, panelGeom.barWidth));
     check('the panel is as wide as the bar text area, capped',

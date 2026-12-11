@@ -38,7 +38,7 @@ const { saveShot } = require('./lib/screenshot.js');
 const { PROTON_PASS_ID, PROTON_VPN_ID, loadForSession, installPolyfill } = require('./lib/extensions.js');
 const { setupProxyBridge } = require('./lib/proxy-bridge.js');
 const { setupPermissionsBridge } = require('./lib/permissions-bridge.js');
-const { TabViewStore, FullscreenState, setOwner, ownerOf, isUserScriptUrl } = require('./lib/tabviews.js');
+const { TabViewStore, FullscreenState, setOwner, ownerOf, isUserScriptUrl, clampBounds } = require('./lib/tabviews.js');
 const { spawn } = require('child_process');
 trace('boot:requires-done');
 // electron-chrome-extensions touches guest webContents that may already be
@@ -2791,6 +2791,100 @@ const storeForSender = (event) => {
   const w = BrowserWindow.fromWebContents(event.sender);
   return w && !w.isDestroyed() ? tabStores.get(w.id) || null : null;
 };
+
+// A sibling native view can sit above a tab without changing its layout.
+const omniOverlays = new WeakMap();
+
+function getOmniOverlay(win) {
+  if (omniOverlays.has(win)) return omniOverlays.get(win);
+  const view = new WebContentsView({
+    webPreferences: {
+      preload: path.join(__dirname, 'lib', 'omni-overlay-preload.js'),
+      sandbox: true, contextIsolation: true, nodeIntegration: false
+    }
+  });
+  const wc = view.webContents;
+  const state = { view, wc, data: null, ready: false };
+  omniOverlays.set(win, state);
+  view.setBackgroundColor('#00000000');
+  view.setVisible(false);
+  wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+  wc.on('will-navigate', (event) => event.preventDefault());
+  wc.on('will-redirect', (event) => event.preventDefault());
+  wc.on('did-finish-load', () => {
+    state.ready = true;
+    if (state.data && !win.isDestroyed()) {
+      wc.send('omni-overlay:render', state.data);
+      view.setVisible(true);
+    }
+  });
+  wc.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || input.key !== 'Escape' || win.isDestroyed()) return;
+    event.preventDefault();
+    win.webContents.focus();
+    win.webContents.send('omni-overlay:dismiss');
+  });
+  win.on('blur', () => { if (state.data) win.webContents.send('omni-overlay:dismiss'); });
+  wc.on('blur', () => setImmediate(() => {
+    if (state.data && !win.isDestroyed() && !win.webContents.isFocused() && !wc.isFocused()) {
+      win.webContents.send('omni-overlay:dismiss');
+    }
+  }));
+  win.on('closed', () => { if (!wc.isDestroyed()) wc.close({ waitForBeforeUnload: false }); });
+  wc.loadFile(path.join(__dirname, 'lib', 'omni-overlay.html')).catch(() => {
+    if (!win.isDestroyed()) win.webContents.send('omni-overlay:dismiss');
+  });
+  return state;
+}
+
+ipcMain.on('omni-overlay:update', (event, req) => {
+  const win = storeForSender(event)?.win;
+  if (!win || win.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame) return;
+  if (!req) {
+    const state = omniOverlays.get(win);
+    if (state) { state.data = null; state.view.setVisible(false); }
+    return;
+  }
+  if (!Number.isSafeInteger(req.rev) || !Array.isArray(req.rows) || !req.rows.length) return;
+  const state = getOmniOverlay(win);
+  const [w, h] = win.getContentSize();
+  state.data = {
+    rev: req.rev,
+    rows: req.rows.slice(0, 8).map((row) => ({
+      title: String(row?.title || '').slice(0, 500),
+      address: String(row?.address || '').slice(0, 2048),
+      icon: row?.icon === '★' ? '★' : row?.icon === '◷' ? '◷' : '',
+      notice: row?.notice === true,
+      selected: row?.selected === true
+    }))
+  };
+  state.view.setBounds(clampBounds({
+    x: req.x, y: req.y, width: Math.min(Number(req.width) || 1, 720),
+    height: Math.min(Number(req.height) || 1, 420)
+  }, w, h));
+  // Adding the same view again raises it above tabs created since last use.
+  win.contentView.addChildView(state.view);
+  if (state.ready) {
+    state.wc.send('omni-overlay:render', state.data);
+    state.view.setVisible(true);
+  }
+});
+
+ipcMain.handle('omni-overlay:focused', (event) => {
+  const win = storeForSender(event)?.win;
+  const state = win && omniOverlays.get(win);
+  return !!(state?.data && !state.wc.isDestroyed() && state.wc.isFocused());
+});
+
+ipcMain.on('omni-overlay:pick', (event, req) => {
+  const win = BrowserWindow.getAllWindows().find((win) => omniOverlays.get(win)?.wc === event.sender);
+  const state = win && omniOverlays.get(win);
+  if (!state?.data || event.senderFrame !== event.sender.mainFrame || req?.rev !== state.data.rev ||
+      !Number.isInteger(req.index) || !state.data.rows[req.index] || state.data.rows[req.index].notice) return;
+  // Only the shell can choose a destination; the native panel sends a row index.
+  win.webContents.send('omni-overlay:picked', { rev: req.rev, index: req.index });
+});
+
 
 // Plain page area: a native menu, because shell HTML cannot paint above a view.
 function pageMenuTemplate(info, host) {
