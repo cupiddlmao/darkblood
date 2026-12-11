@@ -518,7 +518,9 @@ function injectIdentity(contents) {
   contents.executeJavaScript(CHROMEISH_HOOK + UA_HOOK, true).catch(() => {});
   try {
     const host = passkeyHost(contents.getURL());
-    contents.executeJavaScript(PASSKEY_HOOK(JSON.stringify(passkeyMap(host))), false).catch(() => {});
+    contents.executeJavaScript(
+      PASSKEY_HOOK(JSON.stringify(passkeyMap(host, passkeyCache || [])), !!passkeyCache),
+      false).catch(() => {});
   } catch {}
 }
 
@@ -980,16 +982,34 @@ const saveSettings = () => {
 };
 // what the settings page and the host renderer see: the stored values plus
 // the derived search template, so only main.js knows the engine URLs
+const STORE_MARK = 0x45;               // 'E'
 // Linux safeStorage silently falls back to a built-in key when no keyring is
 // running. The vault is still encrypted, but not with the OS keyring, so the
 // settings page must not claim protection that isn't there.
+//
+// This deliberately does NOT call canEncrypt(): the shell fetches settings at
+// every launch, and isEncryptionAvailable() opens KWallet. The vault's marker
+// plus the selected backend answer the warning's question without unlocking.
 const keyringStatus = () => {
   let backend = 'os';
   if (process.platform === 'linux') {
     try { backend = safeStorage.getSelectedStorageBackend() || 'unknown'; }
     catch { backend = 'unknown'; }
   }
-  return keyringState(canEncrypt(), backend);
+  let hasStore = false;
+  let encrypted = false;
+  try {
+    const buf = fs.readFileSync(DATA('passkeys.json'));
+    hasStore = true;
+    encrypted = !!(buf.length && buf[0] === STORE_MARK);
+  } catch {}
+  // No vault yet: a working backend will encrypt the first write, so do not
+  // warn about plaintext that does not exist. A plaintext vault below still
+  // reports itself as weak.
+  const strong = process.platform !== 'linux' ||
+    ['kwallet', 'kwallet5', 'kwallet6', 'gnome_libsecret'].includes(backend);
+  if (!hasStore && strong) encrypted = true;
+  return keyringState(encrypted, backend);
 };
 const settingsView = () => {
   const eng = SEARCH_ENGINES[settings.searchEngine] || SEARCH_ENGINES.ddg;
@@ -1136,7 +1156,6 @@ ipcMain.handle('cookies:import', (_e, file) => importCookies(file));
 // byte 'E' followed by the base64 ciphertext; plaintext JSON starts with '[' so
 // the two are always distinguishable. Without a keyring it stays plaintext.
 const PASSKEYS_FILE = () => DATA('passkeys.json');
-const STORE_MARK = 0x45;               // 'E'
 // safeStorage.isEncryptionAvailable() is deprecated in Electron 45: every
 // store write consulted it and earned a deprecation notice. There is no
 // non-async replacement (isAsyncEncryptionAvailable() would make every store
@@ -1242,10 +1261,12 @@ const writePasskeys = (list, opts = {}) => {
 
 // a plaintext store from an earlier version is upgraded once, in place
 function migratePasskeyStore() {
-  if (storeModeOnce() !== 'encrypted') return;
   let buf;
   try { buf = fs.readFileSync(PASSKEYS_FILE()); } catch { return; }
+  // An encrypted vault needs no migration, and asking the keyring here is what
+  // opened KWallet on every launch. Only a plaintext vault may touch it.
   if (!buf.length || buf[0] === STORE_MARK) return;
+  if (storeModeOnce() !== 'encrypted') return;
   const list = (() => { try { return JSON.parse(buf.toString('utf8')); } catch { return null; } })();
   if (!Array.isArray(list)) return;
   try {
@@ -1323,8 +1344,11 @@ async function harvestPasskeys(state) {
     ({ credentials } = await wc.debugger.sendCommand(
       'WebAuthn.getCredentials', { authenticatorId: state.authenticatorId }));
   } catch (e) { console.log('[passkey] getCredentials:', e.message); return []; }
+  // Nothing was created in this tab, so there is nothing to merge: do not read
+  // (and decrypt) the vault on ordinary navigations.
+  if (!credentials || !credentials.length) return [];
   let stored;
-  try { stored = readPasskeys(); }
+  try { stored = readPasskeysCached(); }
   catch (e) {
     // never merge into a vault that could not be read: the write would replace
     // the encrypted file with only the freshly harvested entries
@@ -1443,8 +1467,8 @@ async function addCredentialTo(state, p, opts = {}) {
 // a fresh authenticator has no credentials: replay the ones we saved
 async function restorePasskeys(state) {
   let list;
-  try { list = readPasskeys(); }
-  catch (e) { console.log('[passkey] restore skipped, vault unreadable:', e.message); return; }
+  try { list = readPasskeysCached(); }
+  catch (e) { console.log('[passkey] restore skipped, vault unreadable:', e.message); return false; }
   // newest first, so the credential a site would offer by default is the most
   // recent one for that account
   const ordered = list.slice().sort((a, b) => (b.created || 0) - (a.created || 0));
@@ -1462,6 +1486,7 @@ async function restorePasskeys(state) {
     console.log('[passkey] restored', ok + '/' + list.length, 'passkey(s) —',
       discoverable, 'discoverable,', allowListOnly, 'by allow-list');
   }
+  return true;
 }
 
 async function attachAuthenticator(wc) {
@@ -1489,7 +1514,8 @@ async function attachAuthenticator(wc) {
     authenticators.set(wc.id, state);
     console.log('[passkey] attached', wc.id, authenticatorId);
     trace('passkey:attach-core ' + (process.uptime() * 1000 - tAttach).toFixed(1) + 'ms');
-    await restorePasskeys(state);
+    // Credentials are restored lazily, on the first get() this tab makes:
+    // decrypting the vault here is what prompted for KWallet on every load.
     return state;
   } catch (e) {
     console.log('[passkey] virtual authenticator:', e.message);
@@ -1520,17 +1546,12 @@ ipcMain.handle('passkey:list', () => readPasskeys().map(publicPasskey));
 // get() work (Electron's WebAuthn delegate refuses an empty allowCredentials)
 const toB64u = (b64) => String(b64 || '')
   .split('+').join('-').split('/').join('_').replace(/=+$/, '');
-const passkeyMap = (host) => {
+const passkeyMap = (host, list) => {
   const map = {};
   // never hand the whole vault to a page: only rpIds that can actually answer
   // a get() from this hostname. No host means no map.
   const h = String(host || '').toLowerCase();
-  if (!h) return map;
-  let list;
-  // runs for every page that is about to load: a vault problem must not break
-  // identity injection, but it must be visible in the log
-  try { list = readPasskeysCached(); }
-  catch (e) { console.log('[passkey] map skipped, vault unreadable:', e.message); return map; }
+  if (!h || !Array.isArray(list)) return map;
   // Only the discoverable credential of each account is offered here. The hook
   // uses this map for exactly one thing: a get() whose allowCredentials is
   // EMPTY (the site's usernameless flow). An assertion from a discoverable
@@ -1553,7 +1574,42 @@ const passkeyMap = (host) => {
   }
   return map;
 };
-ipcMain.handle('passkey:map', (_e, host) => passkeyMap(host));
+// inject only what is already decrypted: page loads must not touch the vault
+ipcMain.handle('passkey:map', (_e, host) => passkeyMap(host, passkeyCache || []));
+
+// One decrypt per tab, and only when that tab actually asks for a passkey.
+const passkeyLoads = new Map();
+function loadPasskeysFor(contents) {
+  if (!contents || contents.isDestroyed()) return Promise.resolve();
+  // The page supplies the console message, so its text is not trusted to pick
+  // the map: use the tab's real URL, exactly like the eager injection did.
+  const host = passkeyHost(contents.getURL());
+  const id = contents.id;
+  const resume = () => {
+    try { contents.executeJavaScript('window.__dbPkResume && window.__dbPkResume()', false).catch(() => {}); } catch {}
+  };
+  if (privateSession && contents.session === privateSession) {
+    resume();                       // private tabs never restore the shared vault
+    return Promise.resolve();
+  }
+  if (passkeyLoads.has(id)) return passkeyLoads.get(id);
+  const p = (async () => {
+    try {
+      const state = authenticators.get(id);
+      if (state && !state.restored) state.restored = (await restorePasskeys(state)) === true;
+    } catch (e) {
+      console.log('[passkey] lazy load:', e.message);
+    }
+    if (contents.isDestroyed()) return;
+    try {
+      await contents.executeJavaScript(
+        PASSKEY_HOOK(JSON.stringify(passkeyMap(host, passkeyCache || [])), true), false);
+    } catch (e) { console.log('[passkey] lazy inject:', e.message); }
+    resume();
+  })().finally(() => passkeyLoads.delete(id));
+  passkeyLoads.set(id, p);
+  return p;
+}
 ipcMain.handle('passkey:refresh', async () => {
   // harvest every live tab's authenticator, not just the active one: the
   // settings page itself is a webview, so "active tab" is never the login tab
@@ -3463,6 +3519,11 @@ function wireGuest(contents, opts = {}) {
     // Page console output is attacker-controlled, so it is never shown as
     // browser chrome. The passkey hook's note is only a harvest hint: a forged
     // one can at most make us read this tab's own authenticator.
+    // First get() on a page: decrypt the vault and give the hook its map.
+    if (msg.indexOf('__db-pk-load') === 0) {
+      loadPasskeysFor(contents);
+      return;
+    }
     if (msg.indexOf('__db-passkey-used') !== 0) return;
     const rest = msg.slice('__db-passkey-used'.length).trim();
     const kind = rest.split(' ')[0];

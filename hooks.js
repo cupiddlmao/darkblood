@@ -91,9 +91,10 @@ const CHROMEISH_HOOK = `(() => {
 // profile's credential ids per rpId, so the hook hands them over as an allow
 // list. Nothing is faked: the assertion still comes from the virtual
 // authenticator, this only fills in which credentials to ask it for.
-const PASSKEY_HOOK = (mapJson) => `(() => {
+const PASSKEY_HOOK = (mapJson, loaded) => `(() => {
   if (!window.navigator || !navigator.credentials) return;
   window.__dbPkMap = ${mapJson};
+  if (${loaded ? 'true' : 'false'}) window.__dbPkLoaded = true;
   if (window.__dbPkHooked) return;
   window.__dbPkHooked = true;
   const toBytes = (s) => {
@@ -116,7 +117,7 @@ const PASSKEY_HOOK = (mapJson) => `(() => {
   const container = navigator.credentials;
   const origGet = container.get.bind(container);
   const origCreate = container.create.bind(container);
-  container.get = function (options) {
+  const runGet = (options) => {
     let label = '';
     let opts = options;
     try {
@@ -136,6 +137,26 @@ const PASSKEY_HOOK = (mapJson) => `(() => {
     } catch (e) {}
     const p = origGet(opts);
     return p && typeof p.then === 'function' ? p.then((r) => { used(label, 'get'); return r; }) : p;
+  };
+  // The vault is not decrypted for page loads. A get() that arrives before it
+  // is available waits here; main reads the vault once, fills __dbPkMap and
+  // calls __dbPkResume(). All queued gets then run with the fresh map.
+  container.get = function (options) {
+    if (window.__dbPkLoaded) return runGet(options);
+    const waiters = window.__dbPkWaiters || (window.__dbPkWaiters = []);
+    return new Promise((resolve, reject) => {
+      waiters.push({ options, resolve, reject });
+      if (waiters.length > 1) return;
+      window.__dbPkResume = () => {
+        window.__dbPkLoaded = true;
+        const queued = window.__dbPkWaiters || [];
+        window.__dbPkWaiters = [];
+        for (const w of queued) {
+          try { w.resolve(runGet(w.options)); } catch (e) { w.reject(e); }
+        }
+      };
+      try { console.log('__db-pk-load ' + ((options && options.publicKey && options.publicKey.rpId) || location.hostname)); } catch (e) {}
+    });
   };
   container.create = function (options) {
     let label = location.hostname;
