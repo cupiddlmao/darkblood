@@ -110,7 +110,10 @@ check('basic_text is reported as unprotected', keyringState(true, 'basic_text').
 check('a real keyring is not flagged', !keyringState(true, 'gnome_libsecret').weak &&
   !keyringState(true, 'kwallet6').weak);
 check('plaintext is reported as unprotected', keyringState(false, 'os').weak);
-check('an unknown backend is not trusted', keyringState(true, 'unknown').weak);
+check('an encrypted marker does not prove OS keyring protection',
+  keyringState(true, 'unknown').weak && keyringState(true, 'unknown').encrypted === true);
+check('an unreadable vault is shown as unverified rather than plaintext',
+  keyringState(null, 'unknown').weak && keyringState(null, 'unknown').encrypted === null);
 
 if (fail) {
   console.log('\n' + fail + ' check(s) failed');

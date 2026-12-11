@@ -1013,23 +1013,15 @@ const saveSettings = () => {
 // what the settings page and the host renderer see: the stored values plus
 // the derived search template, so only main.js knows the engine URLs
 const STORE_MARK = 0x45;               // 'E'
-// Linux safeStorage silently falls back to a built-in key when no keyring is
-// running. The vault is still encrypted, but not with the OS keyring, so the
-// settings page must not claim protection that isn't there.
-//
-// Do NOT consult safeStorage here. The shell fetches settings at every launch,
-// and on Electron 44 even getSelectedStorageBackend() initialises OSCrypt and
-// opens KWallet. The vault marker is enough to warn about a plaintext vault;
-// a missing vault has nothing to warn about.
+// The shell loads Settings at launch, and probing safeStorage on Electron 44
+// can open KWallet. A format marker shows encryption, not which key protected it.
 const keyringStatus = () => {
-  let hasStore = false;
-  let encrypted = false;
   try {
     const buf = fs.readFileSync(DATA('passkeys.json'));
-    hasStore = true;
-    encrypted = !!(buf.length && buf[0] === STORE_MARK);
-  } catch {}
-  return keyringState(!hasStore || encrypted, 'os');
+    return keyringState(buf[0] === STORE_MARK, 'unknown');
+  } catch (error) {
+    return error.code === 'ENOENT' ? null : keyringState(null, 'unknown');
+  }
 };
 const settingsView = () => {
   const eng = SEARCH_ENGINES[settings.searchEngine] || SEARCH_ENGINES.ddg;

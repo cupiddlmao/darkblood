@@ -172,7 +172,7 @@
   <div id="us-list"></div>
 
   <div class="field warn" id="keyring-warn" hidden>
-    <div class="lbl"><b>Passkey keys are not protected by a keyring</b><small id="keyring-detail"></small></div>
+    <div class="lbl"><b id="keyring-title">Passkey protection is unverified</b><small id="keyring-detail"></small></div>
   </div>
 
   <div class="field" style="margin-top: 22px">
@@ -362,11 +362,13 @@
     const k = v.keyring;
     $('keyring-warn').hidden = !(k && k.weak);
     if (k && k.weak) {
-      $('keyring-detail').textContent = k.encrypted
-        ? 'This desktop has no usable keyring (backend: ' + (k.backend || 'unknown') +
-          '), so the vault uses a built-in key. Install gnome-keyring or KWallet to protect it.'
-        : 'No OS keyring is available, so the passkey vault is stored in plaintext. ' +
-          'Install gnome-keyring or KWallet to encrypt it with your login.';
+      $('keyring-title').textContent = k.encrypted === false
+        ? 'Passkey vault is stored in plaintext' : 'Passkey protection is unverified';
+      $('keyring-detail').textContent = k.encrypted === false
+        ? 'The vault is not encrypted. A desktop keyring such as KWallet or GNOME Keyring is recommended.'
+        : k.encrypted === null
+          ? 'Darkblood could not read the vault file to check its format.'
+          : 'The vault is encrypted, but its file format cannot tell whether it used your desktop keyring or a built-in fallback key.';
     }
     document.documentElement.style.setProperty('--red', v.accent || '#eb6f92');
   }
