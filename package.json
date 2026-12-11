@@ -1,6 +1,6 @@
 {
   "name": "darkblood",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "A small, opinionated Electron browser for Linux — real ad blocking, built-in passkeys, userscripts",
   "main": "main.js",
   "scripts": {

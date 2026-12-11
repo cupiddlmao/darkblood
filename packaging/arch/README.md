@@ -11,13 +11,14 @@ From a checkout of the repository:
     cd packaging/arch
     makepkg -si
 
-This downloads the `v${pkgver}` source archive from GitHub, so it works from
-any clone of the repo. `makepkg -si` asks for the sudo password and installs
-the package with pacman. To install the finished package on another machine
-instead:
+This fetches the pinned source asset from the GitHub release. For a private
+release, download the asset with an authenticated GitHub account and place
+`darkblood-<version>.tar.gz` next to the PKGBUILD first. The recipe verifies
+its SHA-256 either way. `makepkg -si` builds and installs with pacman. To
+install a finished package on another machine:
 
-    scp darkblood-0.2.3-1-any.pkg.tar.zst friend@host:/tmp/
-    ssh friend@host 'sudo pacman -U /tmp/darkblood-0.2.3-1-any.pkg.tar.zst'
+    scp darkblood-0.2.7-1-any.pkg.tar.zst friend@host:/tmp/
+    ssh friend@host 'sudo pacman -U /tmp/darkblood-0.2.7-1-any.pkg.tar.zst'
 
 The `electron44` dependency is pulled from the official repositories
 automatically.
@@ -45,14 +46,22 @@ removed.
 
 ## Releasing a new version
 
-1. Bump `version` in `package.json`. The settings page reads the running
-   version from there.
-2. Bump `pkgver` in `PKGBUILD` to match and set `pkgrel=1`.
-3. Tag `vX.Y.Z` and push the tag.
-4. Publish a GitHub release for that tag. The "Check for updates" button in
-   the settings page compares the installed version against the latest
-   release, so a release has to exist for the check to find anything.
-5. Run `updpkgsums` to fill in the checksums.
+1. Bump the version in `package.json` and the root entries in
+   `package-lock.json`. Commit the application sources.
+2. From that commit, create the exact archive that will be uploaded:
+   `git archive --format=tar.gz --prefix=darkblood-X.Y.Z/ HEAD > darkblood-X.Y.Z.tar.gz`.
+   Keep this asset; do not substitute GitHub's automatically generated
+   source tarball.
+3. Bump `pkgver` in PKGBUILD, set `pkgrel=1`, and record the archive's SHA-256
+   from `sha256sum`. Put the archive beside the recipe and run `makepkg`
+   (without `-i`). Verify the staged package and smoke-test it with Electron 44.
+4. Commit the recipe. After release approval, tag that recipe commit
+   `vX.Y.Z` and attach the unchanged archive and built Arch package to the
+   GitHub release. Settings checks the latest published release for updates.
+
+The source asset is built before recording its own hash, so the published
+recipe can pin the source without a circular checksum.
+
 
 ## Note on the Electron runtime
 
