@@ -31,6 +31,7 @@ const { PromptBook } = require('./lib/permission-prompt.js');
 const { keyringState } = require('./lib/keyring.js');
 const { readCapped } = require('./lib/read-capped.js');
 const { isGoogleUrl } = require('./lib/google-host.js');
+const { search: omniSearch } = require('./lib/omni.js');
 const { createMediaSleepTracker } = require('./lib/media-sleep.js');
 const { openInMpv, isMpvUrl, isVideoFileUrl, usableVideoAddress, copyableVideoAddress } = require('./lib/mpv.js');
 const { saveShot } = require('./lib/screenshot.js');
@@ -1798,8 +1799,6 @@ let bookmarks = readJson('bookmarks.json', []);   // [{url, title, ts, scrollY}]
 let history  = readJson('history.json', []);      // [{url, title, ts}], newest last
 trace('io:bookmarks+history-read ' + (process.uptime() * 1000 - tStore).toFixed(1) + 'ms b=' + bookmarks.length + ' h=' + history.length);
 
-const normUrl = (u) => u.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '');
-
 ipcMain.handle('bookmark:toggle', (_e, url, title, scrollY) => {
   const i = bookmarks.findIndex((b) => b.url === url);
   if (i >= 0) bookmarks.splice(i, 1);
@@ -1890,25 +1889,9 @@ ipcMain.handle('history:clear', () => {
   return history;
 });
 
-// omni-box suggestions: bookmarks first, then history by recency, then web search
-ipcMain.handle('omni:suggest', (_e, q) => {
-  q = q.trim().toLowerCase();
-  if (!q) return [];
-  const out = [];
-  for (const b of bookmarks) {
-    if ((b.title + ' ' + normUrl(b.url)).toLowerCase().includes(q))
-      out.push({ type: 'bookmark', url: b.url, title: b.title });
-  }
-  const seen = new Set(out.map((o) => o.url));
-  for (let i = history.length - 1; i >= 0 && out.length < 8; i--) {
-    const h = history[i];
-    if (!seen.has(h.url) && (h.title + ' ' + normUrl(h.url)).toLowerCase().includes(q)) {
-      seen.add(h.url);
-      out.push({ type: 'history', url: h.url, title: h.title });
-    }
-  }
-  return out;
-});
+// URL bar suggestions: history and bookmarks filtered and ranked on every
+// keystroke by lib/omni.js. An empty query is the recent history list.
+ipcMain.handle('omni:suggest', (_e, q) => omniSearch(history, bookmarks, q));
 
 // ---------- userscripts (built-in manager — no Tampermonkey needed) ----------
 // A script is { id, name, enabled, matches: [pattern], code }. Patterns are

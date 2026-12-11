@@ -203,6 +203,16 @@ function createTab(url = NEW_TAB, opts = {}) {
   return tab;
 }
 
+// A tab's title comes from its page and from nowhere else. The address bar and
+// its suggestion list never write this field, so typing can never rename a tab.
+// A page title event (or a restored/closed tab) is the only writer.
+function applyPageTitle(tab, title) {
+  if (!tab || typeof title !== 'string' || title === tab.title) return false;
+  tab.title = title;
+  renderTabs();
+  return true;
+}
+
 // build + wire a webview for a tab (also used to wake a sleeping tab)
 function attachWebview(tab, url, opts = {}) {
   // a .user.js opened in a new tab (target=_blank or a restored tab) must ask
@@ -225,9 +235,8 @@ function attachWebview(tab, url, opts = {}) {
     }
   });
   webview.addEventListener('page-title-updated', (e) => {
-    const changed = e.title !== tab.title;
-    tab.title = e.title;
-    renderTabs();
+    // the page owns the title; nothing typed in the address bar reaches it
+    const changed = applyPageTitle(tab, e.title);
     // the navigation committed before this title was known, so the history
     // entry it added carries the previous page's title; name it now
     if (changed && tab.url && e.title) {
@@ -1326,15 +1335,41 @@ $('win-max').addEventListener('click', () => window.darkblood.win('maximize'));
 $('win-close').addEventListener('click', () => window.darkblood.win('close'));
 
 $('url').addEventListener('keydown', (e) => {
-  if (omni.classList.contains('open') && omniItems.length) {
-    if (e.key === 'ArrowDown') { e.preventDefault(); omniSel = (omniSel + 1) % omniItems.length; renderOmni(); return; }
-    if (e.key === 'ArrowUp') { e.preventDefault(); omniSel = (omniSel - 1 + omniItems.length) % omniItems.length; renderOmni(); return; }
+  const real = omniItems.length && !omniItems[0].notice;
+  if (omni.classList.contains('open') && real) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      omniSel = omniSel < 0 ? 0 : (omniSel + 1) % omniItems.length;
+      renderOmni();
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      omniSel = omniSel < 0 ? omniItems.length - 1 : (omniSel - 1 + omniItems.length) % omniItems.length;
+      renderOmni();
+      return;
+    }
     if (e.key === 'Enter' && omniSel >= 0) { e.preventDefault(); pick(omniItems[omniSel]); return; }
   }
-  if (e.key === 'Enter') { omniGen++; clearTimeout(omniT); omniItems = []; hideOmni(); navigate($('url').value); }
-  if (e.key === 'Escape') { hideOmni(); $('url').blur(); tabs.find((x) => x.id === active)?.webview.focus(); }
+  if (e.key === 'Enter') { omniGen++; omniItems = []; hideOmni(); navigate($('url').value); }
+  if (e.key === 'Escape') {
+    // closing the list must not throw the keyboard back into the page: the
+    // user is still editing the address he typed
+    if (omni.classList.contains('open')) { e.preventDefault(); hideOmni(); $('url').focus(); return; }
+    hideOmni();
+    $('url').blur();
+    tabs.find((x) => x.id === active)?.webview.focus();
+  }
 });
-$('url').addEventListener('focus', () => $('url').select());
+$('url').addEventListener('focus', () => {
+  $('url').select();
+  // An empty address has nothing to filter against, so show what was visited
+  // recently. A real URL stays quiet until the user types over the selection.
+  if (!$('url').value.trim()) {
+    const gen = ++omniGen;
+    askOmni('', gen);
+  }
+});
 
 function runShortcut(act) {
   if (act === 't') createTab();
@@ -3128,9 +3163,9 @@ $('btn-private').addEventListener('click', () => window.darkblood.newPrivateWind
 
 const omni = $('omni');
 const normHost = (u) => u.replace(/^https?:\/\/(www\.)?/, '').slice(0, 40);
-let omniItems = [], omniSel = -1, omniT = null;
-// bumping this invalidates in-flight debounced suggestions so they can't
-// re-open the dropdown after Enter/blur/navigation already closed it
+let omniItems = [], omniSel = -1;
+// bumping this invalidates in-flight suggestions so they can't re-open the
+// dropdown after Enter/blur/navigation already closed it
 let omniGen = 0;
 
 function hideOmni() {
@@ -3151,6 +3186,16 @@ function omniNotice(text) {
   omniItems = [{ notice: text }];
   omniSel = -1;
   renderOmni();
+}
+
+// True when a row still answers the text in the bar. Main ranks and filters
+// too, but this runs in the same frame as the keystroke, so a row from the
+// previous query can never stay on screen while the new answer is on its way.
+function omniMatches(it, q) {
+  if (it.notice) return false;
+  const needle = q.trim().toLowerCase();
+  if (!needle) return true;
+  return ((it.title || '') + ' ' + (it.url || '')).toLowerCase().includes(needle);
 }
 
 function renderOmni() {
@@ -3178,19 +3223,27 @@ function renderOmni() {
   }));
 }
 
+// Ask main for the ranked list. No timer: every keystroke asks at once and only
+// the newest answer is drawn (omniGen drops the rest).
+async function askOmni(q, gen) {
+  let items = [];
+  try { items = (await window.darkblood.omniSuggest(q.trim())) || []; } catch { items = []; }
+  if (gen !== omniGen) return;
+  omniItems = items.filter((it) => omniMatches(it, q));
+  omniSel = -1;
+  renderOmni();
+}
+
 $('url').addEventListener('input', () => {
-  clearTimeout(omniT);
+  const q = $('url').value;
   const gen = ++omniGen;
-  omniT = setTimeout(async () => {
-    const q = $('url').value;
-    if (!q.trim()) { omniItems = []; renderOmni(); return; }
-    omniItems = await window.darkblood.omniSuggest(q);
-    omniSel = -1;
-    if (gen !== omniGen) return;   // Enter/blur/nav happened while we were fetching
-    renderOmni();
-  }, 120);
+  // Narrow what is already on screen before the new answer arrives.
+  omniItems = omniItems.filter((it) => omniMatches(it, q));
+  omniSel = -1;
+  if (omniItems.length) renderOmni(); else hideOmni();
+  askOmni(q, gen);
 });
-// clicking into the page (webview steals focus) closes the dropdown
+// clicking into the page (the native view steals focus) closes the dropdown
 $('url').addEventListener('blur', () => { omniGen++; hideOmni(); });
 
 // ---------- session save/restore ----------

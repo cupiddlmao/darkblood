@@ -444,6 +444,91 @@ async function main() {
     check('test page opens', !!titled);
     if (!titled) throw new Error('test page did not open');
 
+    // ---------- URL bar history dropdown ----------
+    // The reported bug kept the whole history on screen after typing. The rows
+    // must be only the matches, ranked, and the tab title must stay the page's.
+    await shell.eval(`
+      window.darkblood.historyAdd('https://filter.test/ggd-match', 'GGD Match');
+      window.darkblood.historyAdd('https://filter.test/ggd-second', 'A second GGD');
+      window.darkblood.historyAdd('https://filter.test/other', 'No relation');
+      window.darkblood.historyAdd('http://127.0.0.1:${srvPort}/tall.html', 'Tall Page');
+      'ok'`);
+    await sleep(350);
+    const omniState = async () => shell.eval(`(() => {
+      const rows = [...document.querySelectorAll('#omni .omni-item')];
+      return {
+        open: document.getElementById('omni').classList.contains('open'),
+        titles: rows.map((r) => { const t = r.querySelector('.t'); return t ? t.textContent : r.textContent; }),
+        sel: rows.findIndex((r) => r.classList.contains('sel')),
+        focus: document.activeElement ? document.activeElement.id : '',
+        tabTitle: (tabs.find((t) => t.id === active) || {}).title || '',
+        stripTitle: (() => { const n = document.querySelector('#tabs .tab.active .title'); return n ? n.textContent : ''; })(),
+        value: document.getElementById('url').value
+      };
+    })()`);
+    const typeAddress = (text) => shell.eval(`(() => {
+      const i = document.getElementById('url');
+      i.focus();
+      i.value = ${JSON.stringify(text)};
+      i.dispatchEvent(new Event('input', { bubbles: true }));
+      return { titles: [...document.querySelectorAll('#omni .omni-item .t')].map((n) => n.textContent) };
+    })()`);
+
+    await typeAddress('g');
+    const gList = await waitFor(async () => {
+      const s = await omniState();
+      return s.open && s.titles.length > 2 ? s : null;
+    }, 3000);
+    check('the history dropdown opens while typing', !!gList, JSON.stringify(gList && gList.titles));
+    const immediate = await typeAddress('ggd');
+    check('a new keystroke drops the previous query\'s rows at once',
+      immediate.titles.every((t) => /ggd/i.test(t)), JSON.stringify(immediate.titles));
+    const ggdList = await waitFor(async () => {
+      const s = await omniState();
+      return s.titles.length === 2 && s.titles.every((t) => /ggd/i.test(t)) ? s : null;
+    }, 3000);
+    check('the history dropdown filters on every keystroke', !!ggdList, JSON.stringify(ggdList));
+    check('the best match is first', !!ggdList && ggdList.titles[0] === 'GGD Match',
+      JSON.stringify(ggdList && ggdList.titles));
+    check('typing never renames the tab',
+      !!gList && gList.tabTitle === 'UI Test Page' && gList.stripTitle === 'UI Test Page' &&
+        !!ggdList && ggdList.tabTitle === 'UI Test Page' && ggdList.stripTitle === 'UI Test Page',
+      JSON.stringify({ g: gList && gList.tabTitle, list: ggdList && ggdList.tabTitle,
+        strip: ggdList && ggdList.stripTitle }));
+
+    await shell.eval("(() => { const i = document.getElementById('url'); i.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })); return 'ok'; })()");
+    const firstSel = await omniState();
+    check('ArrowDown selects the best match', firstSel.sel === 0 && firstSel.titles[0] === 'GGD Match',
+      JSON.stringify(firstSel));
+
+    await shell.eval("(() => { const i = document.getElementById('url'); i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); return 'ok'; })()");
+    const esc = await omniState();
+    check('Escape closes the list and keeps focus in the address bar',
+      !esc.open && esc.focus === 'url' && esc.tabTitle === 'UI Test Page', JSON.stringify(esc));
+
+    await typeAddress('');
+    const recent = await waitFor(async () => {
+      const s = await omniState();
+      return s.open && s.titles.length > 2 ? s : null;
+    }, 3000);
+    check('an empty address shows recent history', !!recent, JSON.stringify(recent && recent.titles));
+
+    await typeAddress('tall');
+    const tallRow = await waitFor(async () => {
+      const s = await omniState();
+      return s.open && s.titles.includes('Tall Page') ? s : null;
+    }, 3000);
+    check('a title match is offered', !!tallRow, JSON.stringify(tallRow && tallRow.titles));
+    await shell.eval("(() => { const i = document.getElementById('url'); i.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })); i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); return 'ok'; })()");
+    const opened = await waitFor(async () => {
+      const s = await shell.eval("(() => { const t = tabs.find((x) => x.id === active) || {}; return { url: t.url || '', title: t.title || '' }; })()");
+      return s && /tall\.html/.test(s.url) ? s : null;
+    }, 8000);
+    check('Enter opens the selected row', !!opened, JSON.stringify(opened));
+    await shell.eval(`navigate('http://127.0.0.1:${srvPort}/page.html').then(() => 'ok')`);
+    await waitFor(async () =>
+      (await shell.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'UI Test Page', 8000);
+
     // ---------- find in page (through the tab view) ----------
     await shell.eval("openFind(); 'ok'");
     check('find bar opens', !!await shell.eval("document.getElementById('findbar').classList.contains('open')"));
