@@ -10,7 +10,8 @@ const path = require('path');
 const { startProxy } = require('./proxy-server.js');
 
 const ROOT = path.join(__dirname, '..');
-const electron = require('electron');
+const launcher = process.env.DB_TEST_LAUNCHER;
+const electron = launcher || require('electron');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let fail = 0;
 const check = (name, cond, extra) => {
@@ -268,9 +269,10 @@ async function main() {
   };
   delete env.ELECTRON_RUN_AS_NODE;
   const app = spawn(electron, [
-    '--ozone-platform=headless', '--disable-gpu', '--autoplay-policy=no-user-gesture-required',
+    ...(process.env.DB_TEST_NATIVE ? [] : ['--ozone-platform=headless']),
+    '--disable-gpu', '--autoplay-policy=no-user-gesture-required',
     '--host-resolver-rules=MAP proxy-test.test 127.0.0.1', '--ignore-certificate-errors',
-    `--remote-debugging-port=${cdpPort}`, ROOT
+    `--remote-debugging-port=${cdpPort}`, ...(launcher ? [] : [ROOT])
   ], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   app.stdout.on('data', (d) => { log += d; });
   app.stderr.on('data', (d) => { log += d; });
@@ -342,6 +344,9 @@ async function main() {
       } finally {
         secondZoom.close();
         await shell.eval("requestClose(active); 'ok'");
+        // The tab-close animation settles asynchronously; do not use the destroyed view.
+        const original = await waitFor(() => shell.eval(`tabs.find((t) => t.id === active)?.url === ${JSON.stringify(zoomUrl)}`));
+        if (!original) throw new Error('original zoom tab did not become active');
       }
     } finally { pageZoom.close(); }
 
@@ -1840,7 +1845,7 @@ async function main() {
     try { dl && dl.close(); } catch {}
     try { app.kill('SIGTERM'); } catch {}
     await sleep(800);
-    try { if (!app.killed) app.kill('SIGKILL'); } catch {}
+    try { if (app.exitCode === null && app.signalCode === null) app.kill('SIGKILL'); } catch {}
     try { if (localProxy) await localProxy.close(); } catch {}
     try { if (tlsProxy) await tlsProxy.close(); } catch {}
     await new Promise((r) => server.close(r));

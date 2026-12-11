@@ -34,9 +34,9 @@ started from a terminal with `darkblood`.
 | `darkblood.desktop` | the application menu entry |
 | `darkblood.svg` | the icon |
 
-The launcher picks the newest `/usr/bin/electron*` it finds, because Arch ships
-each Electron major under its own name (`electron44`, `electron43`, ...) and
-the `electron` meta package follows the newest stable release.
+The launcher uses `/usr/bin/electron44`, the same runtime declared by
+the package. Other installed Electron versions do not change what Darkblood
+uses. When changing majors, update the launcher and PKGBUILD together.
 
 The app itself lives in `/usr/lib/darkblood`. Its profile — history,
 bookmarks, cookies, the encrypted passkey vault — stays in
