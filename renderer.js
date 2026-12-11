@@ -189,7 +189,15 @@ window.darkblood?.onExtCreateTab?.((url, handoff, reqId) => {
 
 function createTab(url = NEW_TAB, opts = {}) {
   const id = ++nextId;
-  const tab = { id, webview: null, title: opts.title || 'New Tab', url: '', created: Date.now(), pinned: !!opts.pinned };
+  // A tab's title is page state, not address-bar state. Keep it read-only so a
+  // stray `tab.title = <typed text>` can never rename the tab; only the page's
+  // title event (or a restored/closed tab) calls setTitle.
+  let pageTitle = opts.title || 'New Tab';
+  const tab = { id, webview: null, url: '', created: Date.now(), pinned: !!opts.pinned };
+  Object.defineProperty(tab, 'title', { enumerable: true, get: () => pageTitle });
+  Object.defineProperty(tab, 'setTitle', {
+    value: (title) => { if (typeof title === 'string') pageTitle = title; }
+  });
   // pinned tabs always live at the front of the strip; everything else goes
   // where it was asked for (session restore, duplicate, reopen)
   const pinnedCount = tabs.filter((t) => t.pinned).length;
@@ -208,7 +216,7 @@ function createTab(url = NEW_TAB, opts = {}) {
 // A page title event (or a restored/closed tab) is the only writer.
 function applyPageTitle(tab, title) {
   if (!tab || typeof title !== 'string' || title === tab.title) return false;
-  tab.title = title;
+  tab.setTitle(title);
   renderTabs();
   return true;
 }
@@ -1098,10 +1106,9 @@ function requestClose(id) {
 function reopenClosed() {
   const c = closedTabs.pop();
   if (!c) return;
-  const tab = createTab(c.url, {
+  createTab(c.url, {
     index: Math.min(c.index, tabs.length), pinned: c.pinned, title: c.title
   });
-  if (c.title) { tab.title = c.title; renderTabs(); }
 }
 
 function togglePin(tab) {

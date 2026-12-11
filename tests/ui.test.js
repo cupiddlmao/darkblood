@@ -87,19 +87,27 @@ function connect(wsUrl) {
     const ws = new WebSocket(wsUrl);
     let seq = 0;
     const pending = new Map();
-    ws.onopen = () => resolve({
-      eval(expression) {
-        return new Promise((res, rej) => {
-          const id = ++seq;
-          pending.set(id, { res, rej });
-          ws.send(JSON.stringify({
-            id, method: 'Runtime.evaluate',
-            params: { expression, returnByValue: true, awaitPromise: true, userGesture: true }
-          }));
-        });
-      },
-      close() { try { ws.close(); } catch {} }
-    });
+    ws.onopen = () => {
+      const send = (method, params) => new Promise((res, rej) => {
+        const id = ++seq;
+        pending.set(id, { res, rej });
+        ws.send(JSON.stringify({ id, method, params: params || {} }));
+      });
+      resolve({
+        send,
+        eval(expression) {
+          return send('Runtime.evaluate', {
+            expression, returnByValue: true, awaitPromise: true, userGesture: true
+          }).then((r) => {
+            if (r && r.exceptionDetails) {
+              throw new Error(r.exceptionDetails.exception?.description || 'page exception');
+            }
+            return r && r.result ? r.result.value : undefined;
+          });
+        },
+        close() { try { ws.close(); } catch {} }
+      });
+    };
     ws.onerror = () => reject(new Error('CDP socket failed'));
     ws.onmessage = (ev) => {
       let m;
@@ -108,10 +116,7 @@ function connect(wsUrl) {
       if (!p) return;
       pending.delete(m.id);
       if (m.error) return p.rej(new Error(m.error.message));
-      if (m.result && m.result.exceptionDetails) {
-        return p.rej(new Error(m.result.exceptionDetails.exception?.description || 'page exception'));
-      }
-      p.res(m.result && m.result.result ? m.result.result.value : undefined);
+      p.res(m.result);
     };
   });
 }
@@ -466,23 +471,44 @@ async function main() {
         value: document.getElementById('url').value
       };
     })()`);
-    const typeAddress = (text) => shell.eval(`(() => {
-      const i = document.getElementById('url');
-      i.focus();
-      i.value = ${JSON.stringify(text)};
-      i.dispatchEvent(new Event('input', { bubbles: true }));
-      return { titles: [...document.querySelectorAll('#omni .omni-item .t')].map((n) => n.textContent) };
-    })()`);
+    // Real key events, as a person types. Synthetic input events can hide a
+    // keydown path; these go through the address bar's actual listeners.
+    const press = async (key, opts = {}) => {
+      const base = {
+        key, code: opts.code || key,
+        windowsVirtualKeyCode: opts.vk, nativeVirtualKeyCode: opts.vk
+      };
+      if (opts.text) base.text = opts.text;
+      await shell.send('Input.dispatchKeyEvent', { type: 'keyDown', ...base });
+      await shell.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
+    };
+    const typeReal = async (text) => {
+      for (const ch of text) await press(ch, { code: 'Key' + ch.toUpperCase(), text: ch });
+    };
+    const focusAddress = () => shell.eval(
+      "(() => { const i = document.getElementById('url'); i.focus(); i.select(); return i.value; })()");
 
-    await typeAddress('g');
+    await focusAddress();
+    const titleSamples = [];
+    await typeReal('g');
     const gList = await waitFor(async () => {
       const s = await omniState();
       return s.open && s.titles.length > 2 ? s : null;
     }, 3000);
     check('the history dropdown opens while typing', !!gList, JSON.stringify(gList && gList.titles));
-    const immediate = await typeAddress('ggd');
+    titleSamples.push(await omniState());
+    await typeReal('g');
+    titleSamples.push(await omniState());
+    await typeReal('d');
+    const typedNow = await omniState();
+    titleSamples.push(typedNow);
     check('a new keystroke drops the previous query\'s rows at once',
-      immediate.titles.every((t) => /ggd/i.test(t)), JSON.stringify(immediate.titles));
+      typedNow.value === 'ggd' && typedNow.titles.every((t) => /ggd/i.test(t)),
+      JSON.stringify({ value: typedNow.value, rows: typedNow.titles }));
+    check('typing leaves the page title in the model and the tab strip',
+      titleSamples.every((s) => s.tabTitle === 'UI Test Page' && s.stripTitle === 'UI Test Page'),
+      JSON.stringify(titleSamples.map((s) => ({ v: s.value, model: s.tabTitle, strip: s.stripTitle }))));
+
     const ggdList = await waitFor(async () => {
       const s = await omniState();
       return s.titles.length === 2 && s.titles.every((t) => /ggd/i.test(t)) ? s : null;
@@ -490,41 +516,55 @@ async function main() {
     check('the history dropdown filters on every keystroke', !!ggdList, JSON.stringify(ggdList));
     check('the best match is first', !!ggdList && ggdList.titles[0] === 'GGD Match',
       JSON.stringify(ggdList && ggdList.titles));
-    check('typing never renames the tab',
-      !!gList && gList.tabTitle === 'UI Test Page' && gList.stripTitle === 'UI Test Page' &&
-        !!ggdList && ggdList.tabTitle === 'UI Test Page' && ggdList.stripTitle === 'UI Test Page',
-      JSON.stringify({ g: gList && gList.tabTitle, list: ggdList && ggdList.tabTitle,
-        strip: ggdList && ggdList.stripTitle }));
 
-    await shell.eval("(() => { const i = document.getElementById('url'); i.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })); return 'ok'; })()");
+    // The model refuses a plain write. Before the read-only title this changed
+    // both the model and the strip, so the check fails on that behaviour.
+    const forced = await shell.eval(`(() => {
+      'use strict';
+      const t = tabs.find((x) => x.id === active);
+      const before = t.title;
+      let err = '';
+      try { t.title = 'typed-text'; } catch (e) { err = String(e); }
+      renderTabs();
+      const n = document.querySelector('#tabs .tab.active .title');
+      return { before, after: t.title, strip: n ? n.textContent : '', err };
+    })()`);
+    check('a plain title write is refused',
+      forced.after === 'UI Test Page' && forced.strip === 'UI Test Page', JSON.stringify(forced));
+
+    await press('ArrowDown', { code: 'ArrowDown', vk: 40 });
     const firstSel = await omniState();
     check('ArrowDown selects the best match', firstSel.sel === 0 && firstSel.titles[0] === 'GGD Match',
       JSON.stringify(firstSel));
 
-    await shell.eval("(() => { const i = document.getElementById('url'); i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); return 'ok'; })()");
+    await press('Escape', { code: 'Escape', vk: 27 });
     const esc = await omniState();
     check('Escape closes the list and keeps focus in the address bar',
       !esc.open && esc.focus === 'url' && esc.tabTitle === 'UI Test Page', JSON.stringify(esc));
 
-    await typeAddress('');
+    // Delete the query with a real Backspace: an empty address shows recent
+    // history again.
+    await focusAddress();
+    await press('Backspace', { code: 'Backspace', vk: 8 });
     const recent = await waitFor(async () => {
       const s = await omniState();
       return s.open && s.titles.length > 2 ? s : null;
     }, 3000);
     check('an empty address shows recent history', !!recent, JSON.stringify(recent && recent.titles));
 
-    await typeAddress('tall');
+    await typeReal('tall');
     const tallRow = await waitFor(async () => {
       const s = await omniState();
       return s.open && s.titles.includes('Tall Page') ? s : null;
     }, 3000);
     check('a title match is offered', !!tallRow, JSON.stringify(tallRow && tallRow.titles));
-    await shell.eval("(() => { const i = document.getElementById('url'); i.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })); i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); return 'ok'; })()");
+    await press('ArrowDown', { code: 'ArrowDown', vk: 40 });
+    await press('Enter', { code: 'Enter', vk: 13 });
     const opened = await waitFor(async () => {
       const s = await shell.eval("(() => { const t = tabs.find((x) => x.id === active) || {}; return { url: t.url || '', title: t.title || '' }; })()");
-      return s && /tall\.html/.test(s.url) ? s : null;
+      return s && /tall\.html/.test(s.url) && s.title === 'Tall Page' ? s : null;
     }, 8000);
-    check('Enter opens the selected row', !!opened, JSON.stringify(opened));
+    check('Enter opens the selected row and its page title arrives', !!opened, JSON.stringify(opened));
     await shell.eval(`navigate('http://127.0.0.1:${srvPort}/page.html').then(() => 'ok')`);
     await waitFor(async () =>
       (await shell.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'UI Test Page', 8000);
