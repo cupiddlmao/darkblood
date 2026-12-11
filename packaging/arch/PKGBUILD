@@ -5,15 +5,15 @@
 #
 # Releasing a new version:
 #   1. bump "version" in package.json (the settings page reads it from there)
-#   2. bump pkgver here to match, and pkgrel to 1
-#   3. tag vX.Y.Z and push the tag
-#   4. publish a GitHub release for that tag
-#   5. run `updpkgsums` to fill in the checksums
+#   2. create and retain the checksum-pinned git archive (see README)
+#   3. update pkgver, pkgrel and the archive checksum here
+#   4. build and verify the package before publishing
+#   5. tag and upload that exact archive as a release asset after approval
 #
 # The Electron runtime comes from the Arch repos, so pacman keeps it updated.
 # Match the major currently published by the target Arch repositories.
 pkgname=darkblood
-pkgver=0.2.6
+pkgver=0.2.7
 pkgrel=1
 pkgdesc='A small, opinionated Electron browser for Linux: real ad blocking, built-in passkeys, userscripts'
 arch=('any')
@@ -22,8 +22,8 @@ license=('MIT')
 depends=('electron44')
 makedepends=('npm')
 # Everything else — launcher, desktop entry, icon — is read from the tarball.
-source=("$pkgname-$pkgver.tar.gz::https://github.com/cupiddlmao/darkblood/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('49164adb346a638e8415db1380f54426f6c797c142570c2d5f2815d1924e1c5b')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/cupiddlmao/darkblood/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
+sha256sums=('741ff4b8e4f481719400e7fad543de9f757e38acc7db99ea742d4e578e04184b')
 
 build() {
   cd "$pkgname-$pkgver"
