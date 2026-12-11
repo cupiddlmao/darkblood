@@ -14,6 +14,8 @@ const state = {
 const credentials = { username: 'proxy-user', password: 'proxy-pass' };
 
 try {
+  // The first listener abstains; the owner's second listener still supplies credentials.
+  chrome.webRequest.onAuthRequired.addListener(() => ({}), { urls: ['<all_urls>'] }, ['blocking']);
   chrome.webRequest.onAuthRequired.addListener((details, callback) => {
     state.auth.push({
       url: details.url,

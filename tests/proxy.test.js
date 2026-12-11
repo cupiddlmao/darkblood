@@ -131,4 +131,120 @@ ok('privacy reads have a default for every known flag', () => {
   assert.strictEqual(privacyDefault('network.webRTCIPHandlingPolicy'), 'default');
 });
 
-console.log('\n' + pass + ' proxy checks passed');
+// Exercise the real main-process bridge with in-memory Electron objects.
+async function checkBridge() {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const { EventEmitter } = require('node:events');
+  const app = new EventEmitter();
+  const ipcMain = new EventEmitter();
+  const handles = new Map();
+  ipcMain.handle = (name, fn) => handles.set(name, fn);
+  const contexts = [];
+  const mock = { app, ipcMain, webContents: { getAllWebContents: () => contexts } };
+  const m = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../lib/proxy-bridge.js'), 'utf8'), {
+    require: (id) => id === 'electron' ? mock : id === './proxy-config.js'
+      ? require('../lib/proxy-config.js') : require(id),
+    module: m, console: { log() {} }, setTimeout, clearTimeout
+  });
+
+  const extensions = new Map();
+  const serviceWorkers = new EventEmitter();
+  serviceWorkers.getAllRunning = () => ({});
+  const workerEvents = [];
+  serviceWorkers.startWorkerForScope = async (scope) => ({
+    send: (channel, ...args) => workerEvents.push({ scope, channel, args })
+  });
+  const session = {
+    extensions: { getExtension: (id) => extensions.get(id) },
+    serviceWorkers,
+    setProxy: async () => {},
+    webRequest: { onErrorOccurred() {} }
+  };
+  const add = (letter, name) => {
+    const id = letter.repeat(32);
+    const prefix = 'chrome-extension://' + id + '/';
+    extensions.set(id, { id, manifest: { permissions: ['proxy', 'webRequest', 'privacy'] } });
+    return { prefix, event: frame(prefix + name) };
+  };
+  function frame(url) {
+    const sender = Object.assign(new EventEmitter(), {
+      id: contexts.length + 1,
+      session,
+      events: [],
+      policies: [],
+      getURL: () => url,
+      isDestroyed: () => false,
+      send(channel, ...args) { this.events.push({ channel, args }); },
+      setWebRTCIPHandlingPolicy(value) { this.policies.push(value); }
+    });
+    contexts.push(sender);
+    return { sender };
+  }
+  m.exports.setupProxyBridge(session);
+  const owner = add('a', 'setup.html');
+  const ownerSecond = frame(owner.prefix + 'other.html');
+  const another = add('b', 'controls.html');
+  const tab = frame('https://example.test');
+  const path = 'network.webRTCIPHandlingPolicy';
+  const policy = 'disable_non_proxied_udp';
+  await handles.get('db-privacy:set')(owner.event, path, { value: policy });
+  ok('WebRTC changes reach existing tabs immediately', () => {
+    assert.strictEqual(tab.sender.policies.at(-1), policy);
+  });
+  const newTab = frame('https://example.test/new');
+  app.emit('web-contents-created', {}, newTab.sender);
+  ok('new tabs inherit the WebRTC choice and clear restores the default', () => {
+    assert.strictEqual(newTab.sender.policies.at(-1), policy);
+    handles.get('db-privacy:clear')(owner.event, path);
+    assert.strictEqual(tab.sender.policies.at(-1), 'default');
+    assert.strictEqual(newTab.sender.policies.at(-1), 'default');
+  });
+
+  await handles.get('db-proxy:set')(owner.event, { value: {
+    mode: 'fixed_servers', rules: { singleProxy: { host: 'example.test', port: 8080 } }
+  } });
+  for (const event of [owner.event, ownerSecond, another.event]) {
+    ipcMain.emit('db-proxy:auth-listener', event, { op: 'add', id: 'test' });
+  }
+  const calls = [];
+  let prevented = false;
+  const login = () => app.emit('login', { preventDefault() { prevented = true; } }, null,
+    { url: 'https://example.test/' }, { isProxy: true }, (...args) => calls.push(args));
+  const request = () => owner.event.sender.events.filter((e) => e.channel === 'db-proxy:auth-required').at(-1).args[0];
+  login();
+  await new Promise(setImmediate);
+  const id = request();
+  ok("only the proxy owner's contexts are asked to authenticate", () => {
+    assert(prevented);
+    assert(!another.event.sender.events.some((e) => e.channel === 'db-proxy:auth-required'));
+    assert(workerEvents.some((e) => e.channel === 'db-proxy:auth-required' && e.scope === owner.prefix));
+  });
+  ipcMain.emit('db-proxy:auth-response', owner.event, id, null);
+  ok('an owner context may abstain without cancelling the whole request', () => {
+    assert.deepStrictEqual(calls, []);
+  });
+  ipcMain.emit('db-proxy:auth-response', ownerSecond, id,
+    { authCredentials: { username: 'fixture', password: 'test-only' } });
+  ok('the later owner response supplies credentials exactly once', () => {
+    assert.deepStrictEqual(calls, [['fixture', 'test-only']]);
+  });
+  login();
+  ipcMain.emit('db-proxy:auth-response', ownerSecond, request(), { cancel: true });
+  ok('explicit cancellation by a delivery target still cancels immediately', () => {
+    assert.deepStrictEqual(calls.at(-1), []);
+    assert.strictEqual(calls.length, 2);
+  });
+  await handles.get('db-proxy:clear')(owner.event, {});
+  prevented = false;
+  login();
+  ok('system or direct mode does not hand credentials to unrelated extensions', () => {
+    assert.strictEqual(prevented, false);
+  });
+}
+
+checkBridge().then(() => console.log('\n' + pass + ' proxy checks passed'), (error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
