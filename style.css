@@ -310,6 +310,10 @@ body.tab-detach #tabs { opacity: .7; }
   background-size: 20px 20px; background-repeat: no-repeat; background-position: center;
 }
 #ext-actions::part(action):hover { background: var(--surface-2); }
+/* extensions are loaded in persist:main only, so a private window has none */
+body.private #ext-actions { display: none; }
+/* the component only sets a badge colour when the extension gave one */
+#ext-actions::part(badge) { background-color: var(--red); color: #fff; }
 #ext-add {
   width: 28px; height: 28px; flex-shrink: 0; border-radius: 8px;
   display: inline-flex; align-items: center; justify-content: center;

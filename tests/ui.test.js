@@ -335,6 +335,71 @@ async function main() {
       JSON.stringify(refused));
     await shell.eval("hideOmni(); 'ok'");
 
+    // ---------- extension toolbar ----------
+    await shell.eval(`navigate('http://127.0.0.1:${srvPort}/page.html').then(() => 'ok')`);
+    await waitFor(async () =>
+      (await shell.eval("(tabs.find((t) => t.id === active) || {}).title || ''")) === 'UI Test Page');
+    if (hasPP) {
+      const actionInfo = await waitFor(async () => {
+        const a = await shell.eval(`(() => {
+          const l = document.getElementById('ext-actions');
+          const b = l && l.shadowRoot && l.shadowRoot.querySelector('button.action');
+          if (!b) return null;
+          const r = b.getBoundingClientRect();
+          return { title: b.title, bg: getComputedStyle(b).backgroundImage,
+            w: Math.round(r.width), h: Math.round(r.height), right: Math.round(r.right), win: innerWidth };
+        })()`);
+        return a && a.title && a.bg && a.bg !== 'none' ? a : null;
+      }, 10000);
+      check('the extension action is a toolbar button with its name', !!actionInfo, JSON.stringify(actionInfo));
+      if (actionInfo) {
+        check('the action button shows its icon', /crx:|extension-icon/.test(actionInfo.bg), actionInfo.bg);
+        check('the action button fits at 720 px', actionInfo.w > 0 && actionInfo.right <= actionInfo.win, JSON.stringify(actionInfo));
+        await shell.eval("(() => { const l = document.getElementById('ext-actions'); l.shadowRoot.querySelector('button.action').click(); return 'ok'; })()");
+        const popTarget = await waitTarget(cdpPort, 'popup.html', 8000);
+        check('clicking the action opens an extension popup', !!popTarget);
+        if (popTarget) {
+          const popup = await connect(popTarget.webSocketDebuggerUrl);
+          try {
+            const box = await waitFor(async () => {
+            const v = await popup.eval("({ x: screenX, y: screenY, w: innerWidth, h: innerHeight, url: location.href })");
+            return v && v.w >= 240 ? v : null;
+          }, 6000);
+            check('the popup is a small anchored panel',
+              box && box.w >= 240 && box.h >= 120 && box.w <= 800 && box.h <= 600, JSON.stringify(box));
+            const anchor = await shell.eval(`(() => {
+              const l = document.getElementById('ext-actions');
+              const b = l && l.shadowRoot && l.shadowRoot.querySelector('button.action');
+              const r = b.getBoundingClientRect();
+              return { x: screenX, y: screenY, right: r.right, bottom: r.bottom };
+            })()`);
+            check('the popup sits under its icon',
+              !!box && !!anchor && Math.abs((box.x + box.w) - (anchor.x + anchor.right)) <= 2 &&
+                box.y >= anchor.y + anchor.bottom - 1 && box.y <= anchor.y + anchor.bottom + 20,
+              JSON.stringify({ box, anchor }));
+            // this Electron build's chrome proxy is not readable from an
+            // extension page; drive the same action state the API would set
+            const badgeSet = await shell.eval("window.darkblood.extTestBadge('ghmbeldphafepmbegfdlkpapadhbakde', '3')");
+            const badge = await waitFor(async () => {
+              const b = await shell.eval(`(() => {
+                const l = document.getElementById('ext-actions');
+                const a = l && l.shadowRoot && l.shadowRoot.querySelector('button.action');
+                const g = a && a.querySelector('[part=badge]');
+                if (!g) return null;
+                const r = g.getBoundingClientRect();
+                return { text: g.textContent, w: Math.round(r.width), h: Math.round(r.height) };
+              })()`);
+              return b && b.text === '3' ? b : null;
+            }, 5000);
+            check('the action shows a badge when the extension sets one', !!badgeSet && !!badge && badge.w > 0, JSON.stringify({ badgeSet, badge }));
+            await shell.eval("window.darkblood.extTestBadge('ghmbeldphafepmbegfdlkpapadhbakde', '')");
+          } finally { popup.close(); }
+        }
+      }
+    } else {
+      console.log('skip extension toolbar checks (extension not installed)');
+    }
+
     // ---------- bookmarks ----------
     await shell.eval(`navigate('http://127.0.0.1:${srvPort}/page.html').then(() => 'ok')`);
     const titled = await waitFor(async () =>

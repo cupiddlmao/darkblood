@@ -3562,6 +3562,30 @@ app.whenReady().then(async () => {
   trace('ready:ece-constructed');
   // lets <browser-action-list> render extension icons in our UI
   ElectronChromeExtensions.handleCRXProtocol(session.defaultSession);
+  // The extensions were loaded before this object existed, so their actions
+  // never reached <browser-action-list>. Process the ones already in the
+  // session; without this the toolbar would stay empty until a restart.
+  try {
+    for (const ext of mainSession.extensions?.getAllExtensions?.() || []) {
+      chromeExtensions.api.browserAction.processExtension(ext);
+    }
+  } catch (err) { console.log('[ext] action:', err.message); }
+  // A toolbar popup is a child BrowserWindow. The library can latch the tiny
+  // preferred size reported before that window is shown, which leaves the
+  // popup unusable; give it a real viewport once it has loaded.
+  chromeExtensions.on('browser-action-popup-created', (popup) => {
+    // The library sizes the window from 'preferred-size-changed', which can
+    // report the 25x25 placeholder before the page has laid out. Drop that
+    // listener and set a normal popup viewport once the page has loaded.
+    try { popup.browserWindow.webContents.removeAllListeners('preferred-size-changed'); } catch {}
+    popup.whenReady().then(() => {
+      if (popup.isDestroyed()) return;
+      popup.browserWindow.setMinimumSize(240, 120);
+      popup.setSize({ width: 400, height: 600 });
+      popup.updatePosition();
+      popup.show();
+    }).catch(() => {});
+  });
   const serveDbapp = (request) => {
     if (!isDbappUrl(request.url)) return new Response('Forbidden', { status: 403 });
     const u = new URL(request.url);
@@ -3627,6 +3651,18 @@ app.whenReady().then(async () => {
       return !!(ses.extensions && ses.extensions.getExtension(String(id || '')));
     } catch { return false; }
   });
+  // The UI test needs a badge like the one an extension sets. The extension
+  // API itself is not readable through this Electron build's chrome proxy, so
+  // the test drives the same action state the API would set.
+  if (process.env.DB_SHOT_FAKE) {
+    ipcMain.handle('ext:test-badge', (_e, id, text) => {
+      const action = chromeExtensions?.api.browserAction.getAction(String(id || ''));
+      if (!action) return false;
+      action.text = String(text || '');
+      chromeExtensions.api.browserAction.onUpdate();
+      return true;
+    });
+  }
 
   trace('ready:protocols');
   // put the session cookies back before any page loads, so a site you were
